@@ -3,7 +3,6 @@
 import { useApp } from "@/components/providers/app-provider";
 import { CURRENCY_LABELS, DISPLAY_CURRENCIES } from "@/lib/currency";
 import { cn } from "@/lib/utils";
-import { DirhamSign } from "./dirham-sign";
 
 /**
  * Manual currency override.
@@ -17,10 +16,9 @@ import { DirhamSign } from "./dirham-sign";
  * dollars are not American, and the dirham's flag would be wrong for the
  * Indian expat it mostly serves. No emoji flags, no banknotes.
  *
- * The dirham option shows the UAE Central Bank's Dirham sign before "AED",
- * as the rupee and dollar options show ₹ and $ before their codes. The code
- * stays visible because the sign is new (2025) and not yet widely known, and
- * it keeps the button's accessible name "AED" (the sign is aria-hidden).
+ * The dirham option reads "AED", without the Dirham sign: the UAE Design
+ * System puts the sign directly before a number and never on its own
+ * (review 118 D3; the owner may still choose a sign here, record 117).
  */
 export function CurrencyToggle({ className }: { className?: string }) {
   const { currency, setCurrency } = useApp();
@@ -41,14 +39,7 @@ export function CurrencyToggle({ className }: { className?: string }) {
             currency === c ? "bg-ink-900 text-white" : "text-ink-600 hover:text-ink-900",
           )}
         >
-          {c === "AED" ? (
-            <>
-              <DirhamSign className="me-1" />
-              {CURRENCY_LABELS.AED}
-            </>
-          ) : (
-            CURRENCY_LABELS[c]
-          )}
+          {CURRENCY_LABELS[c]}
         </button>
       ))}
     </div>

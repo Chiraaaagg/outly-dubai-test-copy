@@ -252,7 +252,14 @@ function reviewDate(key: string): string {
  * screen it goes through `<PriceText>`, which shows the Dirham sign.
  */
 function chargeText(m: Money, currency: "INR" | "AED"): string {
-  return new Intl.NumberFormat("en-GB", { style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(
+  // "code" for AED: always "AED 229.00", even once an engine knows U+20C3 as the dirham's symbol (review 118 D6).
+  return new Intl.NumberFormat("en-GB", {
+    style: "currency",
+    currency,
+    currencyDisplay: currency === "AED" ? "code" : "symbol",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(
     currency === "INR" ? m.inr : m.aed,
   );
 }

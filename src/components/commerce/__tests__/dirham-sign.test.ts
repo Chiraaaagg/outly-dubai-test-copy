@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { AedAmount, DIRHAM_PATH, DIRHAM_VIEWBOX, DirhamSign, PriceText } from "../dirham-sign";
+import { AedAmount, DIRHAM_PATH, DIRHAM_SYMBOL_ID, DIRHAM_VIEWBOX, DirhamSign, DirhamSignDefs, PriceText } from "../dirham-sign";
 import { Amount } from "../price";
 import { aedAmountParts, allDisplays, formatIn, priceInDisplay, usdFromAed } from "@/lib/currency";
 
@@ -20,17 +22,28 @@ function text(html: string): string {
 describe("DirhamSign", () => {
   const html = renderToStaticMarkup(h(DirhamSign));
 
-  it("is one inline SVG path, hidden from assistive technology and never focusable", () => {
-    expect(html.startsWith('<svg class="dirham-sign"')).toBe(true);
-    expect(html).toContain('aria-hidden="true"');
-    expect(html).toContain('focusable="false"');
-    expect(html.match(/<path /g)).toHaveLength(1);
+  it("is a small inline SVG that uses the shared outline, hidden from assistive technology, never focusable", () => {
+    expect(html).toBe(
+      `<svg class="dirham-sign" viewBox="${DIRHAM_VIEWBOX}" fill="currentColor" aria-hidden="true" focusable="false"><use href="#${DIRHAM_SYMBOL_ID}"></use></svg>`,
+    );
     expect(text(html)).toBe("");
   });
 
   it("paints in the text colour, never a fixed colour or a gradient", () => {
     expect(html).toContain('fill="currentColor"');
     expect(html).not.toMatch(/Gradient|#[0-9a-f]{3,6}\b|rgb\(/i);
+  });
+
+  it("the shared outline is defined once, hidden, with no fill or stroke of its own (they come from each <svg>)", () => {
+    const defs = renderToStaticMarkup(h(DirhamSignDefs));
+    expect(defs).toBe(
+      `<svg class="dirham-sign-defs" aria-hidden="true" focusable="false"><symbol id="${DIRHAM_SYMBOL_ID}" viewBox="${DIRHAM_VIEWBOX}"><path d="${DIRHAM_PATH}"></path></symbol></svg>`,
+    );
+  });
+
+  it("the root layout renders the outline for every page (review 118 D7)", () => {
+    const layout = readFileSync(join(process.cwd(), "src/app/layout.tsx"), "utf8");
+    expect(layout.match(/<DirhamSignDefs \/>/g)).toHaveLength(1);
   });
 
   it("keeps the published outline's proportions, every point inside the viewBox", () => {
@@ -86,6 +99,7 @@ describe("PriceText", () => {
     expect(render("Free")).toBe("Free");
     // "AED" not followed by an amount is not a price.
     expect(render("Charged in AED")).toBe("Charged in AED");
+    expect(render("AED pricing")).toBe("AED pricing");
   });
 });
 
@@ -102,6 +116,10 @@ describe("plain-text formatters stay plain (emails, PDFs, JSON-LD, analytics, ar
     expect(aedAmountParts("₹5,800")).toBeNull();
     expect(aedAmountParts("AED")).toBeNull();
     expect(aedAmountParts("Charged in AED 5")).toBeNull();
+    // A digit must follow (review 118 D5).
+    expect(aedAmountParts("AED pricing if you're here")).toBeNull();
+    expect(aedAmountParts("AED NaN")).toBeNull();
+    expect(aedAmountParts("AED 0.05")).toEqual({ negative: false, amount: "0.05" });
   });
 });
 
@@ -113,5 +131,57 @@ describe("<Amount> (static prices)", () => {
     const aed = html.match(/<span class="ccy-v ccy-aed">(.*?)<\/span><span class="ccy-v ccy-usd">/)![1];
     expect(aed).toContain('class="dirham-sign"');
     expect(text(aed)).toBe("AED 249");
+  });
+});
+
+describe("globals.css: weight, strike-through, shared outline (review 118)", () => {
+  const css = readFileSync(join(process.cwd(), "src/app/globals.css"), "utf8");
+
+  /** Slope and cap of a `clamp(0px, calc((1em - 16px) * k), Npx)` stroke rule. */
+  function strokeRule(selectorStart: string): { slope: number; cap: number } {
+    const i = css.indexOf(selectorStart);
+    expect(i, selectorStart).toBeGreaterThan(-1);
+    const m = /stroke-width:\s*clamp\(0px, calc\(\(1em - 16px\) \* ([\d.]+)\), ([\d.]+)px\)/.exec(css.slice(i, i + 300))!;
+    return { slope: Number(m[1]), cap: Number(m[2]) };
+  }
+
+  it("bold and semibold thicken only from 16px text, and the gap between the bars never drops under 1px", () => {
+    const [, , , height] = DIRHAM_VIEWBOX.split(" ").map(Number);
+    // The two bars' facing edges in the outline: 150.53 (upper bar bottom) and 183.92 (lower bar top).
+    const barGap = 183.92 - 150.53;
+    for (const rule of [strokeRule(":is(.font-bold,"), strokeRule(":is(.font-semibold,")]) {
+      for (let px = 8; px <= 72; px += 0.5) {
+        const stroke = Math.min(rule.cap, Math.max(0, (px - 16) * rule.slope));
+        if (px <= 16) expect(stroke).toBe(0);
+        // Cap height at its 0.68em lower bound for the two fonts (the CSS uses 1cap, 0.7em fallback).
+        const gapPx = ((barGap - stroke) * 0.68 * px) / height;
+        if (stroke > 0) expect(gapPx, `${px}px`).toBeGreaterThanOrEqual(1);
+      }
+    }
+  });
+
+  it("normal and medium text inside a bold block is not thickened, and that reset comes last", () => {
+    const bold = css.indexOf(":is(.font-bold,");
+    const semibold = css.indexOf(":is(.font-semibold,");
+    const reset = css.indexOf(":is(.font-normal, .font-medium) .dirham-sign {");
+    expect(bold).toBeGreaterThan(-1);
+    expect(semibold).toBeGreaterThan(bold);
+    expect(reset).toBeGreaterThan(semibold);
+    expect(css.slice(reset, reset + 80)).toContain("stroke-width: 0;");
+  });
+
+  it("a struck-through price draws one line across the sign and the digits", () => {
+    const i = css.indexOf(":is(.line-through, s, del) .aed-amount {");
+    expect(i).toBeGreaterThan(-1);
+    const rule = css.slice(i, css.indexOf("}", i));
+    expect(rule).toContain("display: inline-block;");
+    expect(rule).toMatch(/background: linear-gradient\(currentColor, currentColor\)/);
+  });
+
+  it("the shared outline is kept out of layout without display: none", () => {
+    const i = css.indexOf(".dirham-sign-defs {");
+    const rule = css.slice(i, css.indexOf("}", i));
+    expect(rule).toContain("width: 0;");
+    expect(rule).not.toContain("display: none");
   });
 });

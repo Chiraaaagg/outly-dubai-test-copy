@@ -82,13 +82,14 @@ function CheckoutSummary({
 }) {
   const money = (minor: number) =>
     currency === "AED" ? (
-      // Fmt's own formatting (currency style, two decimals, grouped), then the Dirham sign on screen.
+      // Fmt's formatting (currency style, two decimals, grouped), then the Dirham sign on screen. "code", so
+      // the text is "AED 280.00" on every engine, even one that prints U+20C3 as the symbol (review 118 D6).
       <span data-slot="fmt" className="tabular-nums">
         <PriceText
           text={new Intl.NumberFormat(locale, {
             style: "currency",
             currency,
-            currencyDisplay: "symbol",
+            currencyDisplay: "code",
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
           }).format(minor / 100)}

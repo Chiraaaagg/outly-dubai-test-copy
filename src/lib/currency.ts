@@ -156,11 +156,12 @@ export function allDisplays(money: Money): Record<DisplayCurrency, string> {
  * Accepts what the app's formatters print: `formatIn` ("AED 1,234"),
  * `formatMinor` ("AED 560.50", "-AED 5.00") and `Intl.NumberFormat` with
  * `currency: "AED"` ("AED 229.00", with a no-break space; "-AED 50.00").
- * Anything else, including rupee and dollar amounts, returns null and is
- * shown as the text it is. The number is returned exactly as formatted.
+ * Anything else, including rupee and dollar amounts and "AED" followed by
+ * anything but a digit, returns null and is shown as the text it is. The
+ * number is returned exactly as formatted.
  */
 export function aedAmountParts(text: string): { negative: boolean; amount: string } | null {
-  const m = /^(-?)AED\s+(\S.*)$/.exec(text);
+  const m = /^(-?)AED\s+(\d.*)$/.exec(text);
   return m ? { negative: m[1] === "-", amount: m[2] } : null;
 }
 

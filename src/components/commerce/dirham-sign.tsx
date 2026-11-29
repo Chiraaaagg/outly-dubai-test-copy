@@ -33,11 +33,24 @@ import { cn } from "@/lib/utils";
  *   - not superscript or subscript, never a logo, and never in place of the
  *     word "Dirhams" in an amount written in words;
  *   - weight: the published outline matches regular and medium digits; inside
- *     bold text a thin `currentColor` stroke thickens it (globals.css), the
- *     "minor adjustments to stroke weight" page 10 allows.
+ *     bold text of 16px and up a thin `currentColor` stroke thickens it
+ *     (globals.css), the "minor adjustments to stroke weight" page 10 allows,
+ *     never so much that the gap between the bars drops under 1px;
+ *   - only before a number: never as a label on its own (the currency
+ *     choosers say "AED");
+ *   - struck through with the digits on a "was" price (globals.css).
  *
  * The sign is decorative to assistive technology (`aria-hidden`). Screen
  * readers hear "AED" from the visually hidden text in `<AedAmount>` instead.
+ *
+ * ## One outline per page (review 118 D7)
+ *
+ * The outline is defined once, as `<symbol id="dirham-sign">` in
+ * `<DirhamSignDefs>`, rendered by the root layout (server HTML, so it is there
+ * before any script and for every route, static or client). Each sign is a
+ * small `<svg><use href="#dirham-sign"/></svg>`. Fill and stroke are not set
+ * on the shared path, so it takes `currentColor` and the bold stroke from the
+ * `<svg>` that uses it (globals.css).
  */
 
 /** viewBox width and height: the published outline's own proportions (1.15 : 1). */
@@ -47,11 +60,28 @@ export const DIRHAM_VIEWBOX = "0 0 384.53 334.44";
 export const DIRHAM_PATH =
   "M275.81 167.22C275.81 172.94 275.68 178.51 275.43 183.93L100.31 183.96L100.31 150.52L275.44 150.49C275.68 155.89 275.81 161.46 275.81 167.22ZM151.89 317.73L100.31 317.73L100.31 217.4L271.89 217.38C260.78 280.56 224.98 315.93 151.89 317.73ZM100.31 16.74L151.45 16.74C220.25 16.74 260.1 47.22 272 117.04L100.31 117.06ZM381.52 157.19L384.53 160.02L384.53 151.42C384.53 132.45 371.25 117.03 354.91 117.03L328.81 117.03C310.55 40.93 248.32 0 155.76 0C96.81 0 89.24 0 33.42 0C33.42 0 50.18 14.09 50.18 58.44L50.18 117.07L19.31 117.07C13.31 117.07 7.68 114.75 3.02 110.37L0 107.53L0 116.14C0 135.1 13.29 150.53 29.62 150.53L50.18 150.53L50.18 183.97L19.31 183.97C13.31 183.97 7.68 181.65 3.02 177.27L0 174.44L0 183.04C0 201.99 13.29 217.41 29.62 217.41L50.18 217.41L50.18 278.61C50.18 321.72 33.42 334.44 33.42 334.44L155.76 334.44C251.23 334.44 311.47 293.22 329.03 217.37L365.22 217.36C371.22 217.36 376.85 219.68 381.52 224.06L384.53 226.9L384.53 218.3C384.53 199.34 371.25 183.92 354.91 183.92L333.84 183.93C334.19 178.48 334.39 172.91 334.39 167.2C334.39 161.49 334.19 155.92 333.81 150.49L365.22 150.48C371.22 150.48 376.85 152.8 381.52 157.19Z";
 
+/** The id of the shared outline `<DirhamSignDefs>` defines. */
+export const DIRHAM_SYMBOL_ID = "dirham-sign";
+
+/**
+ * The shared outline, once per page. Rendered by the root layout only; a page
+ * without it shows no sign (the hidden "AED" text still reads).
+ */
+export function DirhamSignDefs() {
+  return (
+    <svg className="dirham-sign-defs" aria-hidden="true" focusable="false">
+      <symbol id={DIRHAM_SYMBOL_ID} viewBox={DIRHAM_VIEWBOX}>
+        <path d={DIRHAM_PATH} />
+      </symbol>
+    </svg>
+  );
+}
+
 /** The sign alone. Decorative: always pair it with text that says "AED" (as `<AedAmount>` does). */
 export function DirhamSign({ className }: { className?: string }) {
   return (
     <svg className={cn("dirham-sign", className)} viewBox={DIRHAM_VIEWBOX} fill="currentColor" aria-hidden="true" focusable="false">
-      <path d={DIRHAM_PATH} />
+      <use href={`#${DIRHAM_SYMBOL_ID}`} />
     </svg>
   );
 }

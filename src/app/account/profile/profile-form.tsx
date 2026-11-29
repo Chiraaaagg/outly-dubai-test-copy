@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { Alert, Card } from "@/components/ui/primitives";
 import type { Currency, Dietary } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { DirhamSign } from "@/components/commerce/dirham-sign";
 import { requestDeletionAction, updatePreferencesAction, updateProfileAction, type ActionResult } from "../_actions";
 
 /**
@@ -201,14 +200,8 @@ function DetailsCard({ customer }: { customer: ProfileFormCustomer }) {
                   form.preferredCurrency === c ? "bg-ink-900 text-white" : "text-ink-700 hover:bg-ink-100",
                 )}
               >
-                {c === "INR" ? (
-                  "₹ INR"
-                ) : (
-                  <>
-                    <DirhamSign className="me-1" />
-                    AED
-                  </>
-                )}
+                {/* "AED" without the Dirham sign: the sign only goes before a number (review 118 D3). */}
+                {c === "INR" ? "₹ INR" : "AED"}
               </button>
             ))}
           </div>

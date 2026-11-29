@@ -456,18 +456,53 @@ a:focus-visible .outlyy-sun { transform: translate(22%, -22%); }
   @supports (height: 1cap) {
     .dirham-sign { height: 1cap; }
   }
-  /* Weight: the published outline matches regular and medium digits. In bold
-     text a currentColor stroke (viewBox units) thickens it to match, the
-     "minor adjustments to stroke weight" the guideline allows. */
-  .dirham-sign path {
+  /* Weight (record 117, review 118 D2/D4/D7). The published outline matches
+     regular and medium digits. In bold text a currentColor stroke thickens it,
+     the "minor adjustments to stroke weight" the guideline allows. The stroke
+     is set on the outer <svg> and inherited through <use> into the shared
+     outline (a document selector cannot reach the <use> copy itself).
+
+     Only from 16px text up: below that the gap between the two bars is about
+     a pixel and any stroke would close it. `1em - 16px` is the text size above
+     16px, in viewBox units once inherited; the slopes keep the gap between
+     the bars at 1px or more at every size, and the clamps stop at 14 units
+     (bold) and 8 units (semibold). */
+  .dirham-sign {
     stroke: currentColor;
     stroke-width: 0;
     stroke-linejoin: round;
   }
-  :is(.font-semibold, strong, b, th) .dirham-sign path {
-    stroke-width: 8;
+  :is(.font-bold, .font-extrabold, .font-black, h1, h2, h3, h4) .dirham-sign {
+    stroke-width: clamp(0px, calc((1em - 16px) * 1.4), 14px);
   }
-  :is(.font-bold, .font-extrabold, .font-black, h1, h2, h3, h4) .dirham-sign path {
-    stroke-width: 14;
+  /* After the bold rule, so a semibold price inside a bold block reads semibold. */
+  :is(.font-semibold, strong, b, th) .dirham-sign {
+    stroke-width: clamp(0px, calc((1em - 16px) * 0.8), 8px);
   }
+  /* Normal or medium text inside a bold block: digits are not bold, so neither is the sign. */
+  :is(.font-normal, .font-medium) .dirham-sign {
+    stroke-width: 0;
+  }
+
+  /* Struck-through "was" prices (review 118 D1). A line-through is not drawn
+     across an inline-block or its margin, so the sign and its gap would stay
+     unstruck. The amount becomes its own inline-block (which also stops the
+     inherited decoration) and draws one line across sign and digits; the
+     line height of 1 makes the 55% land near the font's own strike position. */
+  :is(.line-through, s, del) .aed-amount {
+    display: inline-block;
+    line-height: 1;
+    background: linear-gradient(currentColor, currentColor) 0 55% / 100% max(1px, 0.07em) no-repeat;
+  }
+}
+
+/* The shared outline (DirhamSignDefs in the root layout): one copy per page,
+   referenced by every sign through <use>. Kept out of layout and out of the
+   accessibility tree; not display:none, so every engine still renders the
+   <use> references. */
+.dirham-sign-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
 }

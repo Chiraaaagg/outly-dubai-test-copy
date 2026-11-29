@@ -8,6 +8,7 @@ import "./globals.css";
 import { GoogleAnalytics } from "@/components/analytics/google-analytics";
 import { CookieBanner } from "@/components/layout/cookie-banner";
 import { StorefrontOnly } from "@/components/layout/storefront-only";
+import { DirhamSignDefs } from "@/components/commerce/dirham-sign";
 import { CURRENCY_BOOTSTRAP_SCRIPT } from "@/lib/currency";
 import { googleTagBootstrap, googleTagSrc } from "@/lib/google-tag";
 import { gaMeasurementId } from "@/lib/ga-config";
@@ -96,6 +97,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         )}
       </head>
       <body>
+        {/* The Dirham sign's outline, once per page; every price's sign points at it (record 117). */}
+        <DirhamSignDefs />
         <AppProvider>
           <Header />
           <main id="main">{children}</main>

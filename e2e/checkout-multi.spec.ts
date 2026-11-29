@@ -205,7 +205,8 @@ async function toPaymentStep(page: Page): Promise<"payment" | "inquiry"> {
 
 const aed = (major: number) => `AED ${major.toLocaleString("en-AE")}`;
 /** The amount as the summary and the pay button print it: "AED 1,320.00". */
-const aed2 = (major: number) => new Intl.NumberFormat("en-GB", { style: "currency", currency: "AED", minimumFractionDigits: 2 }).format(major);
+const aed2 = (major: number) =>
+  new Intl.NumberFormat("en-GB", { style: "currency", currency: "AED", currencyDisplay: "code", minimumFractionDigits: 2 }).format(major);
 
 test.describe("/checkout with several instant items", () => {
   test("a mixed cart (two instant, one inquiry) goes to /inquiry without asking for a quote", async ({ page }) => {
