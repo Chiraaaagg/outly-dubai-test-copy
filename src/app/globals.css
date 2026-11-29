@@ -493,6 +493,9 @@ a:focus-visible .outlyy-sun { transform: translate(22%, -22%); }
     display: inline-block;
     line-height: 1;
     background: linear-gradient(currentColor, currentColor) 0 55% / 100% max(1px, 0.07em) no-repeat;
+    /* The line is a background: print it even when the browser drops backgrounds. */
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
 }
 

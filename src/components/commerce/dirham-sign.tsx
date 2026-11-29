@@ -70,7 +70,8 @@ export const DIRHAM_SYMBOL_ID = "dirham-sign";
 export function DirhamSignDefs() {
   return (
     <svg className="dirham-sign-defs" aria-hidden="true" focusable="false">
-      <symbol id={DIRHAM_SYMBOL_ID} viewBox={DIRHAM_VIEWBOX}>
+      {/* overflow visible: the bold stroke reaches past the viewBox edge and must not be clipped. */}
+      <symbol id={DIRHAM_SYMBOL_ID} viewBox={DIRHAM_VIEWBOX} overflow="visible">
         <path d={DIRHAM_PATH} />
       </symbol>
     </svg>

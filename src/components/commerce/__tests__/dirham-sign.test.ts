@@ -37,7 +37,7 @@ describe("DirhamSign", () => {
   it("the shared outline is defined once, hidden, with no fill or stroke of its own (they come from each <svg>)", () => {
     const defs = renderToStaticMarkup(h(DirhamSignDefs));
     expect(defs).toBe(
-      `<svg class="dirham-sign-defs" aria-hidden="true" focusable="false"><symbol id="${DIRHAM_SYMBOL_ID}" viewBox="${DIRHAM_VIEWBOX}"><path d="${DIRHAM_PATH}"></path></symbol></svg>`,
+      `<svg class="dirham-sign-defs" aria-hidden="true" focusable="false"><symbol id="${DIRHAM_SYMBOL_ID}" viewBox="${DIRHAM_VIEWBOX}" overflow="visible"><path d="${DIRHAM_PATH}"></path></symbol></svg>`,
     );
   });
 
@@ -176,6 +176,9 @@ describe("globals.css: weight, strike-through, shared outline (review 118)", () 
     const rule = css.slice(i, css.indexOf("}", i));
     expect(rule).toContain("display: inline-block;");
     expect(rule).toMatch(/background: linear-gradient\(currentColor, currentColor\)/);
+    // A background line: kept in print.
+    expect(rule).toContain("print-color-adjust: exact;");
+    expect(rule).toContain("-webkit-print-color-adjust: exact;");
   });
 
   it("the shared outline is kept out of layout without display: none", () => {
