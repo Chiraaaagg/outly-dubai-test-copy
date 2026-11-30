@@ -32,7 +32,7 @@ import {
   type TicketNotificationEvent,
 } from "../notifications/templates";
 import { emailAdapter, type EmailOutcome, type EmailSend } from "../notifications/email.adapter";
-import { ACCOUNT_LINK_NOTICE_EVENT, notMeLink, renderAccountLinkNotice, type AttachRule } from "../notifications/auth-templates";
+import { ACCOUNT_LINK_NOTICE_EVENT, notMeLink, renderAccountLinkDigest, type AccountLinkNoticeItem, type AttachRule } from "../notifications/auth-templates";
 import { whatsappAdapter, WhatsAppSendError } from "../notifications/whatsapp.adapter";
 import { isRecipientAllowed } from "../notifications/allowlist";
 import { latestConsent } from "../repositories/consent.repo";
@@ -357,38 +357,74 @@ const dateLabel = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", m
 const dubaiDateTime = (d: Date) =>
   `${d.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Asia/Dubai" })} Dubai time`;
 
-function parseAccountLinkRef(payload: unknown): { linkId: string } | null {
-  if (!payload || typeof payload !== "object") return null;
+/** Most links one notice row may name. A sign-in attaches at most ATTACH_CAP (20) orders; this leaves headroom. */
+export const ACCOUNT_LINK_NOTICE_MAX_LINKS = 50;
+
+const LINK_ID = /^[0-9a-f-]{36}$/;
+
+/**
+ * The link ids of an attach notice row, in attach order. Two payload shapes
+ * are read: `{ kind, linkId }`, one booking (every row written before the
+ * summary email, and every one-booking row since, so a rollback still sends
+ * them), and `{ kind, linkIds }`, the summary of several bookings of one
+ * sign-in. Exported for tests.
+ */
+export function parseAccountLinkRef(payload: unknown): { linkIds: string[] } | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const p = payload as Record<string, unknown>;
-  return p.kind === "account_link_notice" && typeof p.linkId === "string" && /^[0-9a-f-]{36}$/.test(p.linkId) ? { linkId: p.linkId } : null;
+  if (p.kind !== "account_link_notice") return null;
+  if ("linkIds" in p) {
+    const ids = p.linkIds;
+    if (!Array.isArray(ids) || !ids.length || ids.length > ACCOUNT_LINK_NOTICE_MAX_LINKS) return null;
+    if (!ids.every((id): id is string => typeof id === "string" && LINK_ID.test(id)) || new Set(ids).size !== ids.length) return null;
+    return { linkIds: [...ids] };
+  }
+  return typeof p.linkId === "string" && LINK_ID.test(p.linkId) ? { linkIds: [p.linkId] } : null;
 }
 
 /**
  * Group B (owner Q10): the "booking added to an account" notice, rendered at
- * send time from the link row. The "not me" token is kept encrypted on the
- * row until this message's outcome is known, so a retry re-renders the same
- * body under the same idempotency key; it is never in the payload.
+ * send time from the link rows, one booking or the summary of several. Each
+ * "not me" token is kept encrypted on its link row until this message's
+ * outcome is known, so a retry re-renders the same body under the same
+ * idempotency key; a token is never in the payload.
+ *
+ * A link detached since the row was written (its own "not me" link was used,
+ * or staff detached it) is left out; with none left there is nothing to tell
+ * (`link_detached`). A link still attached whose token cannot be read fails
+ * the whole message (`token_unavailable`): every booking it names then raises
+ * `account_attach_notice_failed` for staff, rather than an email going out
+ * without one booking's control.
  */
-async function prepareAccountLinkNotice(ref: { linkId: string }): Promise<Prepared> {
-  const link = await prisma.orderAccountLink.findUnique({
-    where: { id: ref.linkId },
-    select: { rule: true, attachedAt: true, detachedAt: true, disputeTokenHash: true, disputeTokenCiphertext: true, disputeExpiresAt: true, order: { select: { reference: true } } },
+async function prepareAccountLinkNotice(ref: { linkIds: readonly string[] }): Promise<Prepared> {
+  const rows = await prisma.orderAccountLink.findMany({
+    where: { id: { in: [...ref.linkIds] } },
+    select: { id: true, rule: true, attachedAt: true, detachedAt: true, disputeTokenHash: true, disputeTokenCiphertext: true, disputeExpiresAt: true, order: { select: { reference: true } } },
   });
-  if (!link || (link.rule !== "verified_email" && link.rule !== "guest_session")) return { ok: false, outcome: { status: "failed", retryable: false, code: "link_missing" } };
+  const byId = new Map(rows.map((l) => [l.id, l]));
+  // Payload order is attach order: a retry renders the bookings in the same order.
+  const links = ref.linkIds.map((id) => byId.get(id)).filter((l): l is NonNullable<typeof l> => Boolean(l && (l.rule === "verified_email" || l.rule === "guest_session")));
+  // Every link the row names must exist with an attach rule: a booking is never dropped from the email silently
+  // (the row would end `sent` and its link would raise no alert).
+  if (links.length !== ref.linkIds.length) return { ok: false, outcome: { status: "failed", retryable: false, code: "link_missing" } };
+  const active = links.filter((l) => !l.detachedAt);
   // Already detached (the customer used the link, or staff did): nothing left to tell.
-  if (link.detachedAt) return { ok: false, outcome: { status: "failed", retryable: false, code: "link_detached" } };
-  if (!link.disputeTokenCiphertext || !link.disputeTokenHash || !link.disputeExpiresAt) return { ok: false, outcome: { status: "failed", retryable: false, code: "token_unavailable" } };
-  const token = decryptFor("capability_tokens", link.disputeTokenCiphertext);
-  if (!safeEqual(sha256Hex(token), link.disputeTokenHash)) return { ok: false, outcome: { status: "failed", retryable: false, code: "token_unavailable" } };
+  if (!active.length) return { ok: false, outcome: { status: "failed", retryable: false, code: "link_detached" } };
   const e = env();
-  const rendered = renderAccountLinkNotice({
-    orderReference: link.order.reference,
-    rule: link.rule as AttachRule,
-    attachedLabel: dubaiDateTime(link.attachedAt),
-    notMeLink: notMeLink(e.NEXT_PUBLIC_SITE_URL, token),
-    expiresLabel: dateLabel(link.disputeExpiresAt),
-    supportEmail: e.NEXT_PUBLIC_SUPPORT_EMAIL ?? e.EMAIL_REPLY_TO,
-  });
+  const bookings: AccountLinkNoticeItem[] = [];
+  for (const link of active) {
+    if (!link.disputeTokenCiphertext || !link.disputeTokenHash || !link.disputeExpiresAt) return { ok: false, outcome: { status: "failed", retryable: false, code: "token_unavailable" } };
+    const token = decryptFor("capability_tokens", link.disputeTokenCiphertext);
+    if (!safeEqual(sha256Hex(token), link.disputeTokenHash)) return { ok: false, outcome: { status: "failed", retryable: false, code: "token_unavailable" } };
+    bookings.push({
+      orderReference: link.order.reference,
+      rule: link.rule as AttachRule,
+      attachedLabel: dubaiDateTime(link.attachedAt),
+      notMeLink: notMeLink(e.NEXT_PUBLIC_SITE_URL, token),
+      expiresLabel: dateLabel(link.disputeExpiresAt),
+    });
+  }
+  const rendered = renderAccountLinkDigest({ bookings, supportEmail: e.NEXT_PUBLIC_SUPPORT_EMAIL ?? e.EMAIL_REPLY_TO });
   return { ok: true, rendered };
 }
 
@@ -653,8 +689,8 @@ async function attemptAndRecord(row: Notification, now: Date, claimUntil: Date):
     if (id) await capabilityService.clearCiphertext(id).catch(() => {});
   }
   const linkRef = final && row.event === ACCOUNT_LINK_NOTICE_EVENT ? parseAccountLinkRef(row.payload) : null;
-  // The notice's outcome is known: the kept "not me" token is no longer needed (its hash stays for the link).
-  if (linkRef) await prisma.orderAccountLink.updateMany({ where: { id: linkRef.linkId }, data: { disputeTokenCiphertext: null } }).catch(() => {});
+  // The notice's outcome is known: the kept "not me" tokens are no longer needed (their hashes stay for the links).
+  if (linkRef) await prisma.orderAccountLink.updateMany({ where: { id: { in: linkRef.linkIds } }, data: { disputeTokenCiphertext: null } }).catch(() => {});
 
   const base = { notificationId: row.id, event: row.event, channel: row.channel };
   switch (outcome.status) {
@@ -913,29 +949,53 @@ function recipientHashesOrNull(recipient: string): string[] | null {
   }
 }
 
+/** The attaches one attach notice tells one recipient about, in attach order. */
+export interface AccountLinkNoticeInput {
+  recipient: string;
+  links: readonly { linkId: string; orderId: string }[];
+}
+
 /**
- * Step 1 of the attach notice (re-review 103b N4): writes the queued outbox
- * row and links it to the attach, inside the sign-in request, before the
- * response. Once the row exists, a send that never runs (the function was
- * stopped after the response) is still sent by the outbox sweep when the
- * row's claim lapses. Never throws: null when the row could not be written
- * (the link then has no row and raises `attach_notice_missing` for staff).
+ * The dedup identity of an attach notice. One booking keeps the key it had
+ * before the summary email (`ACCOUNT_BOOKING_ATTACHED:email:<linkId>`).
+ * Several bookings are keyed on a hash of their sorted link ids: link ids are
+ * minted once per attach, so the same set of attaches is the same message
+ * however often it is queued, and needs nothing the outbox sweep would not
+ * have (the session id is not on the row).
  */
-async function queueAccountLinkNotice(input: { linkId: string; orderId: string; recipient: string }): Promise<QueuedAccountLinkNotice | { duplicate: DispatchResult } | null> {
+function accountLinkNoticeKey(linkIds: readonly string[]): string {
+  if (linkIds.length === 1) return `${ACCOUNT_LINK_NOTICE_EVENT}:email:${linkIds[0]}`;
+  return `${ACCOUNT_LINK_NOTICE_EVENT}:email:set:${sha256Hex([...linkIds].sort().join(","))}`;
+}
+
+/**
+ * Step 1 of the attach notice (re-review 103b N4): writes ONE queued outbox
+ * row for every attach of a sign-in to this recipient and links each attach
+ * to it, inside the sign-in request, before the response. Once the row
+ * exists, a send that never runs (the function was stopped after the
+ * response) is still sent by the outbox sweep when the row's claim lapses.
+ * The row's order is the first attached order; the payload names every link.
+ * Never throws: null when the row could not be written (the links then have
+ * no row and raise `attach_notice_missing` for staff).
+ */
+async function queueAccountLinkNotice(input: AccountLinkNoticeInput): Promise<QueuedAccountLinkNotice | { duplicate: DispatchResult } | null> {
   try {
+    const linkIds = input.links.map((l) => l.linkId);
+    if (!linkIds.length || linkIds.length > ACCOUNT_LINK_NOTICE_MAX_LINKS || new Set(linkIds).size !== linkIds.length) throw new Error("queueAccountLinkNotice: bad links");
+    const orderId = input.links[0].orderId;
     const now = new Date();
     const hashes = recipientHashesOrNull(input.recipient);
-    const [dedupKey = null, ...olderKeys] = hashes
-      ? dedupKeysFor({ event: `${ACCOUNT_LINK_NOTICE_EVENT}:email:${input.linkId}`, orderId: input.orderId, inquiryId: null, resendOf: null }, hashes)
-      : [];
+    // The key's order part: the one booking's order, as before; none for a set, which the link-id hash already names
+    // (the row's first order depends on the order the links were passed in).
+    const keyOrderId = linkIds.length === 1 ? orderId : null;
+    const [dedupKey = null, ...olderKeys] = hashes ? dedupKeysFor({ event: accountLinkNoticeKey(linkIds), orderId: keyOrderId, inquiryId: null, resendOf: null }, hashes) : [];
+    const payload: Prisma.InputJsonObject = linkIds.length === 1 ? { kind: "account_link_notice", linkId: linkIds[0] } : { kind: "account_link_notice", linkIds };
     const id = uuidv7();
-    const inserted = await insertQueued(
-      { id, event: ACCOUNT_LINK_NOTICE_EVENT, channel: "email", recipient: input.recipient, orderId: input.orderId, payload: { kind: "account_link_notice", linkId: input.linkId }, dedupKey },
-      now,
-      olderKeys,
-    );
+    const inserted = await insertQueued({ id, event: ACCOUNT_LINK_NOTICE_EVENT, channel: "email", recipient: input.recipient, orderId, payload, dedupKey }, now, olderKeys);
+    const rowId = "duplicate" in inserted ? inserted.duplicate.id : inserted.row.id;
+    // Also on a duplicate: a first attempt that wrote the row but stopped before this line left the links unlinked.
+    await prisma.orderAccountLink.updateMany({ where: { id: { in: linkIds }, notificationId: null }, data: { notificationId: rowId } });
     if ("duplicate" in inserted) return { duplicate: resultOf(inserted.duplicate.id, rowOutcome(inserted.duplicate), { duplicate: true }) };
-    await prisma.orderAccountLink.updateMany({ where: { id: input.linkId, notificationId: null }, data: { notificationId: inserted.row.id } });
     return { row: inserted.row, claimUntil: inserted.claimUntil };
   } catch {
     emitEvent("notification.failed", { event: ACCOUNT_LINK_NOTICE_EVENT, channel: "email", reason: "dispatch_failed" }, "error");
@@ -1013,13 +1073,14 @@ export const notificationService = {
   },
 
   /**
-   * Group B (owner Q10): one notice per automatic attach, to the order's
-   * verified email, through the outbox (one row per link; a second call for
-   * the same link is a duplicate and sends nothing). Never throws: a failed
-   * notice leaves the attach in place and the row for the retry sweep.
+   * Group B (owner Q10): one notice per sign-in and recipient, listing every
+   * automatic attach it made, to the orders' verified email, through the
+   * outbox (one row for the set of links; a second call for the same links is
+   * a duplicate and sends nothing). Never throws: a failed notice leaves the
+   * attaches in place and the row for the retry sweep.
    * The same as `queueAccountLinkNotice` then `sendQueuedAccountLinkNotice`.
    */
-  async sendAccountLinkNotice(input: { linkId: string; orderId: string; recipient: string }): Promise<DispatchResult | null> {
+  async sendAccountLinkNotice(input: AccountLinkNoticeInput): Promise<DispatchResult | null> {
     const queued = await queueAccountLinkNotice(input);
     if (!queued) return null;
     if ("duplicate" in queued) return queued.duplicate;
@@ -1527,6 +1588,10 @@ export const notificationService = {
             const grant = await capabilityService.findForNotification(n.id);
             if (grant) await capabilityService.clearCiphertext(grant.id).catch(() => {});
           }
+          // An attach notice handed to a human is never re-sent automatically: its kept "not me" tokens, one per
+          // booking it names, are no longer needed (their hashes stay, so the links already sent keep working).
+          const linkRef = n.event === ACCOUNT_LINK_NOTICE_EVENT ? parseAccountLinkRef(n.payload) : null;
+          if (linkRef) await prisma.orderAccountLink.updateMany({ where: { id: { in: linkRef.linkIds } }, data: { disputeTokenCiphertext: null } }).catch(() => {});
         }
         continue;
       }

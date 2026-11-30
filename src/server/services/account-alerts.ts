@@ -124,13 +124,14 @@ async function noticeIncidents(since: Date, now: Date, limit: number, db: Db): P
   // Only notices of links that are still attached, every page of them (re-review 103b N7): rows of detached links
   // cannot crowd out a new definite failure. A row can give up up to RETRY_WINDOW_MS after it was created.
   // Bounded on the link side too (re-review 103c D5): the notice row is written right after the attach, so a link
-  // attached before the lookback has no notice row inside it. Keyset pages on (created_at, id), never OFFSET, so a
-  // row that changes between two pages cannot be skipped; the cursor's time is kept as Postgres text, exact to the
-  // microsecond.
+  // attached before the lookback has no notice row inside it. Keyset pages on (created_at, id, link id), never
+  // OFFSET, so a row that changes between two pages cannot be skipped; the cursor's time is kept as Postgres text,
+  // exact to the microsecond. One summary notice row covers every link of a sign-in (one join row per link), so
+  // the link id is part of the key: a page that ends inside one row's links resumes at the next link.
   const lookback = new Date(since.getTime() - RETRY_WINDOW_MS - 3_600_000);
-  let after: { createdKey: string; id: string } | null = null;
+  let after: { createdKey: string; id: string; linkId: string } | null = null;
   for (let page = 0; page < NOTICE_MAX_PAGES; page++) {
-    const cursor: Prisma.Sql = after ? Prisma.sql`AND (n.created_at, n.id) > (${after.createdKey}::timestamptz, ${after.id}::uuid)` : Prisma.empty;
+    const cursor: Prisma.Sql = after ? Prisma.sql`AND (n.created_at, n.id, l.id) > (${after.createdKey}::timestamptz, ${after.id}::uuid, ${after.linkId}::uuid)` : Prisma.empty;
     const rows: NoticeRow[] = await db.$queryRaw<NoticeRow[]>`
       SELECT n.id::text AS id, n.status::text AS status, n.provider_error, n.suppressed_reason, n.attempt,
              n.created_at, n.created_at::text AS created_key, n.failed_at, n.attention_required_at,
@@ -143,7 +144,7 @@ async function noticeIncidents(since: Date, now: Date, limit: number, db: Db): P
           OR (n.status = 'unknown' AND n.attention_required_at IS NOT NULL)
           OR (n.status = 'suppressed' AND n.suppressed_reason IS DISTINCT FROM 'non_production_allowlist'))
         ${cursor}
-      ORDER BY n.created_at, n.id
+      ORDER BY n.created_at, n.id, l.id
       LIMIT ${NOTICE_PAGE}`;
     for (const r of rows) {
       const at = noticeGaveUpAt(
@@ -154,7 +155,7 @@ async function noticeIncidents(since: Date, now: Date, limit: number, db: Db): P
     }
     if (rows.length < NOTICE_PAGE) break;
     const last = rows[rows.length - 1];
-    after = { createdKey: last.created_key, id: last.id };
+    after = { createdKey: last.created_key, id: last.id, linkId: last.link_id };
   }
 
   // No outbox row at all: it could not be written in the sign-in request (the row is queued before the response).

@@ -5,6 +5,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { apiRequest, assertDisposableDb, dbEnabled, params, runId, syntheticPhone } from "../../__tests__/helpers/fixtures";
 import { db, makeOrder } from "../../__tests__/security/_mercury-fixtures";
 import { uuidv7 } from "../../lib/ids";
+import type { Actor } from "../../lib/actor";
 import { resetEnvCache } from "../../lib/env";
 import { startFakeSupabase, type FakeSupabase } from "../../auth/__tests__/fake-supabase-auth";
 import { hookSecretKey, signHookPayload } from "../../auth/auth-hook";
@@ -52,6 +53,25 @@ function startCookieOf(res: Response): string | null {
 }
 
 const joinCookies = (...c: (string | null | undefined)[]) => c.filter(Boolean).join("; ") || undefined;
+
+type SentEmail = { to: string; subject: string; text: string; html: string };
+
+/**
+ * The `emailAdapter.send` calls made for these outbox rows, picked by the provider idempotency key (the row id),
+ * so the sign-in code emails sent to the same address are never counted (review 122 H1). `send` is overloaded, so
+ * its calls are typed from the last overload: read the options through `unknown[]` (review 122 H2).
+ */
+function sendsFor(send: { mock: { calls: unknown[][] } }, rowIds: readonly string[]): SentEmail[] {
+  return send.mock.calls
+    .filter((c) => rowIds.includes(((c as unknown[])[1] as { idempotencyKey?: string } | undefined)?.idempotencyKey ?? ""))
+    .map((c) => (c as unknown[])[0] as SentEmail);
+}
+
+/** True when `body` names this booking reference on its own (not as the start of a longer one). */
+const mentions = (body: string, reference: string) => new RegExp(`(?<![0-9A-Za-z-])${reference}(?![0-9])`).test(body);
+
+/** The "not me" tokens a notice body carries, from the URL fragments. */
+const notMeTokens = (body: string) => [...body.matchAll(/\/booking\/not-me#([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
 
 async function startCode(address: string, headers: Record<string, string> = { "x-forwarded-for": ip() }) {
   return r.start.POST(apiRequest("/api/auth/email/start", { body: { email: address }, headers }), CTX);
@@ -894,7 +914,7 @@ describe.skipIf(!dbEnabled)("Group B: customer sign-in on Supabase Auth (disposa
         await prisma.order.update({ where: { id: o.id }, data: { customerId: holder.id } });
         const linkId = uuidv7();
         await prisma.orderAccountLink.create({ data: { id: linkId, orderId: o.id, customerId: holder.id, rule: "guest_session", attachedAt: new Date() } });
-        const q = await notificationService.queueAccountLinkNotice({ linkId, orderId: o.id, recipient: exampleEmail(label) });
+        const q = await notificationService.queueAccountLinkNotice({ recipient: exampleEmail(label), links: [{ linkId, orderId: o.id }] });
         if (!q || "duplicate" in q) throw new Error("expected a queued notice row");
         return q;
       };
@@ -917,6 +937,233 @@ describe.skipIf(!dbEnabled)("Group B: customer sign-in on Supabase Auth (disposa
       const sent = await notificationService.sendQueuedAccountLinkNotice({ ...lapsed, claimUntil: past });
       expect(sent?.outcome).not.toBe("queued");
       expect((await prisma.notification.findUniqueOrThrow({ where: { id: lapsed.row.id } })).status).not.toBe("queued");
+    });
+
+    it("one sign-in that attaches several orders queues one summary notice listing each booking with its own not-me link; a repeat is a duplicate (owner decision 30 Nov 2026)", async () => {
+      const { emailAdapter } = await import("../../notifications/email.adapter");
+      const { notificationService } = await import("../notification.service");
+      const to = email("digest");
+      const orders: Awaited<ReturnType<typeof guestOrder>>[] = [];
+      for (let i = 0; i < 3; i++) orders.push(await guestOrder(`digest-${i}`, { contact: to }));
+      const send = vi.spyOn(emailAdapter, "send");
+      try {
+        const res = await signIn(to);
+        expect(res.body.attachedOrders).toBe(3);
+        const links = await prisma.orderAccountLink.findMany({ where: { orderId: { in: orders.map((o) => o.id) } } });
+        expect(links).toHaveLength(3);
+        // Every link points at the same row: one row, one email.
+        const nids = new Set(links.map((l) => l.notificationId));
+        expect(nids.size).toBe(1);
+        const nid = [...nids][0]!;
+        expect(await prisma.notification.count({ where: { event: "ACCOUNT_BOOKING_ATTACHED", recipient: to } })).toBe(1);
+        const n = await prisma.notification.findUniqueOrThrow({ where: { id: nid } });
+        expect(n.status).toBe("sent");
+        expect(n.dedupKey).toContain("ACCOUNT_BOOKING_ATTACHED:email:set:");
+        const payload = n.payload as { kind: string; linkIds: string[] };
+        expect(payload.kind).toBe("account_link_notice");
+        expect([...payload.linkIds].sort()).toEqual(links.map((l) => l.id).sort());
+        // The row's order is the first attached one.
+        expect(n.orderId).toBe(links.find((l) => l.id === payload.linkIds[0])!.orderId);
+        expect(JSON.stringify(n.payload)).not.toMatch(/token|not-me|#/i);
+        // The tokens are kept only until the outcome is known.
+        for (const l of links) expect(l.disputeTokenCiphertext).toBeNull();
+
+        // One email under the row's id; the sign-in code email to the same address is not a notice.
+        const sends = sendsFor(send, [nid]);
+        expect(sends).toHaveLength(1);
+        const msg = sends[0];
+        expect(msg.to).toBe(to);
+        expect(msg.subject).toBe("3 bookings were added to an account");
+        for (const o of orders) {
+          expect(msg.text).toContain(`Booking ${o.reference}, added on`);
+          expect(msg.html).toContain(`This was not me (${o.reference})`);
+        }
+        const fragments = new Set(notMeTokens(msg.text));
+        // Three distinct tokens, each the one whose hash is on its own link.
+        expect(fragments.size).toBe(3);
+        expect(new Set([...fragments].map(sha))).toEqual(new Set(links.map((l) => l.disputeTokenHash)));
+
+        // Idempotent: queueing the same attaches again, in any order, is the same message and sends nothing.
+        const again = await notificationService.queueAccountLinkNotice({ recipient: to, links: [...links].reverse().map((l) => ({ linkId: l.id, orderId: l.orderId })) });
+        expect(again && "duplicate" in again ? again.duplicate.id : null).toBe(nid);
+        // A later sign-in finds nothing new to attach and writes no new notice.
+        await signIn(to);
+        expect(await prisma.notification.count({ where: { event: "ACCOUNT_BOOKING_ATTACHED", recipient: to } })).toBe(1);
+        expect(sendsFor(send, [nid])).toHaveLength(1);
+
+        // Staff see the summary row on every booking it covers, not only the first (review 122 M3).
+        const { opsQueueService } = await import("../ops-queue.service");
+        const { ROLE_PERMISSIONS } = await import("../../lib/permissions");
+        const ops: Actor = { type: "admin", id: uuidv7(), roles: ["ops"], permissions: new Set(ROLE_PERMISSIONS.ops) };
+        for (const o of orders) {
+          const detail = await opsQueueService.orderDetail(ops, o.reference);
+          expect(detail?.notifications.map((x) => x.id)).toContain(nid);
+        }
+      } finally {
+        send.mockRestore();
+      }
+    });
+
+    it("a notice row queued before the summary email (single-link payload) still renders and sends after deploy", async () => {
+      const { emailAdapter } = await import("../../notifications/email.adapter");
+      const { notificationService } = await import("../notification.service");
+      const { encryptFor } = await import("../../lib/crypto");
+      const label = "old-payload";
+      const o = await guestOrder(label);
+      const holder = await prisma.customer.create({ data: { id: uuidv7(), fullName: `zz-sec-${run}` } });
+      await prisma.order.update({ where: { id: o.id }, data: { customerId: holder.id } });
+      const token = randomBytes(32).toString("base64url");
+      const linkId = uuidv7();
+      const nid = uuidv7();
+      const at = new Date(Date.now() - 5 * 60_000);
+      await prisma.notification.create({
+        data: { id: nid, event: "ACCOUNT_BOOKING_ATTACHED", channel: "email", recipient: email(label), orderId: o.id, payload: { kind: "account_link_notice", linkId }, status: "queued", attempt: 1, lockedUntil: new Date(at.getTime() + 1000), createdAt: at },
+      });
+      await prisma.orderAccountLink.create({
+        data: { id: linkId, orderId: o.id, customerId: holder.id, rule: "guest_session", attachedAt: at, notificationId: nid, disputeTokenHash: sha(token), disputeTokenCiphertext: encryptFor("capability_tokens", token), disputeExpiresAt: new Date(Date.now() + 86_400_000) },
+      });
+      const send = vi.spyOn(emailAdapter, "send");
+      try {
+        await notificationService.retryFailed(50, new Date(), { ids: [nid] });
+        const sends = sendsFor(send, [nid]);
+        expect(sends).toHaveLength(1);
+        const msg = sends[0];
+        expect(msg.subject).toBe(`Booking ${o.reference} was added to an account`);
+        expect(msg.text).toContain(`/booking/not-me#${token}`);
+        expect(msg.html).toContain(">This was not me</a>");
+      } finally {
+        send.mockRestore();
+      }
+      expect((await prisma.notification.findUniqueOrThrow({ where: { id: nid } })).status).toBe("sent");
+      expect((await prisma.orderAccountLink.findUniqueOrThrow({ where: { id: linkId } })).disputeTokenCiphertext).toBeNull();
+    });
+
+    it("one sign-in that attaches bookings for two verified addresses: each address gets one email with only its own bookings and tokens (review 122 M4)", async () => {
+      const { emailAdapter } = await import("../../notifications/email.adapter");
+      const gs = await guestSession();
+      const mine = await guestOrder("two-mine"); // rule (a): the signer's own verified address
+      const theirs = await guestOrder("two-theirs", { guestSessionId: gs.id }); // rule (b): another buyer's verified address
+      const send = vi.spyOn(emailAdapter, "send");
+      try {
+        const res = await signIn(email("two-mine"), { cookie: gs.cookie });
+        expect(res.body.attachedOrders).toBe(2);
+        const links = await prisma.orderAccountLink.findMany({ where: { orderId: { in: [mine.id, theirs.id] } } });
+        expect(links).toHaveLength(2);
+        const linkOf = (orderId: string) => links.find((l) => l.orderId === orderId)!;
+        expect(linkOf(mine.id).notificationId).not.toBe(linkOf(theirs.id).notificationId);
+        const cases = [
+          { own: mine, other: theirs, to: email("two-mine") },
+          { own: theirs, other: mine, to: email("two-theirs") },
+        ];
+        for (const { own, other, to } of cases) {
+          const nid = linkOf(own.id).notificationId!;
+          const row = await prisma.notification.findUniqueOrThrow({ where: { id: nid } });
+          expect(row.recipient).toBe(to);
+          expect(row.status).toBe("sent");
+          expect(row.payload).toEqual({ kind: "account_link_notice", linkId: linkOf(own.id).id });
+          const sends = sendsFor(send, [nid]);
+          expect(sends).toHaveLength(1);
+          expect(sends[0].to).toBe(to);
+          expect(sends[0].subject).toBe(`Booking ${own.reference} was added to an account`);
+          expect(mentions(sends[0].text, other.reference) || mentions(sends[0].html, other.reference)).toBe(false);
+          expect(notMeTokens(sends[0].text).map(sha)).toEqual([linkOf(own.id).disputeTokenHash]);
+        }
+      } finally {
+        send.mockRestore();
+      }
+    });
+
+    it("send-time changes to a queued summary: a detached booking is left out, all detached is link_detached, an unreadable token fails the whole message, and giving up clears every token (review 122 M1, M4)", async () => {
+      const { emailAdapter } = await import("../../notifications/email.adapter");
+      const { notificationService, MAX_ATTEMPTS } = await import("../notification.service");
+      const { encryptFor } = await import("../../lib/crypto");
+      const holder = await prisma.customer.create({ data: { id: uuidv7(), fullName: `zz-sec-${run}` } });
+      const attach = async (label: string) => {
+        const o = await guestOrder(label);
+        await prisma.order.update({ where: { id: o.id }, data: { customerId: holder.id } });
+        const token = randomBytes(32).toString("base64url");
+        const linkId = uuidv7();
+        await prisma.orderAccountLink.create({
+          data: { id: linkId, orderId: o.id, customerId: holder.id, rule: "guest_session", attachedAt: new Date(), disputeTokenHash: sha(token), disputeTokenCiphertext: encryptFor("capability_tokens", token), disputeExpiresAt: new Date(Date.now() + 86_400_000) },
+        });
+        return { o, linkId, token };
+      };
+      const queue = async (label: string, set: { o: { id: string }; linkId: string }[]) => {
+        const q = await notificationService.queueAccountLinkNotice({ recipient: email(label), links: set.map((x) => ({ linkId: x.linkId, orderId: x.o.id })) });
+        if (!q || "duplicate" in q) throw new Error("expected a queued notice row");
+        return q;
+      };
+      const detach = (linkIds: string[]) => prisma.orderAccountLink.updateMany({ where: { id: { in: linkIds } }, data: { detachedAt: new Date(), detachReason: "staff", disputeTokenCiphertext: null } });
+      const rowOf = (id: string) => prisma.notification.findUniqueOrThrow({ where: { id } });
+      const ciphertexts = async (set: { linkId: string }[]) => (await prisma.orderAccountLink.findMany({ where: { id: { in: set.map((x) => x.linkId) } }, select: { disputeTokenCiphertext: true } })).map((l) => l.disputeTokenCiphertext);
+
+      const send = vi.spyOn(emailAdapter, "send");
+      try {
+        // One of three detached before the send (staff, or its own link from an earlier delivery): the email lists two.
+        const part = [await attach("partial-1"), await attach("partial-2"), await attach("partial-3")];
+        const qPart = await queue("partial", part);
+        await detach([part[1].linkId]);
+        expect((await notificationService.sendQueuedAccountLinkNotice(qPart))?.outcome).toBe("sent");
+        const partSends = sendsFor(send, [qPart.row.id]);
+        expect(partSends).toHaveLength(1);
+        expect(partSends[0].subject).toBe("2 bookings were added to an account");
+        expect(mentions(partSends[0].text, part[0].o.reference)).toBe(true);
+        expect(mentions(partSends[0].text, part[2].o.reference)).toBe(true);
+        expect(mentions(partSends[0].text, part[1].o.reference) || mentions(partSends[0].html, part[1].o.reference)).toBe(false);
+        expect(notMeTokens(partSends[0].text)).toEqual([part[0].token, part[2].token]);
+        expect(await ciphertexts(part)).toEqual([null, null, null]);
+
+        // Every booking detached: nothing left to tell, and not a failure staff are alerted to.
+        const gone = [await attach("gone-1"), await attach("gone-2")];
+        const qGone = await queue("gone", gone);
+        await detach(gone.map((x) => x.linkId));
+        await notificationService.sendQueuedAccountLinkNotice(qGone);
+        expect(sendsFor(send, [qGone.row.id])).toHaveLength(0);
+        expect(await rowOf(qGone.row.id)).toMatchObject({ status: "failed", providerError: "definite:link_detached" });
+
+        // One attached booking's token cannot be read: no email without its control, the whole row fails for staff.
+        const bad = [await attach("badtoken-1"), await attach("badtoken-2")];
+        const qBad = await queue("badtoken", bad);
+        await prisma.orderAccountLink.update({ where: { id: bad[1].linkId }, data: { disputeTokenCiphertext: null } });
+        await notificationService.sendQueuedAccountLinkNotice(qBad);
+        expect(sendsFor(send, [qBad.row.id])).toHaveLength(0);
+        expect(await rowOf(qBad.row.id)).toMatchObject({ status: "failed", providerError: "definite:token_unavailable" });
+        expect(await ciphertexts(bad)).toEqual([null, null]);
+
+        // An ambiguous summary row handed to a human: never re-sent, and every booking's kept token is cleared.
+        const held = [await attach("held-1"), await attach("held-2")];
+        const qHeld = await queue("held", held);
+        await prisma.notification.update({ where: { id: qHeld.row.id }, data: { status: "unknown", attempt: MAX_ATTEMPTS, lockedUntil: null, providerError: "unknown:timeout" } });
+        await notificationService.retryFailed(50, new Date(), { ids: [qHeld.row.id] });
+        expect(sendsFor(send, [qHeld.row.id])).toHaveLength(0);
+        expect((await rowOf(qHeld.row.id)).attentionRequiredAt).not.toBeNull();
+        expect(await ciphertexts(held)).toEqual([null, null]);
+      } finally {
+        send.mockRestore();
+      }
+    });
+
+    it("notice alerts: a failed summary notice raises one incident per booking it covers; a sent one covers them all", async () => {
+      const { accountIncidents } = await import("../account-alerts");
+      const holder = await prisma.customer.create({ data: { id: uuidv7(), fullName: `zz-sec-${run}` } });
+      const recent = new Date(Date.now() - 60_000);
+      const summary = async (label: string, status: "failed" | "sent") => {
+        const nid = uuidv7();
+        const os = [await guestOrder(`${label}-1`), await guestOrder(`${label}-2`)];
+        const linkIds = os.map(() => uuidv7());
+        await prisma.notification.create({
+          data: { id: nid, event: "ACCOUNT_BOOKING_ATTACHED", channel: "email", recipient: email(label), orderId: os[0].id, payload: { kind: "account_link_notice", linkIds }, status, providerError: status === "failed" ? "definite:invalid_recipient" : null, attempt: 1, createdAt: recent, failedAt: status === "failed" ? recent : null, sentAt: status === "sent" ? recent : null },
+        });
+        await prisma.orderAccountLink.createMany({ data: os.map((o, i) => ({ id: linkIds[i], orderId: o.id, customerId: holder.id, rule: "guest_session", attachedAt: recent, notificationId: nid })) });
+        return linkIds;
+      };
+      const failed = await summary("alerts-summary-failed", "failed");
+      const sent = await summary("alerts-summary-sent", "sent");
+      const incidents = (await accountIncidents(new Date(Date.now() - 10 * 60_000), new Date())).filter((i) => i.kind === "account_attach_notice_failed");
+      const ids = incidents.map((i) => i.entityId);
+      for (const id of failed) expect(ids.filter((x) => x === id)).toHaveLength(1);
+      // A link covered by a sent summary row is notified: neither failed nor missing.
+      for (const id of sent) expect(ids).not.toContain(id);
     });
 
     it("notice alerts: a suppressed notice counts as not sent; failed notices of detached links never hide a new failure (re-review 103b N5, N7)", async () => {

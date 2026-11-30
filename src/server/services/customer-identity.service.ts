@@ -53,8 +53,9 @@ import type { JWTVerifyGetKey } from "jose";
  *     phone-less customer is created; a closed account is refused;
  *     the attach rules run (`attachGuestOrders`); the OUTLYY session row is
  *     written;
- *  4. after commit, before the response, one queued notice row per attached
- *     order; the sends run after the response (`defer`).
+ *  4. after commit, before the response, one queued notice row per notice
+ *     recipient, listing every order this sign-in attached for it (one
+ *     summary email); the sends run after the response (`defer`).
  *
  * The attach rules (owner Q10), the only way a guest order joins an account:
  *  (a) the account's email was verified by this sign-in (our email code for
@@ -480,6 +481,17 @@ export async function attachGuestOrders(
   return { attached, capped: false };
 }
 
+/** The attaches of one sign-in grouped by notice recipient, each group in attach order (pure, exported for tests). */
+export function noticeGroups(attached: readonly AttachedOrder[]): Map<string, { linkId: string; orderId: string }[]> {
+  const groups = new Map<string, { linkId: string; orderId: string }[]>();
+  for (const a of attached) {
+    const group = groups.get(a.recipient) ?? [];
+    group.push({ linkId: a.linkId, orderId: a.orderId });
+    groups.set(a.recipient, group);
+  }
+  return groups;
+}
+
 /* ------------------------------------------------------------ common tail */
 
 export interface SignInOutcome {
@@ -573,14 +585,16 @@ export async function completeSignIn(input: TailInput): Promise<SignInOutcome> {
   const attach = minted.extra ?? { attached: [], capped: false };
   // After commit (finding 5; re-review 103b N4): the notice rows are written now, before the response, so a send
   // that never runs (the function stopped after the response) is still made by the outbox sweep once the row's
-  // claim lapses. Only the sends wait until after the response: up to 20 provider calls cannot time out the
-  // request after the session and the attach are committed but before the cookie is set. A failed send never
-  // undoes the attach: the sweep retries the row, and a notice that fails for good, ends suppressed, or whose row
-  // could not be written, raises `account_attach_notice_failed` for staff (account-alerts.ts).
+  // claim lapses. Only the sends wait until after the response: provider calls cannot time out the request after
+  // the session and the attach are committed but before the cookie is set. A failed send never undoes the attach:
+  // the sweep retries the row, and a notice that fails for good, ends suppressed, or whose row could not be
+  // written, raises `account_attach_notice_failed` for staff (account-alerts.ts).
+  // One email per sign-in and recipient lists every booking attached to it (owner decision, 30 Nov 2026): rule (b)
+  // writes to each order's own verified address, so the bookings are grouped by recipient, in attach order.
   if (attach.attached.length) {
     const queued: QueuedAccountLinkNotice[] = [];
-    for (const a of attach.attached) {
-      const q = await notificationService.queueAccountLinkNotice({ linkId: a.linkId, orderId: a.orderId, recipient: a.recipient });
+    for (const [recipient, links] of noticeGroups(attach.attached)) {
+      const q = await notificationService.queueAccountLinkNotice({ recipient, links });
       if (q && !("duplicate" in q)) queued.push(q);
     }
     if (queued.length) {

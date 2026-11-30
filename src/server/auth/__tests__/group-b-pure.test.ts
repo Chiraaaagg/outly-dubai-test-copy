@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { decideVerifiedEmail, confirmedPhone, emailStartLimits, otpSentNothing, signInCodeDailyBudget, signupClaimFor, selectAttachable, ATTACH_CAP, ATTACH_SCAN_LIMIT, EMAIL_START_LIMITS, EMAIL_VERIFY_LIMITS, type AttachCandidate } from "../../services/customer-identity.service";
+import { decideVerifiedEmail, confirmedPhone, emailStartLimits, noticeGroups, otpSentNothing, signInCodeDailyBudget, signupClaimFor, selectAttachable, ATTACH_CAP, ATTACH_SCAN_LIMIT, EMAIL_START_LIMITS, EMAIL_VERIFY_LIMITS, type AttachCandidate } from "../../services/customer-identity.service";
 import { accountIncidents, noticeGaveUpAt, volumeCrossings } from "../../services/account-alerts";
 import { budgetWindowStart, signInBudgetCrossings } from "../signin-code-budget";
 import { codeStepMessage, cookieBlockedMessage, CODE_TIMED_OUT_MESSAGE, emailStepMessage, waitWords } from "@/components/auth/email-code-messages";
 import { createHash } from "node:crypto";
-import { MAX_ATTEMPTS, RETRY_WINDOW_MS } from "../../services/notification.service";
+import { ACCOUNT_LINK_NOTICE_MAX_LINKS, MAX_ATTEMPTS, parseAccountLinkRef, RETRY_WINDOW_MS } from "../../services/notification.service";
 import { inquiryNeedsVerification } from "../../services/inquiry.service";
 import { supabaseUrlProblem } from "../../lib/env";
-import { notMeLink, renderAccountLinkNotice, renderSignInCode } from "../../notifications/auth-templates";
+import { notMeLink, renderAccountLinkDigest, renderAccountLinkNotice, renderSignInCode, type AccountLinkNoticeItem } from "../../notifications/auth-templates";
+import { MAX_SUBJECT_LENGTH } from "../../notifications/templates";
 import { loginDescription, maskEmail, normaliseEmail, parseLoginNotice, hasAnySignInOption } from "@/lib/customer-auth-options";
 import { buildCsp, edgePolicy } from "@/proxy";
 import { SupabaseAuthError, type SupabaseUser } from "../supabase-auth.client";
@@ -75,6 +76,110 @@ describe("Group B emails", () => {
     expect(r.text).toContain("same browser that paid");
     expect(r.html).toContain(link);
     expect(() => notMeLink("https://outlyy.com", "short")).toThrow();
+  });
+
+  /* One summary email per sign-in (owner decision, 30 Nov 2026). */
+  const tokenOf = (i: number) => String.fromCharCode(65 + i).repeat(43);
+  const booking = (i: number, over: Partial<AccountLinkNoticeItem> = {}): AccountLinkNoticeItem => ({
+    orderReference: `OUT-${100 + i}`,
+    rule: i % 2 ? "guest_session" : "verified_email",
+    attachedLabel: "30 Nov 2026, 09:12 Dubai time",
+    notMeLink: notMeLink("https://outlyy.com", tokenOf(i)),
+    expiresLabel: "30 Dec 2026",
+    ...over,
+  });
+
+  it("attach summary of one booking reads as the single notice (singular)", () => {
+    const one = renderAccountLinkDigest({ bookings: [booking(0)], supportEmail: "help@outlyy.test" });
+    expect(one).toEqual(renderAccountLinkNotice({ ...booking(0), supportEmail: "help@outlyy.test" }));
+    expect(one.subject).toBe("Booking OUT-100 was added to an account");
+    // The exact one-booking email sent before the summary (review 122 L2): text in full, the HTML's parts.
+    expect(one.text).toBe(
+      [
+        "Booking OUT-100 was added to an OUTLYY account on 30 Nov 2026, 09:12 Dubai time, because someone signed in to an OUTLYY account with this email address, confirmed by a one-time code or by Google.",
+        "If that was you, there is nothing to do: the booking is in your account, and your booking links still work.",
+        `If it was not you, remove the booking from that account: https://outlyy.com/booking/not-me#${tokenOf(0)}`,
+        "The link works once, until 30 Dec 2026. Our team is told when it is used.",
+      ].join("\n\n"),
+    );
+    expect(one.html).toContain(">A booking was added to an account</h1>");
+    expect(one.html).toContain(
+      '<p style="margin:0 0 12px;line-height:1.5">Booking <strong>OUT-100</strong> was added to an OUTLYY account on 30 Nov 2026, 09:12 Dubai time, because someone signed in to an OUTLYY account with this email address, confirmed by a one-time code or by Google.</p>' +
+        '<p style="margin:0 0 12px;line-height:1.5">If that was you, there is nothing to do: the booking is in your account, and your booking links still work.</p>' +
+        '<p style="margin:0 0 12px;line-height:1.5">If it was not you:</p>' +
+        `<p style="margin:0 0 12px;line-height:1.5"><a href="https://outlyy.com/booking/not-me#${tokenOf(0)}" style="display:inline-block;background:#1c1917;color:#fff;padding:10px 16px;border-radius:999px;text-decoration:none">This was not me</a></p>` +
+        '<p style="margin:0 0 12px;line-height:1.5">The link works once, until 30 Dec 2026. Our team is told when it is used.</p>',
+    );
+    expect(one.text).not.toMatch(/bookings were added/);
+    expect(one.html).toContain(">This was not me</a>");
+    expect(() => renderAccountLinkDigest({ bookings: [] })).toThrow();
+  });
+
+  it("attach summary of five bookings: one subject, every booking in order with its own not-me link, text and HTML", () => {
+    const five = [0, 1, 2, 3, 4].map((i) => booking(i));
+    const r = renderAccountLinkDigest({ bookings: five });
+    expect(r.subject).toBe("5 bookings were added to an account");
+    expect(r.subject!.length).toBeLessThanOrEqual(MAX_SUBJECT_LENGTH);
+    expect(r.text.startsWith("5 bookings were added to an OUTLYY account:")).toBe(true);
+    let at = -1;
+    for (const [i, b] of five.entries()) {
+      // Each booking once, in attach order, with its own link (token in the fragment) in both parts.
+      const pos = r.text.indexOf(`Booking ${b.orderReference}, added on`);
+      expect(pos).toBeGreaterThan(at);
+      at = pos;
+      expect(r.text.split(b.notMeLink)).toHaveLength(2);
+      expect(r.html!.split(`href="${b.notMeLink}"`)).toHaveLength(2);
+      expect(r.html).toContain(`This was not me (${b.orderReference})`);
+      expect(b.notMeLink).toContain(`#${tokenOf(i)}`);
+    }
+    expect(r.text).toContain("same browser that paid");
+    expect(r.text).toContain("confirmed by a one-time code or by Google");
+    expect(r.text).toContain("the bookings are in your account");
+    expect(r.html!.match(/<li /g)).toHaveLength(5);
+  });
+
+  it("attach summary escapes every field in the HTML part", () => {
+    const evil = booking(0, { orderReference: `OUT-<b>"&'`, attachedLabel: "<i>today</i>", expiresLabel: "<script>x</script>" });
+    for (const r of [renderAccountLinkDigest({ bookings: [evil, booking(1)] }), renderAccountLinkDigest({ bookings: [evil] })]) {
+      expect(r.html).not.toContain("<b>");
+      expect(r.html).not.toContain("<i>today");
+      expect(r.html).not.toContain("<script>");
+      expect(r.html).toContain("OUT-&lt;b&gt;&quot;&amp;&#39;");
+    }
+    const long = renderAccountLinkDigest({ bookings: [booking(0, { orderReference: `OUT-${"9".repeat(120)}` })] });
+    expect(long.subject!.length).toBeLessThanOrEqual(MAX_SUBJECT_LENGTH);
+  });
+
+  it("attach notice payloads: the single-link shape written before the summary and the link-set shape both read", () => {
+    const a = "0190f2c4-1111-7000-8000-000000000001";
+    const b = "0190f2c4-1111-7000-8000-000000000002";
+    expect(parseAccountLinkRef({ kind: "account_link_notice", linkId: a })).toEqual({ linkIds: [a] });
+    expect(parseAccountLinkRef({ kind: "account_link_notice", linkIds: [b, a] })).toEqual({ linkIds: [b, a] });
+    for (const bad of [
+      null,
+      "x",
+      [a],
+      { kind: "other", linkId: a },
+      { kind: "account_link_notice" },
+      { kind: "account_link_notice", linkId: "not-a-uuid" },
+      { kind: "account_link_notice", linkIds: [] },
+      { kind: "account_link_notice", linkIds: [a, a] },
+      { kind: "account_link_notice", linkIds: [a, 7] },
+      { kind: "account_link_notice", linkIds: a },
+      { kind: "account_link_notice", linkIds: Array.from({ length: ACCOUNT_LINK_NOTICE_MAX_LINKS + 1 }, (_, i) => `0190f2c4-1111-7000-8000-${String(i).padStart(12, "0")}`) },
+    ]) {
+      expect(parseAccountLinkRef(bad)).toBeNull();
+    }
+    expect(ACCOUNT_LINK_NOTICE_MAX_LINKS).toBeGreaterThanOrEqual(ATTACH_CAP);
+  });
+
+  it("attach notices are grouped by recipient, each group in attach order", () => {
+    const at = (n: number, recipient: string, rule: "verified_email" | "guest_session" = "verified_email") => ({ linkId: `l${n}`, orderId: `o${n}`, reference: `OUT-${n}`, rule, recipient });
+    const groups = noticeGroups([at(1, "me@example.com"), at(2, "buyer@example.com", "guest_session"), at(3, "me@example.com"), at(4, "me@example.com")]);
+    expect([...groups.keys()]).toEqual(["me@example.com", "buyer@example.com"]);
+    expect(groups.get("me@example.com")).toEqual([{ linkId: "l1", orderId: "o1" }, { linkId: "l3", orderId: "o3" }, { linkId: "l4", orderId: "o4" }]);
+    expect(groups.get("buyer@example.com")).toEqual([{ linkId: "l2", orderId: "o2" }]);
+    expect(noticeGroups([]).size).toBe(0);
   });
 });
 
@@ -335,7 +440,7 @@ describe("/login description names only the options the page shows", () => {
   });
 });
 
-describe("notice alerts page by (created_at, id), never OFFSET, and only over recent links (re-review 103c D5)", () => {
+describe("notice alerts page by (created_at, id, link id), never OFFSET, and only over recent links (re-review 103c D5)", () => {
   it("the second page starts after the last row of the first; every query is bounded on attached_at", async () => {
     const now = new Date("2031-03-04T12:00:00Z");
     const since = new Date("2031-03-04T11:00:00Z");
@@ -374,7 +479,46 @@ describe("notice alerts page by (created_at, id), never OFFSET, and only over re
     const fragment = (c: { values: unknown[] }) => c.values.find((v): v is { sql: string; values: unknown[] } => typeof v === "object" && v !== null && "sql" in v && "values" in v);
     expect(fragment(calls[0])?.sql ?? "").toBe("");
     const second = fragment(calls[1]);
-    expect(second?.sql).toMatch(/\(n\.created_at, n\.id\) > \(\?::timestamptz, \?::uuid\)/);
-    expect(second?.values).toEqual(["2031-03-04 11:30:00.000123+00", row(499).id]);
+    expect(second?.sql).toMatch(/\(n\.created_at, n\.id, l\.id\) > \(\?::timestamptz, \?::uuid, \?::uuid\)/);
+    expect(second?.values).toEqual(["2031-03-04 11:30:00.000123+00", row(499).id, row(499).link_id]);
+    expect(calls[0].text).toMatch(/ORDER BY n\.created_at, n\.id, l\.id/);
+  });
+
+  it("a summary notice whose links straddle a page boundary: the next page resumes at the next link of the same row", async () => {
+    const now = new Date("2031-03-04T12:00:00Z");
+    const since = new Date("2031-03-04T11:00:00Z");
+    const at = new Date("2031-03-04T11:30:00Z");
+    const summaryId = "0190f7a2-0000-7000-8000-00000000ffff";
+    const row = (n: number, id = `0190f7a2-0000-7000-8000-${String(n).padStart(12, "0")}`) => ({
+      id,
+      status: "failed",
+      provider_error: "definite:invalid_recipient",
+      suppressed_reason: null,
+      attempt: 1,
+      created_at: at,
+      created_key: "2031-03-04 11:30:00.000123+00",
+      failed_at: at,
+      attention_required_at: null,
+      link_id: `0190f7a2-0000-7000-9000-${String(n).padStart(12, "0")}`,
+      order_id: `0190f7a2-0000-7000-a000-${String(n).padStart(12, "0")}`,
+      reference: `OUT-${200000 + n}`,
+    });
+    // The first page ends on the first two links of one summary row; its third link is on the next page.
+    const first = [...Array.from({ length: 498 }, (_, i) => row(i)), row(498, summaryId), row(499, summaryId)];
+    const pages = [first, [row(500, summaryId)]];
+    const calls: { values: unknown[] }[] = [];
+    const fake = {
+      orderAccountLink: { findMany: async () => [] },
+      auditLog: { findMany: async () => [] },
+      $queryRaw: async (_strings: TemplateStringsArray, ...values: unknown[]) => {
+        calls.push({ values });
+        return pages[calls.length - 1] ?? [];
+      },
+    } as unknown as Parameters<typeof accountIncidents>[3];
+    const out = (await accountIncidents(since, now, 100, fake)).filter((i) => i.kind === "account_attach_notice_failed");
+    expect(out.map((i) => i.entityId)).toEqual(expect.arrayContaining([row(498).link_id, row(499).link_id, row(500).link_id]));
+    expect(out).toHaveLength(501);
+    const cursor = calls[1].values.find((v): v is { values: unknown[] } => typeof v === "object" && v !== null && "sql" in v);
+    expect(cursor?.values).toEqual(["2031-03-04 11:30:00.000123+00", summaryId, row(499).link_id]);
   });
 });
