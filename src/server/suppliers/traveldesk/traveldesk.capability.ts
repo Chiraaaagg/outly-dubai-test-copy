@@ -487,10 +487,14 @@ export function deriveCapabilities(payload: unknown): DerivedCapability {
   else reasons.push("price_basis_unknown");
 
   // Slot units. TravelDesk answered Q7 on 23 Nov 2026 (doc 29 §8.7): `numberOfUnits` counts vehicles, e.g.
-  // "2 jet skis with 2 people each", and availability may list one row per vehicle under one `timeSlotId`
-  // (doc 22 §32.28). On a shared offer priced per person only, a whole count of 1 or more changes nothing the
-  // guest buys: each seat is priced alone, and the quote checks one row's `left` at a time, never a sum across
-  // vehicles, so a party larger than any one vehicle is refused. Every other case still waits for review:
+  // "2 jet skis with 2 people each". On a shared offer priced per person only, a whole count of 1 or more changes
+  // nothing the guest buys: each seat is priced alone. What holds whatever rows TravelDesk sends: the quote checks
+  // one availability row's `left` at a time, never a sum across rows, so a party never exceeds one row's `left`,
+  // and TravelDesk itself refuses at reserve, before capture, when no row fits. That a row is one vehicle comes
+  // only from TravelDesk's documentation (doc 22 §32.28: rows may repeat a `timeSlotId`, one per unit); no such
+  // row has been observed (30 Nov 2026: no snapshot rows or bookings for the offers this clears, and no repeated
+  // slot id in any snapshot). If rows are per vehicle, a party larger than one vehicle is refused; if one row sums
+  // the vehicles, a party up to that total is quoted. Every other case still waits for review:
   //  - 0, which is also how the codec keeps a value that was not a whole number (`slotUnitsFrom`), or below 0;
   //  - a per-unit or per person plus per unit price (private units stay inquiry, owner decision 7);
   //  - a private or unknown private type.

@@ -465,14 +465,12 @@ export function quoteSlot(input: SlotQuoteInput): SupplierQuoteResult {
       reasons.push("sold_out");
       continue;
     }
-    // Rows may repeat one slot id, one per vehicle (`numberOfUnits`, TravelDesk Q7, 23 Nov 2026). The booking names
-    // only the id and times, and TravelDesk books the first of those rows with enough seats. Price only that row:
-    // if an earlier row of the same id would be booked but failed a check above, refuse rather than price a later one.
-    // Seats are never summed across rows: each row's own `left` must hold the whole party.
-    const booked = group.find(
-      (x) => x.timeSlotId === r.timeSlotId && x.price.isBookable && x.seatsLeft > 0 && (CAPACITY_SENTINELS.has(x.seatsLeft) || perTripPriced(offer, x.price) || x.seatsLeft >= seats),
-    );
-    if (booked !== r) {
+    // Rows may repeat one slot id, one per unit (doc 22 §32.28; `numberOfUnits`, TravelDesk Q7, 23 Nov 2026). The
+    // booking names only the id and times, and TravelDesk books the first of those rows with enough seats. Price only
+    // that row: if an earlier row of the same id would be booked but failed a check above, refuse rather than price a
+    // later one. Seats are never summed across rows: one row's own `left` must hold the whole party.
+    const sameId = group.filter((x) => x.timeSlotId === r.timeSlotId);
+    if (rowTravelDeskTakes(sameId, seats, (x) => CAPACITY_SENTINELS.has(x.seatsLeft) || perTripPriced(offer, x.price)) !== r) {
       reasons.push("availability_unknown");
       continue;
     }
@@ -610,12 +608,18 @@ function dateOnlyCharge(offer: StoredOffer, r: TravelDeskAvailabilityRow, servic
  * The row TravelDesk itself would book at one start (review 92 B7-01): the
  * booking sends only the slot id and times, and TravelDesk takes "the first
  * that has enough available seats left". So: in row order, the first row
- * that is bookable and has `seats` or more seats left, where a capacity
- * sentinel (`left` 99 999 or 999 999) means no seat count is given (owner
- * decision a, 24 Nov 2026) and counts as enough. Null when no row qualifies.
+ * that is bookable and has `seats` or more seats left, where a row whose
+ * capacity is unknown counts as enough. By default that is a capacity
+ * sentinel (`left` 99 999 or 999 999: no seat count given, owner decision a,
+ * 24 Nov 2026); the slot quote also counts a per-trip row (`perTripPriced`,
+ * Q-C8). Null when no row qualifies.
  */
-function rowTravelDeskTakes(rows: readonly TravelDeskAvailabilityRow[], seats: number): TravelDeskAvailabilityRow | null {
-  return rows.find((r) => r.price.isBookable && r.seatsLeft > 0 && (CAPACITY_SENTINELS.has(r.seatsLeft) || r.seatsLeft >= seats)) ?? null;
+function rowTravelDeskTakes(
+  rows: readonly TravelDeskAvailabilityRow[],
+  seats: number,
+  capacityUnknown: (r: TravelDeskAvailabilityRow) => boolean = (r) => CAPACITY_SENTINELS.has(r.seatsLeft),
+): TravelDeskAvailabilityRow | null {
+  return rows.find((r) => r.price.isBookable && r.seatsLeft > 0 && (capacityUnknown(r) || r.seatsLeft >= seats)) ?? null;
 }
 
 /**

@@ -587,8 +587,8 @@ describe("rows that share a start time (OpenAPI TimeSlot remark, AvailabilityDto
     const party = (adults: number): QuoteUnits => ({ adults, children: 0, infants: 0 });
     const sixRows = (left: number) => Array.from({ length: 6 }, () => row({ seatsLeft: left }));
 
-    it("never sums seats across vehicles: a party larger than every vehicle's own `left` is refused, not overbooked", () => {
-      // 6 vehicles × 4 seats = 24 seats in all, yet a party of 5 fits in none of them.
+    it("never sums seats across rows: a party larger than every row's own `left` is refused, not overbooked", () => {
+      // 6 rows × 4 seats = 24 seats in all, yet a party of 5 fits in none of them.
       expect(slot(sixRows(4), { offer: vehicles, units: party(5) })).toEqual({ ok: false, reason: "sold_out" });
       expect(slot([row({ seatsLeft: 2 }), row({ seatsLeft: 2 })], { offer: vehicles, units: party(3) })).toEqual({ ok: false, reason: "sold_out" });
       // A party that fits one vehicle is quoted from that vehicle's row, with that row's seats only.
@@ -605,6 +605,34 @@ describe("rows that share a start time (OpenAPI TimeSlot remark, AvailabilityDto
       const two = offerOf({ timeSlots: [11, 12].map((timeSlotId) => storedSlot({ timeSlotId })) });
       const mixed = [row({ timeSlotId: 11, seatsLeft: 4, price: { date: "2026-11-13" } }), row({ timeSlotId: 12, seatsLeft: 4 })];
       expect(slot(mixed, { offer: two, units: party(3) })).toMatchObject({ ok: true, slotRef: "12@21:00" });
+    });
+
+    it("an earlier row with a capacity sentinel is the one booked: if its price fails, a later row is not priced", () => {
+      const rows = [row({ seatsLeft: 99_999, price: { date: "2026-11-13" } }), row({ seatsLeft: 4 })];
+      expect(slot(rows, { offer: vehicles, units: party(3) })).toEqual({ ok: false, reason: "availability_unknown" });
+      // With a good price the sentinel row itself is quoted, capacity unknown.
+      expect(slot([row({ seatsLeft: 99_999 }), row({ seatsLeft: 4 })], { offer: vehicles, units: party(3) })).toMatchObject({ ok: true, capacity: "unknown", seatsLeft: null });
+    });
+
+    it("an earlier row failing the derived-end check is the one booked: a later row with the right end is not priced", () => {
+      // No stored end: the booking sends start plus the offer's 2 hours (21:00 to 23:00, 1380).
+      const derived = offerOf({ timeSlots: [storedSlot({ endMinutes: null, numberOfUnits: 6 })] });
+      expect(slot([row({ seatsLeft: 4, endMinutes: 1365 }), row({ seatsLeft: 4, endMinutes: 1380 })], { offer: derived, units: party(3) })).toEqual({
+        ok: false,
+        reason: "availability_unknown",
+      });
+      // A first row with too few seats is not booked, so the next one with the right end is priced.
+      expect(slot([row({ seatsLeft: 2, endMinutes: 1365 }), row({ seatsLeft: 4, endMinutes: 1380 })], { offer: derived, units: party(3) })).toMatchObject({ ok: true, seatsLeft: 4 });
+    });
+
+    it("an exact slot reference with repeated rows follows the same rule", () => {
+      const ref = "11@21:00";
+      expect(slot([row({ seatsLeft: 1 }), row({ seatsLeft: 4 })], { offer: vehicles, slotRef: ref, units: party(3) })).toMatchObject({ ok: true, slotRef: ref, seatsLeft: 4 });
+      expect(slot([row({ seatsLeft: 4, price: { date: "2026-11-13" } }), row({ seatsLeft: 4 })], { offer: vehicles, slotRef: ref, units: party(3) })).toEqual({
+        ok: false,
+        reason: "availability_unknown",
+      });
+      expect(slot(sixRows(4), { offer: vehicles, slotRef: ref, units: party(5) })).toEqual({ ok: false, reason: "sold_out" });
     });
   });
 });
