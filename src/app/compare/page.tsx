@@ -52,7 +52,7 @@ export default function ComparePage() {
       </div>
 
       {loading ? (
-        <div className="skeleton h-96 w-full rounded-[var(--radius-tile)]" />
+        <div role="status" aria-live="polite" aria-label="Loading comparison" className="skeleton h-96 w-full rounded-[var(--radius-tile)]" />
       ) : unavailable && compare.length > 0 ? (
         // Production, catalogue fetch failed: the selection is kept; never sample listings in its place.
         <EmptyState

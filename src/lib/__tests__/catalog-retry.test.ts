@@ -3,14 +3,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * Catalogue read: "retry, then last good" (owner decision, 30 Nov 2026).
  *
- *  - a transient connection failure is retried twice (150 ms, 500 ms); each
- *    attempt races a deadline so the whole read ends within 1.9 s; other
- *    failures are not retried;
+ *  - a transient connection failure is retried twice (150 ms, 500 ms), only
+ *    after a fast first failure, the retries ending within 1.9 s of the
+ *    start; a deadline is never retried; other failures are not retried;
+ *  - production: the first attempt has an 8 s deadline; with a last good
+ *    copy a slow read is answered from it after 1.9 s and finishes in the
+ *    background (kept alive with `after()`); a late success is kept; the
+ *    last good copy never steps back to an older one;
  *  - production never serves the fixtures (failed read, unseeded database,
  *    no category rows): the last real snapshot of this instance, gated by
- *    the release switch, else a typed 503 error for the page; a 10 s
- *    cool-down after a failure, and one shared read per instance;
- *  - outside production the fixtures fallback is unchanged (always inquiry).
+ *    the release switch, else a typed 503 error for the page; a 3 s
+ *    cool-down after a failure (cleared by any success), and one shared
+ *    read per instance; no deadline and no cool-down during `next build`;
+ *  - outside production the fixtures fallback is unchanged (always inquiry),
+ *    with a 30 s deadline per attempt.
  *
  * Pure: the database module is replaced and `unstable_cache` passes every
  * call through, so each read reaches the mocked queries.
@@ -23,6 +29,9 @@ const state = vi.hoisted(() => ({
   calls: 0,
   /** Per-call delay before the query answers, in call order; missing means no delay. */
   delays: [] as number[],
+  /** Tasks handed to `after()`; `afterThrows` makes it throw as outside a request scope. */
+  afterTasks: [] as unknown[],
+  afterThrows: false,
   productCount: 1,
   products: null as unknown[] | null,
 }));
@@ -39,14 +48,23 @@ vi.mock("next/cache", () => ({
   revalidatePath: vi.fn(),
 }));
 
+vi.mock("next/server", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/server")>()),
+  after: vi.fn((task: unknown) => {
+    if (state.afterThrows) throw new Error("`after` was called outside a request scope");
+    state.afterTasks.push(task);
+  }),
+}));
+
 vi.mock("@/server/lib/db", () => ({
   prisma: {
     product: {
       findMany: vi.fn(async () => {
         state.calls += 1;
+        // Outcome and delay are both taken when the call starts, so a slow call keeps its own.
         const delay = state.delays.shift() ?? 0;
-        if (delay) await new Promise((r) => setTimeout(r, delay));
         const next = state.outcomes.shift() ?? "ok";
+        if (delay) await new Promise((r) => setTimeout(r, delay));
         if (next !== "ok") throw next;
         return state.products ?? [];
       }),
@@ -98,9 +116,12 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.mocked(log.warn).mockClear();
   vi.mocked(log.error).mockClear();
+  vi.mocked(log.info).mockClear();
   state.outcomes = [];
   state.calls = 0;
   state.delays = [];
+  state.afterTasks = [];
+  state.afterThrows = false;
   state.productCount = 1;
   state.products = [realProduct];
   resetCatalogReadState();
@@ -298,11 +319,46 @@ describe("in production", () => {
     expect(slow.value?.generatedAt).toBe(first.value?.generatedAt);
     expect(vi.mocked(log.warn).mock.calls.find(([event]) => event === "catalog.serving_last_good")?.[1]).toMatchObject({ reason: "read_slow", ageMinutes: 1 });
     expect(state.calls).toBe(2);
+    // The read left behind was handed to after() so the platform keeps the function alive for it.
+    expect(state.afterTasks).toHaveLength(1);
+    expect(state.afterTasks[0]).toBeInstanceOf(Promise);
     // The slow read finished in the background and is now the last good copy.
     state.outcomes = [p1001(), p1001(), p1001()];
     const later = await read();
     expect(later.value?.source).toBe("db");
     expect(later.value?.generatedAt).not.toBe(first.value?.generatedAt);
+  });
+
+  it("outside a request scope after() throws, and the slow-read answer is still the last good copy", async () => {
+    await read();
+    state.afterThrows = true;
+    state.delays = [3_000];
+    const slow = await read();
+    expect(slow.error).toBeUndefined();
+    expect(slow.tookMs).toBe(CATALOG_LAST_GOOD_AFTER_MS);
+    expect(slow.value?.source).toBe("db");
+  });
+
+  it("the last good copy never steps back to an older one", async () => {
+    const first = await read();
+    // A read that hangs past its 8 s deadline (answered from last good at 1.9 s) and still succeeds at 13 s.
+    state.delays = [13_000];
+    const hung = getCatalogSnapshot();
+    await vi.advanceTimersByTimeAsync(11_500);
+    expect((await hung).generatedAt).toBe(first.value?.generatedAt);
+    // The cool-down from the deadline ended at 11 s. A new slow read starts and fails at 16.5 s;
+    // it is answered from last good (still the first copy) at 13.4 s, after the late read was kept at 13 s.
+    state.delays = [5_000];
+    state.outcomes = [p1001()];
+    const slow = getCatalogSnapshot();
+    await vi.advanceTimersByTimeAsync(1_900);
+    expect((await slow).generatedAt).toBe(first.value?.generatedAt);
+    await vi.runAllTimersAsync();
+    // Serving the older copy at 13.4 s did not replace the newer one kept at 13 s.
+    const later = await read();
+    expect(later.value?.source).toBe("db");
+    expect(later.value?.generatedAt).not.toBe(first.value?.generatedAt);
+    expect(Date.parse(later.value?.generatedAt ?? "") - Date.parse(first.value?.generatedAt ?? "")).toBe(13_000);
   });
 
   it("during the build there is no deadline, no early last-good answer and no cool-down", async () => {

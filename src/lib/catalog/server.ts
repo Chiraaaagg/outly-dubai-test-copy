@@ -1,5 +1,6 @@
 import "server-only";
 import { unstable_cache } from "next/cache";
+import { after } from "next/server";
 import { prisma } from "@/server/lib/db";
 import { log } from "@/server/lib/logger";
 import { AppError } from "@/server/lib/errors";
@@ -200,10 +201,21 @@ function loadSnapshotShared(): Promise<CatalogSnapshot> {
   return inflightLoad;
 }
 
-/** Remember a real snapshot; any success also ends a cool-down. */
+/**
+ * Remember a real snapshot as the last good copy, but never step back to an
+ * older one (review 123c N2): a served fallback or stale cache entry must not
+ * replace a newer copy that a late read has just kept.
+ */
+function rememberIfNewer(snapshot: CatalogSnapshot): void {
+  if (snapshot.source !== "db") return;
+  if (lastGoodSnapshot && snapshot.generatedAt < lastGoodSnapshot.generatedAt) return;
+  lastGoodSnapshot = snapshot;
+}
+
+/** A read that just reached the database: remember it, and end any cool-down (the database answered). */
 function keepGood(snapshot: CatalogSnapshot): void {
   if (snapshot.source !== "db") return;
-  lastGoodSnapshot = snapshot;
+  rememberIfNewer(snapshot);
   coolDownUntil = 0;
 }
 
@@ -339,7 +351,7 @@ export async function getCatalogSnapshot(): Promise<CatalogSnapshot> {
     }
     snapshot = servingLastGood(lastGoodSnapshot, "read_failed");
   }
-  if (snapshot.source === "db") lastGoodSnapshot = snapshot;
+  rememberIfNewer(snapshot);
   return gateSnapshot(snapshot, storefrontGate().releaseEnabled);
 }
 
@@ -353,6 +365,12 @@ function servingLastGood(snapshot: CatalogSnapshot, reason: "read_failed" | "rea
  * passed. The read carries on: a late success becomes the last good copy
  * (`keepGood` in loadSnapshot, and here for a cache hit), and a late failure
  * is ignored. A failure inside the window rejects as usual.
+ *
+ * The read left behind is handed to Next's `after()` so the platform keeps the
+ * function alive until it settles (review 123c N1); otherwise a paused
+ * instance would leave the shared read pending and its 8 s deadline would
+ * fire on the next request as a false `CATALOG_DEADLINE`. `after()` throws
+ * outside a request scope (scripts, tests); there the read simply carries on.
  */
 async function orLastGoodAfter(read: Promise<CatalogSnapshot>, fallback: CatalogSnapshot): Promise<CatalogSnapshot> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -362,9 +380,15 @@ async function orLastGoodAfter(read: Promise<CatalogSnapshot>, fallback: Catalog
   try {
     const first = await Promise.race([read, slow]);
     if (first !== "slow") return first;
-    read.then((late) => {
-      if (late.source === "db") lastGoodSnapshot = late;
-    }, () => {});
+    const settle = read.then(
+      (late) => rememberIfNewer(late),
+      () => {},
+    );
+    try {
+      after(() => settle);
+    } catch {
+      // No request scope: nothing to keep alive.
+    }
     return servingLastGood(fallback, "read_slow");
   } finally {
     clearTimeout(timer);

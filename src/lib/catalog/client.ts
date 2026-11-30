@@ -19,7 +19,8 @@ import { toSlim, type SlimCatalog } from "./slim";
 
 /**
  * Whether the bundled fixtures may stand in for the live catalogue. Set at
- * build time from APP_ENV in next.config.mjs ("off" in production), so the
+ * build time in next.config.mjs from APP_ENV, or VERCEL_ENV when APP_ENV is
+ * unset (src/lib/catalog/production-env.mjs; "off" in production), so the
  * server render and the browser agree.
  */
 export function clientFixturesAllowed(): boolean {
