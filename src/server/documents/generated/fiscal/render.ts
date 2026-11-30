@@ -1,3 +1,4 @@
+import { renderInvoiceLayout } from "../layout/invoice";
 import { PlainWriter } from "../layout/plain";
 import { fiscalView, type FiscalParty, type FiscalSnapshot, type FiscalView } from "./snapshot";
 
@@ -5,11 +6,14 @@ import { fiscalView, type FiscalParty, type FiscalSnapshot, type FiscalView } fr
  * Fiscal document renderer: a snapshot in, PDF bytes out (doc 93 §4, §5.1,
  * §5.3; owner answer O1: one combined "Tax invoice / Receipt" marked PAID).
  *
- * The layout is a replaceable part (`FiscalLayout`). Today's is the plain
- * structural layout, marked on every page "SPECIMEN — layout pending owner
- * design" (O2). The owner's 21st.dev-based design replaces `plainFiscalLayout`
- * only; numbering, snapshots and VAT never move. A new layout gets a new
- * `templateVersion`, so a stored file always says which layout drew it.
+ * The layout is a replaceable part (`FiscalLayout`). Every new document is
+ * issued and drawn with `activeFiscalLayout`: today invoice layout 2
+ * (`invoiceFiscalLayout`, the 21st.dev-based design of spec 126, G2). The
+ * plain structural layout (`plainFiscalLayout`, version 1, marked
+ * "SPECIMEN — layout pending owner design") stays selectable: a stored file
+ * row says which layout drew it (`templateVersion`), and a re-draw (a lost
+ * object, an erasure) uses that same layout (`fiscalLayoutFor`). Numbering,
+ * snapshots and VAT never move with a layout.
  *
  * Deterministic: the same snapshot gives the same bytes (fixed dates, no
  * random ids), so a re-draw after a lost object has the same checksum.
@@ -18,8 +22,8 @@ import { fiscalView, type FiscalParty, type FiscalSnapshot, type FiscalView } fr
 export interface FiscalLayout {
   templateVersion: number;
   /**
-   * False while the layout is the plain "SPECIMEN — layout pending owner design" one: a
-   * production document is refused (`layout_pending`, review finding 5) until the owner's design replaces it.
+   * False for the plain "SPECIMEN — layout pending owner design" layout: while the active layout is not production
+   * ready, a production document is refused (`layout_pending`, review finding 5).
    */
   productionReady: boolean;
   render(view: FiscalView, opts: { date: Date }): Promise<{ bytes: Uint8Array; replacedChars: number }>;
@@ -52,10 +56,27 @@ export const plainFiscalLayout: FiscalLayout = {
   },
 };
 
+/** Invoice layout 2: the production design (spec 126; owner decision G2, 30 Nov 2026). */
+export const invoiceFiscalLayout: FiscalLayout = {
+  templateVersion: 2,
+  productionReady: true,
+  render: renderInvoiceLayout,
+};
+
+/** The layout every new fiscal document is issued with and drawn by. */
+export const activeFiscalLayout: FiscalLayout = invoiceFiscalLayout;
+
+const FISCAL_LAYOUTS: readonly FiscalLayout[] = [plainFiscalLayout, invoiceFiscalLayout];
+
+/** The layout that drew a stored file (its `templateVersion`), or null for a version this build does not know. */
+export function fiscalLayoutFor(templateVersion: number): FiscalLayout | null {
+  return FISCAL_LAYOUTS.find((l) => l.templateVersion === templateVersion) ?? null;
+}
+
 export async function renderFiscalPdf(
   snapshot: FiscalSnapshot,
   party: FiscalParty | null,
-  layout: FiscalLayout = plainFiscalLayout,
+  layout: FiscalLayout = activeFiscalLayout,
   /** Specimens only: bands printed first on every page ("SPECIMEN — not valid for entry"). */
   extraBands: readonly string[] = [],
 ): Promise<{ bytes: Uint8Array; replacedChars: number; templateVersion: number }> {

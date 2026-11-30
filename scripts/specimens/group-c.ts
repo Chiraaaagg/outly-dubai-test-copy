@@ -11,9 +11,11 @@
  *
  * Everything is fake: "Asha Specimen", `OUT-000000`, "Specimen Desert Safari",
  * bracketed seller placeholders, QR codes encoding `SPECIMEN-NOT-VALID-<n>`.
- * Every page carries "SPECIMEN — not valid for entry" and "SPECIMEN — layout
- * pending owner design". No database, no network, no supplier call; nothing
- * real is read or attached.
+ * Every page carries "SPECIMEN — not valid for entry"; the entry and booking
+ * pages also carry "SPECIMEN — layout pending owner design" (the fiscal PDFs
+ * are drawn with the active fiscal layout, invoice layout 2; its own
+ * specimens: `scripts/specimens/invoice-layout.ts`). No database, no network,
+ * no supplier call; nothing real is read or attached.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";

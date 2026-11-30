@@ -8,7 +8,7 @@ import { emitEvent } from "../lib/structured-events";
 import type { DocumentStore } from "../documents/contracts";
 import { sha256Of, validatePdf } from "../documents/pdf";
 import { storageEnvironment } from "../documents/store";
-import { renderFiscalPdf } from "../documents/generated/fiscal/render";
+import { fiscalLayoutFor, renderFiscalPdf } from "../documents/generated/fiscal/render";
 import { isFiscalSnapshot, type FiscalSnapshot } from "../documents/generated/fiscal/snapshot";
 import { assertDecoderReady, createZxingDecoder, DecoderUnavailableError, decoderWorks, type CodeDecoder } from "../documents/generated/entry/code-decoder";
 import { GUARD_RELEASING_STATES } from "../suppliers/booking-port";
@@ -198,9 +198,14 @@ export async function requeueFailedFiscalFile(fiscalDocumentId: string, now: Dat
 
 /* ------------------------------------------------------------ fiscal files */
 
-/** Draws one fiscal file from its stored snapshot and the current party row. */
-export async function drawFiscal(row: Pick<GeneratedDocument, "fiscalDocumentId" | "snapshot">): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; reason: string }> {
+/**
+ * Draws one fiscal file from its stored snapshot and the current party row, with the layout the file row names
+ * (`templateVersion`): a re-draw after a lost object or an erasure (A13) keeps the layout that first drew the document.
+ */
+export async function drawFiscal(row: Pick<GeneratedDocument, "fiscalDocumentId" | "snapshot" | "templateVersion">): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; reason: string }> {
   if (!row.fiscalDocumentId || !isFiscalSnapshot(row.snapshot)) return { ok: false, reason: "bad_snapshot" };
+  const layout = fiscalLayoutFor(row.templateVersion);
+  if (!layout) return { ok: false, reason: "template_unknown" };
   const snap = row.snapshot as FiscalSnapshot;
   const doc = await prisma.fiscalDocument.findUnique({ where: { id: row.fiscalDocumentId }, include: { party: true } });
   if (!doc) return { ok: false, reason: "fiscal_document_missing" };
@@ -210,7 +215,7 @@ export async function drawFiscal(row: Pick<GeneratedDocument, "fiscalDocumentId"
   }
   const p = doc.party;
   // A13 / review 109c N6: an erased buyer prints the neutral line; a full tax invoice (C-P2) prints the buyer's TRN and address.
-  const out = await renderFiscalPdf(snap, p ? (p.erasedAt ? { buyerName: null, erased: true } : { buyerName: p.buyerName, buyerTrn: p.buyerTrn, buyerAddress: p.buyerAddress }) : null);
+  const out = await renderFiscalPdf(snap, p ? (p.erasedAt ? { buyerName: null, erased: true } : { buyerName: p.buyerName, buyerTrn: p.buyerTrn, buyerAddress: p.buyerAddress }) : null, layout);
   const verdict = validatePdf(out.bytes, { maxBytes: DOCUMENT_LIMITS.maxPdfBytes });
   if (!verdict.ok) return { ok: false, reason: `validator_${verdict.reason}` };
   if (out.replacedChars > 0) emitEvent("document.generated_replaced_chars", { fiscalDocumentId: doc.id, count: out.replacedChars }, "warn");

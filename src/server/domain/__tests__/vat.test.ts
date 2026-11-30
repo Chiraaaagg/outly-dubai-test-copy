@@ -24,8 +24,8 @@ import {
  * the sum of the lines; every product is standard unless set otherwise.
  */
 describe("VAT helpers (owner-approved, accountant sign-off pending)", () => {
-  it("is owner-approved but not yet signed off, and the rule name says so", () => {
-    expect(VAT_RULE_CONFIRMED).toBe(false);
+  it("G1 (30 Nov 2026): cleared for production on the owner's answers; the rule name says owner-approved", () => {
+    expect(VAT_RULE_CONFIRMED).toBe(true);
     expect(VAT_RULE).toMatch(/owner_approved/);
     expect(VAT_RULE).toMatch(/^[a-z0-9_]{1,64}$/);
     expect(PREVIOUS_VAT_RULES).not.toContain(VAT_RULE);

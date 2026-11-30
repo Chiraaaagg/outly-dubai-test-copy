@@ -3,11 +3,12 @@
  *
  * OWNER-APPROVED, ACCOUNTANT SIGN-OFF PENDING. Every rule here follows the
  * owner's answers to the accountant questions (`91-owner-answers.md`,
- * "Accountant questions … answered by the owner 28 Nov 2026", A1–A18). The
- * accountant has not signed them off yet, so `VAT_RULE_CONFIRMED` stays
- * false and a production document is refused until it is flipped as its own
- * live step. Nothing in this file is tax advice, and nothing built on it is
- * issued to a customer while FISCAL_DOCUMENTS_ENABLED is off. When a rule
+ * "Accountant questions … answered by the owner 28 Nov 2026", A1–A18). On
+ * 30 Nov 2026 the owner approved go-live on those answers (decision G1), so
+ * `VAT_RULE_CONFIRMED` is true; the accountant review is still pending, and
+ * anything it changes is corrected by credit note or reissue, never by
+ * editing an issued document. Nothing in this file is tax advice, and nothing
+ * built on it is issued to a customer while FISCAL_DOCUMENTS_ENABLED is off. When a rule
  * changes, give it a new `VAT_RULE` name and keep the old one readable
  * (`PREVIOUS_VAT_RULES`): every fiscal document stores the rule name it was
  * derived with (`fiscal_documents.vat_rule`), so an issued document is never
@@ -43,10 +44,12 @@ export const VAT_RULE = "uae_5_of_105_line_half_up_discount_line_owner_approved"
 export const PREVIOUS_VAT_RULES: readonly string[] = ["uae_5_of_105_line_half_up_unconfirmed"];
 
 /**
- * True only once the accountant has signed the owner-approved rules off in writing (doc 93 §8B, answers A1–A18).
- * Never flip this without that: it is a live step of its own. While false, a production document is refused.
+ * The VAT rule is cleared for production documents. True since 30 Nov 2026: the owner approved go-live on the owner's
+ * answers A1–A18 (decision G1, `91-owner-answers.md`). The accountant review (doc 93 §8B) is still pending; the owner
+ * accepts that corrections it brings are made by credit note or reissue. While false, a production document is refused
+ * (`vat_rule_unconfirmed`, review finding 5).
  */
-export const VAT_RULE_CONFIRMED = false;
+export const VAT_RULE_CONFIRMED = true;
 
 /**
  * VAT categories a product may carry (A6, owner-approved, accountant sign-off pending). `standard` is 5 %.

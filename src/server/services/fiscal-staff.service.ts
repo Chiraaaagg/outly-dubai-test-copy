@@ -40,7 +40,7 @@ const REFUSAL_TEXT: Record<ReissueRefusal, string> = {
   bad_snapshot: "The invoice's stored copy cannot be read",
   environment_mismatch: "Production documents cannot be issued from this deployment",
   seller_unconfigured: "The seller details are not configured",
-  vat_rule_unconfirmed: "The VAT rules are not signed off by the accountant yet",
+  vat_rule_unconfirmed: "The VAT rules are not cleared for production documents",
   layout_pending: "The production layout is not in place yet",
   series_missing: "The numbering series is missing",
   series_format: "The numbering series is not in the INV-/CN- format",

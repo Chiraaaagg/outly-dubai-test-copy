@@ -5,7 +5,7 @@ import { env, type Env } from "../lib/env";
 import { uuidv7 } from "../lib/ids";
 import { emitEvent } from "../lib/structured-events";
 import { creditForRefund, resolveVatCategory, splitDiscount, splitInclusive, totalsOf, VAT_RULE, VAT_RULE_CONFIRMED, vatRateBasisPoints, vatRateLabel, type VatCategory, type VatSplit } from "../domain/vat";
-import { plainFiscalLayout } from "../documents/generated/fiscal/render";
+import { activeFiscalLayout } from "../documents/generated/fiscal/render";
 import { sellerFrom } from "../documents/generated/fiscal/seller";
 import { dubaiIsoDate, isFiscalSnapshot, refundReasonLabel, type FiscalDocType, type FiscalEnvironment, type FiscalLine, type FiscalLineSource, type FiscalSeller, type FiscalSnapshot } from "../documents/generated/fiscal/snapshot";
 import { cbuaeRateFrom, CBUAE_RATE_SETTING_PREFIX, inrToAedMinor, type CbuaeRate } from "../domain/fiscal-fx";
@@ -423,9 +423,12 @@ export interface IssueDeps {
   seller: FiscalSeller;
   /** False outside a production deployment: a production-environment payment is then refused. */
   productionAllowed: boolean;
-  /** The accountant confirmed the VAT rule (default `VAT_RULE_CONFIRMED`). A production document needs it (finding 5). */
+  /**
+   * The VAT rule is cleared for production documents (default `VAT_RULE_CONFIRMED`: cleared by the owner on 30 Nov 2026,
+   * G1; the accountant review is pending). A production document needs it (finding 5).
+   */
   vatRuleConfirmed?: boolean;
-  /** The layout is the owner's production design (default `plainFiscalLayout.productionReady`). A production document needs it (finding 5). */
+  /** The active layout is production ready (default `activeFiscalLayout.productionReady`). A production document needs it (finding 5). */
   layoutProductionReady?: boolean;
   /** Test seam: runs after the counter was taken and before the document is inserted. */
   faultAfterCounter?: () => Promise<void> | void;
@@ -458,7 +461,7 @@ export async function issueForLedgerEntry(ledgerEntryId: string, deps: IssueDeps
   if (environment === "production" && !deps.productionAllowed) return block("environment_mismatch");
   if (environment === "production" && deps.seller.placeholder) return block("seller_unconfigured");
   if (environment === "production" && !(deps.vatRuleConfirmed ?? VAT_RULE_CONFIRMED)) return block("vat_rule_unconfirmed");
-  if (environment === "production" && !(deps.layoutProductionReady ?? plainFiscalLayout.productionReady)) return block("layout_pending");
+  if (environment === "production" && !(deps.layoutProductionReady ?? activeFiscalLayout.productionReady)) return block("layout_pending");
   const docType: FiscalDocType = entry.kind === "capture" ? "tax_invoice" : "tax_credit_note";
   const draftInput = { id: entry.id, paymentId, orderId, amountMinor: entry.amountMinor, currency: entry.currency, occurredAt: entry.occurredAt, evidenceRef: entry.evidenceRef };
 
@@ -503,7 +506,7 @@ export async function issueForLedgerEntry(ledgerEntryId: string, deps: IssueDeps
         refundReasonLabel: draft.refundReasonLabel,
         vatRule: VAT_RULE,
         vatRuleConfirmed: deps.vatRuleConfirmed ?? VAT_RULE_CONFIRMED,
-        templateVersion: plainFiscalLayout.templateVersion,
+        templateVersion: activeFiscalLayout.templateVersion,
         ...(draft.fx ? { fx: draft.fx } : {}),
       };
       const id = uuidv7();
@@ -529,7 +532,7 @@ export async function issueForLedgerEntry(ledgerEntryId: string, deps: IssueDeps
           seller: deps.seller as unknown as Prisma.InputJsonValue,
           lines: draft.lines as unknown as Prisma.InputJsonValue,
           vatRule: VAT_RULE,
-          templateVersion: plainFiscalLayout.templateVersion,
+          templateVersion: activeFiscalLayout.templateVersion,
         },
       });
       await tx.fiscalDocumentParty.create({
@@ -538,7 +541,7 @@ export async function issueForLedgerEntry(ledgerEntryId: string, deps: IssueDeps
           : { fiscalDocumentId: id, buyerName: draft.buyerName?.slice(0, 200) ?? null, buyerEmail: draft.buyerEmail?.slice(0, 320) ?? null },
       });
       await tx.generatedDocument.create({
-        data: { id: uuidv7(), kind: draft.docType, orderId: draft.orderId, fiscalDocumentId: id, templateVersion: plainFiscalLayout.templateVersion, snapshot: snapshot as unknown as Prisma.InputJsonValue, status: "pending" },
+        data: { id: uuidv7(), kind: draft.docType, orderId: draft.orderId, fiscalDocumentId: id, templateVersion: activeFiscalLayout.templateVersion, snapshot: snapshot as unknown as Prisma.InputJsonValue, status: "pending" },
       });
       // A credit note never exceeds what was invoiced (also per line, in draftCreditNote).
       if (draft.refersTo) {
@@ -632,7 +635,7 @@ export async function reissueAsFullTaxInvoice(displayNumber: string, buyer: Full
     if (!deps.productionAllowed) return { kind: "refused", reason: "environment_mismatch" };
     if (deps.seller.placeholder) return { kind: "refused", reason: "seller_unconfigured" };
     if (!(deps.vatRuleConfirmed ?? VAT_RULE_CONFIRMED)) return { kind: "refused", reason: "vat_rule_unconfirmed" };
-    if (!(deps.layoutProductionReady ?? plainFiscalLayout.productionReady)) return { kind: "refused", reason: "layout_pending" };
+    if (!(deps.layoutProductionReady ?? activeFiscalLayout.productionReady)) return { kind: "refused", reason: "layout_pending" };
   }
   const lock = async (tx: Tx, docType: FiscalDocType) => {
     const [row] = await tx.$queryRaw<{ id: string; prefix: string; next_number: bigint; pad_to: number }[]>`
@@ -656,7 +659,7 @@ export async function reissueAsFullTaxInvoice(displayNumber: string, buyer: Full
       const invNumber = displayNumberOf(invSeries.prefix, invSeries.next_number, invSeries.pad_to);
       await tx.$executeRaw`UPDATE fiscal_series SET next_number = next_number + 1, updated_at = ${deps.now} WHERE id IN (${invSeries.id}::uuid, ${cnSeries.id}::uuid)`;
       const vatRuleConfirmed = deps.vatRuleConfirmed ?? VAT_RULE_CONFIRMED;
-      const templateVersion = plainFiscalLayout.templateVersion;
+      const templateVersion = activeFiscalLayout.templateVersion;
 
       const cnId = uuidv7();
       const cnLines: FiscalLine[] = base.lines.map((l) => ({ ...l, note: REISSUE_CANCEL_NOTE }));
