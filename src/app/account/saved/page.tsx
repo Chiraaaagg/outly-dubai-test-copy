@@ -19,7 +19,7 @@ import type { Activity } from "@/lib/types";
  */
 export default function SavedPage() {
   const { wishlist, hydrated, toast, currency } = useApp();
-  const { activities, unavailable } = useCatalog();
+  const { activities, unavailable, settled } = useCatalog();
   const activityBySlug = (slug: string) => activities.find((a) => a.slug === slug);
   const saved = wishlist.map(activityBySlug).filter((a): a is Activity => Boolean(a));
   const total = saved.reduce((sum, a) => sum + a.price.adult.inr, 0);
@@ -34,7 +34,8 @@ export default function SavedPage() {
     }
   };
 
-  if (!hydrated) return <SkeletonGrid count={6} />;
+  // Production starts with no catalogue (never the fixtures): keep the skeleton until the fetch settles (review 123b R3).
+  if (!hydrated || (!settled && activities.length === 0 && wishlist.length > 0)) return <SkeletonGrid count={6} />;
 
   return (
     <>

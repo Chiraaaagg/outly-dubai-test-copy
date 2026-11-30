@@ -20,7 +20,9 @@ import type { Activity } from "@/lib/types";
  */
 export default function ComparePage() {
   const { compare, toggleCompare, clearCompare, hydrated } = useApp();
-  const { activities, unavailable } = useCatalog();
+  const { activities, unavailable, settled } = useCatalog();
+  // Production starts with no catalogue (never the fixtures): keep the skeleton until the fetch settles (review 123b R3).
+  const loading = !hydrated || (!settled && activities.length === 0 && compare.length > 0);
   const activityBySlug = (slug: string) => activities.find((a) => a.slug === slug);
   const items = compare.map(activityBySlug).filter((a): a is Activity => Boolean(a));
 
@@ -49,7 +51,7 @@ export default function ComparePage() {
         )}
       </div>
 
-      {!hydrated ? (
+      {loading ? (
         <div className="skeleton h-96 w-full rounded-[var(--radius-tile)]" />
       ) : unavailable && compare.length > 0 ? (
         // Production, catalogue fetch failed: the selection is kept; never sample listings in its place.

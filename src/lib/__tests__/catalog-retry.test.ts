@@ -66,7 +66,7 @@ const { resetEnvCache } = await import("@/server/lib/env");
 const { isAppError } = await import("@/server/lib/errors");
 const { READINESS_RULES_VERSION } = await import("@/server/services/readiness.service");
 
-const { getCatalogSnapshot, CatalogUnavailableError, isTransientDbError, orWhenCatalogUnavailable, resetCatalogReadState, CATALOG_READ_BUDGET_MS, CATALOG_COOL_DOWN_MS } = catalog;
+const { getCatalogSnapshot, CatalogUnavailableError, isTransientDbError, orWhenCatalogUnavailable, resetCatalogReadState, CATALOG_READ_BUDGET_MS, CATALOG_COOL_DOWN_MS, CATALOG_FIRST_ATTEMPT_MS, CATALOG_LAST_GOOD_AFTER_MS } = catalog;
 
 const realProduct = { id: "product-1", slug: fixtureActivities[0].slug, content: fixtureActivities[0], eligibility: null, listingLink: null };
 
@@ -181,7 +181,8 @@ describe("retries", () => {
     for (const code of ["P1002", "P1008", "P1017"]) expect(isTransientDbError(prismaError("PrismaClientKnownRequestError", { code }))).toBe(true);
     expect(isTransientDbError(prismaError("PrismaClientInitializationError", { errorCode: "P1001" }))).toBe(true);
     expect(isTransientDbError(prismaError("PrismaClientInitializationError", {}))).toBe(true);
-    expect(isTransientDbError(new catalog.CatalogReadDeadlineError(1_900))).toBe(true);
+    // A deadline is never retried: its time is spent (review 123b R6).
+    expect(isTransientDbError(new catalog.CatalogReadDeadlineError(1_900))).toBe(false);
     expect(isTransientDbError(new Error("Can't reach database server at `host:6543`"))).toBe(true);
     expect(isTransientDbError(prismaError("PrismaClientInitializationError", { errorCode: "P1000" }, "Authentication failed"))).toBe(false);
     expect(isTransientDbError(prismaError("PrismaClientKnownRequestError", { code: "P2002" }, "Unique constraint failed"))).toBe(false);
@@ -237,15 +238,37 @@ describe("outside production", () => {
 describe("in production", () => {
   beforeEach(() => setEnv("production"));
 
-  it("a first attempt that hangs (a 5 s connect timeout) is cut at the budget and not retried", async () => {
+  it("a first attempt that fails slowly (a 5 s connect timeout) keeps its own error and is not retried", async () => {
     state.delays = [5_000];
     state.outcomes = [p1001()];
     const { error, tookMs } = await read();
-    expect(tookMs).toBe(CATALOG_READ_BUDGET_MS);
+    expect(tookMs).toBe(5_000);
+    expect(state.calls).toBe(1);
+    expect(retryLogs()).toEqual([]);
+    expect(error).toBeInstanceOf(CatalogUnavailableError);
+    expect(vi.mocked(log.error).mock.calls[0]?.[1]).toMatchObject({ attempts: 1, errorCode: "P1001" });
+  });
+
+  it("a first attempt that hangs past 8 s is cut there and not retried", async () => {
+    state.delays = [20_000];
+    const { error, tookMs } = await read();
+    expect(tookMs).toBe(CATALOG_FIRST_ATTEMPT_MS);
     expect(state.calls).toBe(1);
     expect(retryLogs()).toEqual([]);
     expect(error).toBeInstanceOf(CatalogUnavailableError);
     expect(vi.mocked(log.error).mock.calls[0]?.[1]).toMatchObject({ attempts: 1, errorCode: "CATALOG_DEADLINE" });
+  });
+
+  it("a read that finishes after its deadline is kept as the last good copy and ends the cool-down", async () => {
+    state.delays = [10_000];
+    expect((await read()).error).toBeInstanceOf(CatalogUnavailableError);
+    // The abandoned read finished at 10 s, inside the cool-down that started at 8 s.
+    expect(vi.mocked(log.info).mock.calls.map(([event]) => event)).toContain("catalog.late_read_kept");
+    state.outcomes = [p1001(), p1001(), p1001()];
+    const { value } = await read();
+    expect(state.calls).toBe(4);
+    expect(value?.source).toBe("db");
+    expect(value?.activities.map((a) => a.slug)).toEqual([realProduct.slug]);
   });
 
   it("a retried attempt that hangs cannot take the read past the budget", async () => {
@@ -259,11 +282,42 @@ describe("in production", () => {
     expect(error).toBeInstanceOf(CatalogUnavailableError);
   });
 
-  it("a slow but healthy first read inside the budget is served", async () => {
-    state.delays = [1_500];
+  it("a slow but healthy first read (3 s, cold instance, no last good) is served, not cut", async () => {
+    state.delays = [3_000];
     const { value, tookMs } = await read();
-    expect(tookMs).toBe(1_500);
+    expect(tookMs).toBe(3_000);
     expect(value?.source).toBe("db");
+  });
+
+  it("with a last good copy, a slow read answers from it after 1.9 s and still completes", async () => {
+    const first = await read();
+    vi.advanceTimersByTime(60_000);
+    state.delays = [3_000];
+    const slow = await read();
+    expect(slow.tookMs).toBe(CATALOG_LAST_GOOD_AFTER_MS);
+    expect(slow.value?.generatedAt).toBe(first.value?.generatedAt);
+    expect(vi.mocked(log.warn).mock.calls.find(([event]) => event === "catalog.serving_last_good")?.[1]).toMatchObject({ reason: "read_slow", ageMinutes: 1 });
+    expect(state.calls).toBe(2);
+    // The slow read finished in the background and is now the last good copy.
+    state.outcomes = [p1001(), p1001(), p1001()];
+    const later = await read();
+    expect(later.value?.source).toBe("db");
+    expect(later.value?.generatedAt).not.toBe(first.value?.generatedAt);
+  });
+
+  it("during the build there is no deadline, no early last-good answer and no cool-down", async () => {
+    vi.stubEnv("NEXT_PHASE", "phase-production-build");
+    await read();
+    state.delays = [10_000];
+    const slow = await read();
+    expect(slow.tookMs).toBe(10_000);
+    expect(slow.value?.source).toBe("db");
+    resetCatalogReadState();
+    state.outcomes = [p1001(), p1001(), p1001()];
+    expect((await read()).error).toBeInstanceOf(CatalogUnavailableError);
+    // No cool-down: the next read goes to the database at once.
+    expect((await read()).value?.source).toBe("db");
+    expect(state.calls).toBe(6);
   });
 
   it("a successful read with no category rows has no categories, never the bundled ones", async () => {
@@ -328,6 +382,20 @@ describe("in production", () => {
     expect(value?.activities.map((a) => a.slug)).toEqual([realProduct.slug]);
     expect(vi.mocked(log.error).mock.calls[0]?.[0]).toBe("catalog.load_failed — serving the previous catalogue, no fixtures");
     expect(vi.mocked(log.warn).mock.calls.some(([event]) => event === "catalog.serving_last_good")).toBe(true);
+  });
+
+  it("VERCEL_ENV=production counts as production when APP_ENV is unset, and APP_ENV wins when set", async () => {
+    // APP_ENV is stubbed by the suite, so unstubAllEnvs restores it after this delete.
+    delete process.env.APP_ENV;
+    vi.stubEnv("VERCEL_ENV", "production");
+    resetEnvCache();
+    state.outcomes = [p1001(), p1001(), p1001()];
+    expect((await read()).error).toBeInstanceOf(CatalogUnavailableError);
+    resetCatalogReadState();
+    vi.stubEnv("APP_ENV", "development");
+    resetEnvCache();
+    state.outcomes = [p1001(), p1001(), p1001()];
+    expect((await read()).value?.source).toBe("fixtures");
   });
 
   it("a final failure with no last good snapshot throws a typed 503 error for the page", async () => {

@@ -1,7 +1,6 @@
 import "server-only";
 import { unstable_cache } from "next/cache";
 import { prisma } from "@/server/lib/db";
-import { env } from "@/server/lib/env";
 import { log } from "@/server/lib/logger";
 import { AppError } from "@/server/lib/errors";
 import { CATALOG_TAG } from "@/server/lib/catalog-cache";
@@ -12,6 +11,7 @@ import type { Activity, Category } from "@/lib/types";
 import { READINESS_RULES_VERSION } from "@/server/services/readiness.service";
 import { effectiveModeFrom, storefrontGate } from "./eligibility";
 import { CATALOG_UNAVAILABLE_DIGEST } from "./unavailable";
+import { catalogIsProduction } from "./production-env.mjs";
 
 /**
  * Storefront read model for activities and categories.
@@ -24,18 +24,24 @@ import { CATALOG_UNAVAILABLE_DIGEST } from "./unavailable";
  *
  * Fallback policy ("retry, then last good", owner decision 30 Nov 2026):
  *  - A transient connection failure (the pooler briefly out of reach) is
- *    retried twice, after 150 ms and 500 ms, only while the read stays within
- *    1.9 s. In production every attempt also races a deadline, so the whole
- *    read, retries included, ends within 1.9 s. Other errors are not retried.
+ *    retried twice, after 150 ms and 500 ms, only when the first attempt
+ *    failed fast: the retries, their delays included, stay within 1.9 s
+ *    of the start. A slow but healthy first read is never cut short: in
+ *    production it gets 8 s (above Prisma's 5 s connect timeout), and when
+ *    this instance holds a last good snapshot the visitor gets that after
+ *    1.9 s while the read finishes in the background. A read that ends after
+ *    its deadline still becomes the last good snapshot.
  *  - Production never serves the bundled fixtures. A failed read throws
  *    `CatalogUnavailableError`, so `unstable_cache` stores nothing and keeps
  *    its previous (stale) entry where it has one. When the cache has no
  *    entry to fall back on, `getCatalogSnapshot` serves the last real
  *    snapshot this server instance saw; with none, the error reaches the
  *    page and the visitor sees the short "try again" state (src/app/error.tsx).
- *    After a failed read the instance skips the database for 10 s (a
- *    cool-down), and concurrent reads share one attempt, so an outage does
- *    not multiply the load on the pooler.
+ *    After a failed read the instance skips the database for 3 s (a
+ *    cool-down, cleared by any success), and concurrent reads share one
+ *    attempt, so an outage does not multiply the load on the pooler.
+ *  - `next build` has no deadline and no cool-down: a slow read at build
+ *    time waits, as before.
  *  - Outside production (local, CI, previews without a database) the fixtures
  *    are served as before, for a failed read and for a database that has
  *    never been seeded (zero product rows). In production an unseeded
@@ -66,12 +72,22 @@ function fixtureSnapshot(): CatalogSnapshot {
 
 /** Backoff before each retry of a transient failure; two retries in all. */
 export const CATALOG_RETRY_DELAYS_MS = [150, 500] as const;
-/** The whole read, every attempt and delay included, ends within this (owner: "under 2 seconds"). */
+/** Retries, their delays included, end within this of the start (owner: "retry twice in under 2 seconds"). */
 export const CATALOG_READ_BUDGET_MS = 1_900;
 /** A retry starts only if at least this much of the budget is left for it after its delay. */
 export const CATALOG_MIN_ATTEMPT_MS = 200;
-/** After a failed read in production, this instance answers "unavailable" at once for this long. */
-export const CATALOG_COOL_DOWN_MS = 10_000;
+/** Production deadline of the first attempt: above Prisma's 5 s connect timeout, so its own P1001 is what gets logged. */
+export const CATALOG_FIRST_ATTEMPT_MS = 8_000;
+/** Outside production every attempt gets this, so one hung socket cannot hold the shared read for ever (review 123b R5). */
+export const CATALOG_NON_PRODUCTION_ATTEMPT_MS = 30_000;
+/** Production: with a last good snapshot in hand, a visitor waits at most this long for a slow read. */
+export const CATALOG_LAST_GOOD_AFTER_MS = 1_900;
+/**
+ * After a failed read in production, this instance answers "unavailable" at
+ * once for this long (review 123b R2: short, so "Try again" works within a
+ * click or two once the pooler is back; any success clears it).
+ */
+export const CATALOG_COOL_DOWN_MS = 3_000;
 
 /**
  * Prisma codes for "the database could not be reached right now": P1001 can't
@@ -81,9 +97,9 @@ export const CATALOG_COOL_DOWN_MS = 10_000;
  * server at …pooler.supabase.com:6543"); on a first connect the same failure
  * comes as a `PrismaClientInitializationError` carrying `errorCode`.
  */
-const TRANSIENT_DB_CODES = new Set(["P1001", "P1002", "P1008", "P1017", "CATALOG_DEADLINE"]);
+const TRANSIENT_DB_CODES = new Set(["P1001", "P1002", "P1008", "P1017"]);
 
-/** An attempt that ran out of the read budget. Counts as transient: a later attempt may still fit. */
+/** An attempt that ran past its deadline. Never retried: the time is spent. */
 export class CatalogReadDeadlineError extends Error {
   readonly code = "CATALOG_DEADLINE";
   constructor(ms: number) {
@@ -146,13 +162,14 @@ export class CatalogUnavailableError extends AppError {
   }
 }
 
-/** Production is the one place sample listings must never appear. An unreadable environment counts as production when APP_ENV says so. */
+/** Production is the one place sample listings must never appear: APP_ENV, or VERCEL_ENV when APP_ENV is unset (src/lib/catalog/production-env.mjs). */
 function isProduction(): boolean {
-  try {
-    return env().isProduction;
-  } catch {
-    return process.env.APP_ENV === "production";
-  }
+  return catalogIsProduction(process.env.APP_ENV, process.env.VERCEL_ENV);
+}
+
+/** `next build` (set by Next before its page-data and prerender workers start): no deadline, no cool-down. */
+function isBuildPhase(): boolean {
+  return process.env.NEXT_PHASE === "phase-production-build";
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -183,21 +200,45 @@ function loadSnapshotShared(): Promise<CatalogSnapshot> {
   return inflightLoad;
 }
 
+/** Remember a real snapshot; any success also ends a cool-down. */
+function keepGood(snapshot: CatalogSnapshot): void {
+  if (snapshot.source !== "db") return;
+  lastGoodSnapshot = snapshot;
+  coolDownUntil = 0;
+}
+
+/** Deadline of one attempt, or null for none (the build). */
+function attemptLimit(attempt: number, started: number, production: boolean, building: boolean): number | null {
+  if (building) return null;
+  if (!production) return CATALOG_NON_PRODUCTION_ATTEMPT_MS;
+  return attempt === 1 ? CATALOG_FIRST_ATTEMPT_MS : CATALOG_READ_BUDGET_MS - (Date.now() - started);
+}
+
 async function loadSnapshot(): Promise<CatalogSnapshot> {
   const production = isProduction();
-  if (production && Date.now() < coolDownUntil) throw new CatalogUnavailableError();
+  const building = isBuildPhase();
+  if (production && !building && Date.now() < coolDownUntil) throw new CatalogUnavailableError();
   const started = Date.now();
   let attempt = 1;
   for (;;) {
+    const attemptRead = readSnapshot(production);
     try {
-      // The deadline is production's: outside it a slow but healthy read (a cold
-      // `next dev`, a CI runner) must still return real data, as before.
-      const attemptRead = readSnapshot(production);
-      return await (production ? withDeadline(attemptRead, CATALOG_READ_BUDGET_MS - (Date.now() - started)) : attemptRead);
+      const limit = attemptLimit(attempt, started, production, building);
+      const snapshot = await (limit === null ? attemptRead : withDeadline(attemptRead, limit));
+      keepGood(snapshot);
+      return snapshot;
     } catch (error) {
+      if (error instanceof CatalogReadDeadlineError) {
+        // The read is abandoned, not cancelled: if it still succeeds, keep it (review 123b R1).
+        attemptRead.then((late) => {
+          if (late.source !== "db") return;
+          log.info("catalog.late_read_kept", { attempt });
+          keepGood(late);
+        }, () => {});
+      }
       if (error instanceof CatalogUnavailableError) {
         // Production with an unseeded database: already logged, never retried.
-        coolDownUntil = Date.now() + CATALOG_COOL_DOWN_MS;
+        if (!building) coolDownUntil = Date.now() + CATALOG_COOL_DOWN_MS;
         throw error;
       }
       const delay = CATALOG_RETRY_DELAYS_MS[attempt - 1];
@@ -210,7 +251,7 @@ async function loadSnapshot(): Promise<CatalogSnapshot> {
       if (production) {
         // Never fixtures in production. Throwing keeps unstable_cache from
         // storing anything: its previous entry stays and is served stale.
-        coolDownUntil = Date.now() + CATALOG_COOL_DOWN_MS;
+        if (!building) coolDownUntil = Date.now() + CATALOG_COOL_DOWN_MS;
         log.error("catalog.load_failed — serving the previous catalogue, no fixtures", { attempts: attempt, errorCode: dbErrorCode(error) ?? "none", error });
         throw new CatalogUnavailableError();
       }
@@ -286,18 +327,48 @@ export function gateSnapshot(snapshot: CatalogSnapshot, releaseEnabled: boolean)
 export async function getCatalogSnapshot(): Promise<CatalogSnapshot> {
   let snapshot: CatalogSnapshot;
   try {
-    snapshot = await cachedSnapshot();
+    const read = cachedSnapshot();
+    const fallback = lastGoodSnapshot;
+    // Production, at run time, with a real copy in hand: a slow read does not keep the visitor waiting.
+    snapshot = fallback && isProduction() && !isBuildPhase() ? await orLastGoodAfter(read, fallback) : await read;
   } catch (error) {
     if (!(error instanceof CatalogUnavailableError)) throw error;
     if (!lastGoodSnapshot) {
       log.error("catalog.unavailable — no last good snapshot, showing the try-again page");
       throw error;
     }
-    log.warn("catalog.serving_last_good", { generatedAt: lastGoodSnapshot.generatedAt, ageMinutes: Math.round((Date.now() - Date.parse(lastGoodSnapshot.generatedAt)) / 60_000) });
-    snapshot = lastGoodSnapshot;
+    snapshot = servingLastGood(lastGoodSnapshot, "read_failed");
   }
   if (snapshot.source === "db") lastGoodSnapshot = snapshot;
   return gateSnapshot(snapshot, storefrontGate().releaseEnabled);
+}
+
+function servingLastGood(snapshot: CatalogSnapshot, reason: "read_failed" | "read_slow"): CatalogSnapshot {
+  log.warn("catalog.serving_last_good", { reason, generatedAt: snapshot.generatedAt, ageMinutes: Math.round((Date.now() - Date.parse(snapshot.generatedAt)) / 60_000) });
+  return snapshot;
+}
+
+/**
+ * The read, or the last good snapshot once `CATALOG_LAST_GOOD_AFTER_MS` has
+ * passed. The read carries on: a late success becomes the last good copy
+ * (`keepGood` in loadSnapshot, and here for a cache hit), and a late failure
+ * is ignored. A failure inside the window rejects as usual.
+ */
+async function orLastGoodAfter(read: Promise<CatalogSnapshot>, fallback: CatalogSnapshot): Promise<CatalogSnapshot> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slow = new Promise<"slow">((resolve) => {
+    timer = setTimeout(() => resolve("slow"), CATALOG_LAST_GOOD_AFTER_MS);
+  });
+  try {
+    const first = await Promise.race([read, slow]);
+    if (first !== "slow") return first;
+    read.then((late) => {
+      if (late.source === "db") lastGoodSnapshot = late;
+    }, () => {});
+    return servingLastGood(fallback, "read_slow");
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

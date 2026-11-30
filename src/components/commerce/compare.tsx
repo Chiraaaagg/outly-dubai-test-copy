@@ -228,7 +228,8 @@ export function ComparisonTable({
 export function CompareTray() {
   const { compare, toggleCompare, clearCompare, hydrated } = useApp();
   const { activities } = useCatalog();
-  if (!hydrated || compare.length === 0) return null;
+  // No catalogue yet (production before the fetch settles) or none at all (unavailable): no empty bar (review 123b R3).
+  if (!hydrated || compare.length === 0 || activities.length === 0) return null;
 
   const items = compare.map((slug) => activities.find((a) => a.slug === slug)).filter((a): a is Activity => Boolean(a));
 

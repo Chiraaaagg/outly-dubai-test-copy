@@ -89,3 +89,35 @@ describe("outside production", () => {
     expect(c).toMatchObject({ activities: [], categories: [{ slug: "tours" }], live: true, settled: true, unavailable: false });
   });
 });
+
+describe("the production rule behind the flag (review 123b R4)", () => {
+  it("APP_ENV decides when set; VERCEL_ENV only when it is not", async () => {
+    const { catalogIsProduction } = await import("../catalog/production-env.mjs");
+    expect(catalogIsProduction("production", undefined)).toBe(true);
+    expect(catalogIsProduction("production", "preview")).toBe(true);
+    expect(catalogIsProduction("development", "production")).toBe(false);
+    expect(catalogIsProduction("staging", "production")).toBe(false);
+    expect(catalogIsProduction(undefined, "production")).toBe(true);
+    expect(catalogIsProduction("", "production")).toBe(true);
+    expect(catalogIsProduction(undefined, "preview")).toBe(false);
+    expect(catalogIsProduction(undefined, undefined)).toBe(false);
+  });
+
+  it("next.config.mjs turns the browser fixtures off for a production build, including one that only has VERCEL_ENV", async () => {
+    async function flagWith(appEnv: string | undefined, vercelEnv: string | undefined): Promise<string | undefined> {
+      vi.stubEnv("APP_ENV", "x");
+      vi.stubEnv("VERCEL_ENV", "x");
+      if (appEnv === undefined) delete process.env.APP_ENV;
+      else process.env.APP_ENV = appEnv;
+      if (vercelEnv === undefined) delete process.env.VERCEL_ENV;
+      else process.env.VERCEL_ENV = vercelEnv;
+      vi.resetModules();
+      const { default: config } = await import("../../../next.config.mjs");
+      return config.env?.NEXT_PUBLIC_CATALOG_FIXTURES;
+    }
+    expect(await flagWith("production", undefined)).toBe("off");
+    expect(await flagWith(undefined, "production")).toBe("off");
+    expect(await flagWith("development", undefined)).toBe("on");
+    expect(await flagWith(undefined, "preview")).toBe("on");
+  });
+});

@@ -1,3 +1,5 @@
+import { catalogIsProduction } from "./src/lib/catalog/production-env.mjs";
+
 /**
  * Doc 30 §3.8 (N1): imported TravelDesk photos are served from our own public
  * storage bucket. Its host comes from LISTING_PHOTOS_PUBLIC_BASE_URL at build
@@ -21,10 +23,10 @@ const nextConfig = {
   agentRules: false,
   // No framework fingerprint in responses (§13.8).
   poweredByHeader: false,
-  // Record 121 (review 123 H1): the browser never shows the bundled sample listings in production.
-  // Inlined at build time into both bundles from APP_ENV; read by src/lib/catalog/client.ts.
+  // Record 121 (review 123 H1, 123b R4): the browser never shows the bundled sample listings in production.
+  // Inlined at build time into both bundles from APP_ENV (VERCEL_ENV when APP_ENV is unset); read by src/lib/catalog/client.ts.
   env: {
-    NEXT_PUBLIC_CATALOG_FIXTURES: process.env.APP_ENV === "production" ? "off" : "on",
+    NEXT_PUBLIC_CATALOG_FIXTURES: catalogIsProduction(process.env.APP_ENV, process.env.VERCEL_ENV) ? "off" : "on",
   },
   // Doc 30 §3.8: the photo re-encoder's native module stays a runtime require, traced into the output.
   // Group C (doc 93 §2.2): the code decoder's WebAssembly reader is read from the installed package at run time (never
