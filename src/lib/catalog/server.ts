@@ -385,7 +385,7 @@ async function orLastGoodAfter(read: Promise<CatalogSnapshot>, fallback: Catalog
       () => {},
     );
     try {
-      after(() => settle);
+      after(settle);
     } catch {
       // No request scope: nothing to keep alive.
     }
