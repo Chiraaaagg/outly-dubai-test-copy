@@ -423,7 +423,10 @@ export interface IssueDeps {
   seller: FiscalSeller;
   /** False outside a production deployment: a production-environment payment is then refused. */
   productionAllowed: boolean;
-  /** The accountant confirmed the VAT rule (default `VAT_RULE_CONFIRMED`). A production document needs it (finding 5). */
+  /**
+   * The VAT rule is cleared for production documents (default `VAT_RULE_CONFIRMED`: cleared by the owner on 30 Nov 2026,
+   * G1; the accountant review is pending). A production document needs it (finding 5).
+   */
   vatRuleConfirmed?: boolean;
   /** The active layout is production ready (default `activeFiscalLayout.productionReady`). A production document needs it (finding 5). */
   layoutProductionReady?: boolean;

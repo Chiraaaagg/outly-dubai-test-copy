@@ -259,7 +259,7 @@ describe("fiscal PDF (invoice layout 2)", () => {
       at = i + item.length;
     }
   };
-  const manyLines = (n: number) => Array.from({ length: n }, (_, i) => line(`l${i}`, 1000n + BigInt(i) * 100n, { description: `Specimen line ${String(i).padStart(2, "0")} with a fairly long activity title that wraps` }));
+  const manyLines = (n: number) => Array.from({ length: n }, (_, i) => line(`l${i}`, 1000n + BigInt(i) * 100n, { description: `Specimen line ${String(i).padStart(2, "0")} with a fairly long activity title that wraps zq${String(i).padStart(2, "0")}` }));
 
   it("the same snapshot gives the same bytes; the strict validator accepts it; the metadata names the layout", async () => {
     const a = await render(snapshot({ seller }), { buyerName: "Asha Specimen" });
@@ -378,13 +378,19 @@ describe("fiscal PDF (invoice layout 2)", () => {
     });
     // Seller and Booking blocks are on page 1 only.
     for (const p of pages.slice(1)) expect(p).not.toContain("SELLER");
-    // Every row is drawn once, whole, on one page: both lines of its description on the same page.
+    // Every row is drawn once, whole, on one page: its description wraps, and the cell's last line (the row's own
+    // "zqNN" word) follows its first line on the same page, before the row's next cell (the service date).
     const all = pages.join("\n");
     lines.forEach((_, i) => {
       const n = String(i).padStart(2, "0");
       const holding = pages.filter((p) => p.includes(`Specimen line ${n} `));
       expect(holding, `line ${n}`).toHaveLength(1);
-      expect(holding[0]).toContain("wraps");
+      const p = holding[0];
+      const start = p.indexOf(`Specimen line ${n} `);
+      const cell = p.slice(start, p.indexOf("20 Feb 2027", start));
+      expect(cell.split("\n").length, `line ${n} wraps`).toBeGreaterThan(1);
+      expect(cell, `line ${n} whole`).toContain(`zq${n}`);
+      expect(all.split(`zq${n}`), `zq${n} once`).toHaveLength(2);
     });
     expect(all.match(/Specimen line \d\d /g)).toHaveLength(45);
     // Totals and the payment line stay together on one page, after the last row.

@@ -600,6 +600,48 @@ describe("Group C documents (disposable database)", () => {
     expect(fiscal.displayNumberOf("CN-", 1n, 6)).toBe("CN-000001");
   });
 
+  it("review 128 M4: a production reissue is refused at each closed gate (VAT rule, layout) and takes no number", async () => {
+    const { splitInclusive, VAT_RULE } = await import("../../domain/vat");
+    const { isFiscalSnapshot } = await import("../../documents/generated/fiscal/snapshot");
+    // A production simplified invoice, written directly: the issue path only numbers production documents in the
+    // INV- series, which this shared test database must not hold. Only what the reissue reads before its gates matters.
+    const entity = `zz_d_${RUN}`;
+    const series =
+      (await prisma.fiscalSeries.findFirst({ where: { legalEntity: entity, environment: "production", docType: "tax_invoice" } })) ??
+      (await prisma.fiscalSeries.create({ data: { id: uuidv7(), legalEntity: entity, environment: "production", docType: "tax_invoice", prefix: `ZP${RUN.toUpperCase()}-`, nextNumber: 1n, padTo: 6, issueFrom: START_AT } }));
+    const o = await paidOrder({ environment: "production", grosses: [5000n] });
+    const split = splitInclusive(5000n, "standard");
+    const lines = [{ orderItemId: o.items[0], lineKind: "item", description: "Specimen Activity 1", variant: null, serviceDate: "2027-02-20", guests: "2 adults", vatCategory: "standard", rateLabel: "5%", rateBasisPoints: 500, discountMinor: "0", netMinor: String(split.netMinor), vatMinor: String(split.vatMinor), grossMinor: String(split.grossMinor) }];
+    const displayNumber = `ZP${RUN.toUpperCase()}-900001`;
+    const id = uuidv7();
+    await prisma.fiscalDocument.create({
+      data: {
+        id, seriesId: series.id, number: 900001n, displayNumber, docType: "tax_invoice", environment: "production", orderId: o.orderId, paymentId: o.paymentId, ledgerEntryId: o.ledgerId,
+        issuedAt: NOW, supplyDate: new Date("2027-02-14T00:00:00Z"), currency: "AED", netMinor: split.netMinor, vatMinor: split.vatMinor, grossMinor: split.grossMinor,
+        seller: realSeller as never, lines: lines as never, vatRule: VAT_RULE, templateVersion: 2,
+      },
+    });
+    const snapshot = {
+      docType: "tax_invoice", displayNumber, environment: "production", issuedAt: NOW.toISOString(), supplyDate: "2027-02-14", currency: "AED", orderReference: o.reference, seller: realSeller, lines,
+      totals: { netMinor: String(split.netMinor), vatMinor: String(split.vatMinor), grossMinor: String(split.grossMinor), byRate: [{ label: "5%", basisPoints: 500, netMinor: String(split.netMinor), vatMinor: String(split.vatMinor) }] },
+      moneyAt: NOW.toISOString(), paymentMethodLabel: "Card", refersTo: null, refundReasonLabel: null, vatRule: VAT_RULE, vatRuleConfirmed: true, templateVersion: 2,
+    };
+    expect(isFiscalSnapshot(snapshot)).toBe(true);
+    await prisma.generatedDocument.create({ data: { id: uuidv7(), kind: "tax_invoice", orderId: o.orderId, fiscalDocumentId: id, templateVersion: 2, snapshot: snapshot as never, status: "superseded", reasonCode: "fixture" } });
+
+    const buyer = { legalName: "Specimen Trading LLC", trn: ["1", "0".repeat(13), "7"].join(""), address: "Specimen Tower 1, Dubai" };
+    const prod = (over: Partial<import("../fiscal-document.service").IssueDeps> = {}) => deps({ legalEntity: entity, productionAllowed: true, seller: realSeller, ...over });
+    const seriesBefore = await prisma.fiscalSeries.findMany({ where: { legalEntity: { in: [ENTITY, entity] } }, select: { id: true, nextNumber: true }, orderBy: { id: "asc" } });
+    expect(await fiscal.reissueAsFullTaxInvoice(displayNumber, buyer, prod({ vatRuleConfirmed: false }))).toEqual({ kind: "refused", reason: "vat_rule_unconfirmed" });
+    expect(await fiscal.reissueAsFullTaxInvoice(displayNumber, buyer, prod({ layoutProductionReady: false }))).toEqual({ kind: "refused", reason: "layout_pending" });
+    // Control: with both gates open by default (G1, G2) the reissue reaches the series lock, and is refused there.
+    expect(await fiscal.reissueAsFullTaxInvoice(displayNumber, buyer, prod())).toEqual({ kind: "refused", reason: "series_format" });
+    // No number was taken, no document was written.
+    expect(await prisma.fiscalSeries.findMany({ where: { legalEntity: { in: [ENTITY, entity] } }, select: { id: true, nextNumber: true }, orderBy: { id: "asc" } })).toEqual(seriesBefore);
+    expect(await prisma.fiscalDocument.count({ where: { OR: [{ replacesId: id }, { refersToId: id }] } })).toBe(0);
+    expect(await prisma.fiscalDocument.count({ where: { orderId: o.orderId } })).toBe(1);
+  });
+
   /* -------------------------------------------------------------- reconciliation */
 
   it("reconciliation: a refunded total with no refunds row raises one staff alert, cleared once the rows match", async () => {
@@ -688,6 +730,55 @@ describe("Group C documents (disposable database)", () => {
     expect(await generated.drawPendingFiscal({ store, now: NOW, max: 5, e: on, fiscalDocumentIds: [fid] })).toMatchObject({ drawn: 1 });
     expect((await prisma.generatedDocument.findFirstOrThrow({ where: { fiscalDocumentId: fid, status: "valid" } })).version).toBe(2);
     expect(await prisma.fiscalAttention.count({ where: { entityId: o.ledgerId, resolvedAt: null } })).toBe(0);
+  });
+
+  it("review 128 M1: a file is drawn with the layout its row names; version 1 is the plain layout, version 2 invoice layout 2, an unknown version fails closed", async () => {
+    const store = new MemoryDocumentStore();
+    storeMod.setDocumentStoreForTests(store);
+    const { pdfText } = await import("../../documents/generated/__tests__/pdf-text");
+    const { LAYOUT_PENDING_BAND } = await import("../../documents/generated/layout/plain");
+    const { INVOICE_LAYOUT_PRODUCER } = await import("../../documents/generated/layout/invoice");
+    const { PDFDocument } = await import("@cantoo/pdf-lib");
+    const on = envWith({ FISCAL_DOCUMENTS_ENABLED: true });
+    const issue = async () => {
+      const o = await paidOrder({ grosses: [5000n] });
+      const fid = ((await fiscal.issueForLedgerEntry(o.ledgerId, deps())) as { id: string }).id;
+      const pending = await prisma.generatedDocument.findFirstOrThrow({ where: { fiscalDocumentId: fid, status: "pending" } });
+      // New documents are issued with the active layout.
+      expect(pending.templateVersion).toBe(2);
+      return { o, fid, pending };
+    };
+    const drawn = async (fid: string) => {
+      const f = await prisma.generatedDocument.findFirstOrThrow({ where: { fiscalDocumentId: fid, status: "valid" } });
+      const bytes = (await store.get(f.storageKey!, { maxBytes: 10 * 1024 * 1024 }))!;
+      const producer = (await PDFDocument.load(bytes, { updateMetadata: false })).getProducer();
+      return { text: (await pdfText(bytes)).join("\n"), producer };
+    };
+
+    // A stored version 1 row (drawn before invoice layout 2) is re-drawn with the plain layout.
+    const v1 = await issue();
+    await prisma.generatedDocument.update({ where: { id: v1.pending.id }, data: { templateVersion: 1 } });
+    // A version 2 row is drawn with invoice layout 2.
+    const v2 = await issue();
+    expect(await generated.drawPendingFiscal({ store, now: NOW, max: 5, e: on, fiscalDocumentIds: [v1.fid, v2.fid] })).toMatchObject({ drawn: 2, failed: 0 });
+    const one = await drawn(v1.fid);
+    expect(one.text).toContain(LAYOUT_PENDING_BAND);
+    expect(one.producer).toBe("OUTLYY documents (plain layout)");
+    const two = await drawn(v2.fid);
+    expect(two.text).not.toContain(LAYOUT_PENDING_BAND);
+    expect(two.producer).toBe(INVOICE_LAYOUT_PRODUCER);
+
+    // A version this build does not know is never drawn with another layout: on its last attempt it fails for good,
+    // stores no file, and raises a staff attention row.
+    const v99 = await issue();
+    await prisma.generatedDocument.update({ where: { id: v99.pending.id }, data: { templateVersion: 99, attempts: 4 } });
+    const objectsBefore = store.keys();
+    expect(await generated.drawPendingFiscal({ store, now: NOW, max: 5, e: on, fiscalDocumentIds: [v99.fid] })).toMatchObject({ drawn: 0, failed: 1 });
+    expect(await prisma.generatedDocument.findUniqueOrThrow({ where: { id: v99.pending.id } })).toMatchObject({ status: "failed", reasonCode: "template_unknown", storageKey: null, sha256: null });
+    expect(await prisma.generatedDocument.count({ where: { fiscalDocumentId: v99.fid, status: "valid" } })).toBe(0);
+    expect(store.keys()).toEqual(objectsBefore);
+    const open = await prisma.fiscalAttention.findMany({ where: { entityId: v99.o.ledgerId, resolvedAt: null } });
+    expect(open.map((a) => a.reason)).toEqual(["fiscal_file_failed"]);
   });
 
   it("the download route answers 404 for a bad id, an unknown id, a switched-off kind and a caller without access", async () => {

@@ -111,6 +111,17 @@ function cleanView(view: FiscalView): { v: CleanView; replaced: number } {
   return { v, replaced };
 }
 
+/**
+ * The width of text as `drawText` lays it out. `widthOfTextAtSize` of a standard font adds the font's kerning pairs,
+ * but `drawText` writes a plain `Tj` with no kerning, so a measured width would be short of the drawn one and
+ * right-aligned text would overrun its edge (review 128 L1). Each character is measured alone: no pair, no kerning.
+ */
+function measure(font: PDFFont, text: string, size: number): number {
+  let w = 0;
+  for (const ch of text) w += font.widthOfTextAtSize(ch, size);
+  return w;
+}
+
 /** Break on spaces; a word longer than the width is cut across lines, never overflowed (as `PlainWriter.wrap`). */
 function wrap(text: string, font: PDFFont, size: number, width: number): string[] {
   if (!text) return [""];
@@ -118,15 +129,15 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
   let line = "";
   for (const word of text.split(/ +/)) {
     const next = line ? `${line} ${word}` : word;
-    if (font.widthOfTextAtSize(next, size) <= width) {
+    if (measure(font, next, size) <= width) {
       line = next;
       continue;
     }
     if (line) lines.push(line);
     let w = word;
-    while (font.widthOfTextAtSize(w, size) > width && w.length > 1) {
+    while (measure(font, w, size) > width && w.length > 1) {
       let cut = w.length - 1;
-      while (cut > 1 && font.widthOfTextAtSize(w.slice(0, cut), size) > width) cut--;
+      while (cut > 1 && measure(font, w.slice(0, cut), size) > width) cut--;
       lines.push(w.slice(0, cut));
       w = w.slice(cut);
     }
@@ -179,7 +190,7 @@ class InvoiceWriter {
   }
 
   private textRight(s: string, right: number, t: number, size: number, font: PDFFont, color: Color): void {
-    this.text(s, right - font.widthOfTextAtSize(s, size), t, size, font, color);
+    this.text(s, right - measure(font, s, size), t, size, font, color);
   }
 
   private rule(t: number, from: number, to: number, thickness: number, color: Color): void {
@@ -210,7 +221,7 @@ class InvoiceWriter {
   private continuationHeader(): void {
     const c = this.t;
     this.text(this.v.title, X0, c + 9, 10, this.bold, INK_900);
-    this.text(this.v.number, X0 + this.bold.widthOfTextAtSize(this.v.title, 10) + 8, c + 9, 10, this.regular, INK_900);
+    this.text(this.v.number, X0 + measure(this.bold, this.v.title, 10) + 8, c + 9, 10, this.regular, INK_900);
     this.textRight("continued", X1, c + 9, 9, this.regular, INK_600);
     this.rule(c + 17, X0, X1, 0.75, INK_300);
     this.t = c + 29;
@@ -246,16 +257,16 @@ class InvoiceWriter {
     const v = this.v;
     const h = this.t;
     this.lockup(X0, PAGE_H - h, 0.5625);
-    const titleSize = this.bold.widthOfTextAtSize(v.title, 20) > 300 ? 16 : 20;
+    const titleSize = measure(this.bold, v.title, 20) > 300 ? 16 : 20;
     this.textRight(v.title, X1, h + 16, titleSize, this.bold, INK_900);
-    this.textRight(v.numberLabel, X1 - this.bold.widthOfTextAtSize(v.number, 11) - 6, h + 34, 9, this.regular, INK_600);
+    this.textRight(v.numberLabel, X1 - measure(this.bold, v.number, 11) - 6, h + 34, 9, this.regular, INK_600);
     this.textRight(v.number, X1, h + 34, 11, this.bold, INK_900);
-    this.textRight("Date of issue", X1 - this.regular.widthOfTextAtSize(v.issueDate, 10) - 6, h + 48, 9, this.regular, INK_600);
+    this.textRight("Date of issue", X1 - measure(this.regular, v.issueDate, 10) - 6, h + 48, 9, this.regular, INK_600);
     this.textRight(v.issueDate, X1, h + 48, 10, this.regular, INK_900);
     if (v.statusWord) {
       // The word carries the meaning; the colour only repeats it.
       const colour = v.statusWord === "PAID" ? LAGOON_700 : INK_900;
-      const tw = this.bold.widthOfTextAtSize(v.statusWord, 9);
+      const tw = measure(this.bold, v.statusWord, 9);
       const left = X1 - (tw + 16);
       this.page.drawSvgPath(roundedRectPath(tw + 16, 16, 8), { x: left, y: PAGE_H - (h + 58), borderColor: colour, borderWidth: 1 });
       this.text(v.statusWord, left + 8, h + 69, 9, this.bold, colour);
@@ -306,7 +317,7 @@ class InvoiceWriter {
 
   private tableRow(cells: string[][], cols: TableColumn[]): TableRow {
     // A number is never wrapped or cut: the numeric cells of the row shrink to 8, then 7, when one does not fit.
-    const fits = (size: number) => cols.every((c, i) => c.align !== "right" || (cells[i] ?? []).every((p) => this.cellFont(i, cols).widthOfTextAtSize(p, size) <= c.w - 4));
+    const fits = (size: number) => cols.every((c, i) => c.align !== "right" || (cells[i] ?? []).every((p) => measure(this.cellFont(i, cols), p, size) <= c.w - 4));
     const numericSize = fits(9) ? 9 : fits(8) ? 8 : 7;
     const lines: CellLine[][] = cols.map((c, i) => {
       const parts = cells[i] ?? [""];
@@ -435,7 +446,7 @@ class InvoiceWriter {
         y = 54 - 11 * (j + 1);
       });
       const label = `Page ${i + 1} of ${pages.length}`;
-      page.drawText(label, { x: X1 - this.regular.widthOfTextAtSize(label, 8), y: 54, size: 8, font: this.regular, color: INK_600 });
+      page.drawText(label, { x: X1 - measure(this.regular, label, 8), y: 54, size: 8, font: this.regular, color: INK_600 });
       for (const l of questions) {
         page.drawText(l, { x: X0, y, size: 8, font: this.regular, color: INK_600 });
         y -= 11;
