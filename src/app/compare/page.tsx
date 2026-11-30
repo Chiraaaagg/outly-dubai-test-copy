@@ -6,7 +6,7 @@ import { useApp } from "@/components/providers/app-provider";
 import { ActivityCard } from "@/components/commerce/activity-card";
 import { ComparisonTable } from "@/components/commerce/compare";
 import { WhatsAppCard } from "@/components/commerce/whatsapp";
-import { ButtonLink } from "@/components/ui/button";
+import { Button, ButtonLink } from "@/components/ui/button";
 import { Breadcrumbs, EmptyState } from "@/components/ui/primitives";
 import { useCatalog } from "@/lib/catalog/client";
 import type { Activity } from "@/lib/types";
@@ -20,7 +20,7 @@ import type { Activity } from "@/lib/types";
  */
 export default function ComparePage() {
   const { compare, toggleCompare, clearCompare, hydrated } = useApp();
-  const { activities } = useCatalog();
+  const { activities, unavailable } = useCatalog();
   const activityBySlug = (slug: string) => activities.find((a) => a.slug === slug);
   const items = compare.map(activityBySlug).filter((a): a is Activity => Boolean(a));
 
@@ -51,6 +51,15 @@ export default function ComparePage() {
 
       {!hydrated ? (
         <div className="skeleton h-96 w-full rounded-[var(--radius-tile)]" />
+      ) : unavailable && compare.length > 0 ? (
+        // Production, catalogue fetch failed: the selection is kept; never sample listings in its place.
+        <EmptyState
+          illustration="filters"
+          icon={<Scale className="h-6 w-6" />}
+          title="We couldn't load activities right now"
+          body="Your comparison is still saved. Please try again in a moment."
+          action={<Button onClick={() => window.location.reload()}>Try again</Button>}
+        />
       ) : items.length === 0 ? (
         <EmptyState
           illustration="filters"

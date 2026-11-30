@@ -8,7 +8,7 @@ import { CustomerInquiryCard } from "@/components/commerce/inquiry-ui";
 import { WhatsAppCard } from "@/components/commerce/whatsapp";
 import { ButtonLink } from "@/components/ui/button";
 import { EmptyState, SectionHeading } from "@/components/ui/primitives";
-import { getActivities } from "@/lib/catalog/server";
+import { getActivities, orWhenCatalogUnavailable } from "@/lib/catalog/server";
 import { isClosedStatus } from "@/lib/inquiry-stages";
 import { toDateKey } from "@/lib/utils";
 import { customerService } from "@/server/services/customer.service";
@@ -51,7 +51,8 @@ export default async function AccountPage() {
   const nextTrip = upcoming[0];
   // Server projection for the row, as in My trips; null for orders linked only by phone (TKT-4).
   const nextTripStatus = nextTrip ? await loadCustomerOrderStatusFromCookies(nextTrip.reference).catch(() => null) : null;
-  const recommended = (await getActivities()).filter((a) => a.tier === "B" || a.tier === "C").slice(0, 3);
+  // Recommendations only: a catalogue outage hides them and the customer still sees their own inquiries and trips.
+  const recommended = (await orWhenCatalogUnavailable(getActivities(), [])).filter((a) => a.tier === "B" || a.tier === "C").slice(0, 3);
 
   return (
     <>
@@ -119,20 +120,22 @@ export default async function AccountPage() {
         ))}
       </div>
 
-      <section className="mt-8">
-        <SectionHeading kicker="Popular with our customers" title="Worth a look" href="/search" />
-        <div className="grid gap-4 sm:grid-cols-3">
-          {recommended.map((a, i) => (
-            <ActivityCard
-              key={a.slug}
-              activity={toCard(a)}
-              layout="compact"
-              position={i + 1}
-              source="account_recommendations"
-            />
-          ))}
-        </div>
-      </section>
+      {recommended.length > 0 && (
+        <section className="mt-8">
+          <SectionHeading kicker="Popular with our customers" title="Worth a look" href="/search" />
+          <div className="grid gap-4 sm:grid-cols-3">
+            {recommended.map((a, i) => (
+              <ActivityCard
+                key={a.slug}
+                activity={toCard(a)}
+                layout="compact"
+                position={i + 1}
+                source="account_recommendations"
+              />
+            ))}
+          </div>
+        </section>
+      )}
 
       <WhatsAppCard
         className="mt-8"

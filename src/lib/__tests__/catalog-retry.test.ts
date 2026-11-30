@@ -3,10 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * Catalogue read: "retry, then last good" (owner decision, 30 Nov 2026).
  *
- *  - a transient connection failure is retried twice (150 ms, 500 ms) inside
- *    a 2 s budget; other failures are not retried;
- *  - production never serves the fixtures on a failed read: the last real
- *    snapshot of this instance, else a typed 503 error for the page;
+ *  - a transient connection failure is retried twice (150 ms, 500 ms); each
+ *    attempt races a deadline so the whole read ends within 1.9 s; other
+ *    failures are not retried;
+ *  - production never serves the fixtures (failed read, unseeded database,
+ *    no category rows): the last real snapshot of this instance, gated by
+ *    the release switch, else a typed 503 error for the page; a 10 s
+ *    cool-down after a failure, and one shared read per instance;
  *  - outside production the fixtures fallback is unchanged (always inquiry).
  *
  * Pure: the database module is replaced and `unstable_cache` passes every
@@ -18,7 +21,8 @@ type Outcome = "ok" | Error;
 const state = vi.hoisted(() => ({
   outcomes: [] as Outcome[],
   calls: 0,
-  delayMs: 0,
+  /** Per-call delay before the query answers, in call order; missing means no delay. */
+  delays: [] as number[],
   productCount: 1,
   products: null as unknown[] | null,
 }));
@@ -40,7 +44,8 @@ vi.mock("@/server/lib/db", () => ({
     product: {
       findMany: vi.fn(async () => {
         state.calls += 1;
-        if (state.delayMs) await new Promise((r) => setTimeout(r, state.delayMs));
+        const delay = state.delays.shift() ?? 0;
+        if (delay) await new Promise((r) => setTimeout(r, delay));
         const next = state.outcomes.shift() ?? "ok";
         if (next !== "ok") throw next;
         return state.products ?? [];
@@ -59,16 +64,22 @@ const { activities: fixtureActivities } = await import("@/lib/data/activities");
 const { log } = await import("@/server/lib/logger");
 const { resetEnvCache } = await import("@/server/lib/env");
 const { isAppError } = await import("@/server/lib/errors");
+const { READINESS_RULES_VERSION } = await import("@/server/services/readiness.service");
 
-const { getCatalogSnapshot, CatalogUnavailableError, isTransientDbError, orWhenCatalogUnavailable, resetLastGoodSnapshot } = catalog;
+const { getCatalogSnapshot, CatalogUnavailableError, isTransientDbError, orWhenCatalogUnavailable, resetCatalogReadState, CATALOG_READ_BUDGET_MS, CATALOG_COOL_DOWN_MS } = catalog;
 
 const realProduct = { id: "product-1", slug: fixtureActivities[0].slug, content: fixtureActivities[0], eligibility: null, listingLink: null };
 
-/** Run a read to completion under fake timers; the outcome is captured so a rejection is never left unhandled. */
-async function read(): Promise<{ value?: Awaited<ReturnType<typeof getCatalogSnapshot>>; error?: unknown }> {
+/**
+ * Run a read to completion under fake timers. The outcome is captured so a
+ * rejection is never left unhandled, with the fake time it settled at
+ * (`runAllTimersAsync` also runs abandoned attempts' timers afterwards).
+ */
+async function read(): Promise<{ value?: Awaited<ReturnType<typeof getCatalogSnapshot>>; error?: unknown; tookMs: number }> {
+  const started = Date.now();
   const settled = getCatalogSnapshot().then(
-    (value) => ({ value }),
-    (error: unknown) => ({ error }),
+    (value) => ({ value, tookMs: Date.now() - started }),
+    (error: unknown) => ({ error, tookMs: Date.now() - started }),
   );
   await vi.runAllTimersAsync();
   return settled;
@@ -89,10 +100,10 @@ beforeEach(() => {
   vi.mocked(log.error).mockClear();
   state.outcomes = [];
   state.calls = 0;
-  state.delayMs = 0;
+  state.delays = [];
   state.productCount = 1;
   state.products = [realProduct];
-  resetLastGoodSnapshot();
+  resetCatalogReadState();
   setEnv("development");
 });
 
@@ -133,9 +144,9 @@ describe("retries", () => {
 
   it("waits 150 ms, then 500 ms, between attempts", async () => {
     state.outcomes = [p1001(), p1001()];
-    const started = Date.now();
-    await read();
-    expect(Date.now() - started).toBe(650);
+    const { value, tookMs } = await read();
+    expect(value?.source).toBe("db");
+    expect(tookMs).toBe(650);
   });
 
   it("a non-transient failure is not retried", async () => {
@@ -146,12 +157,23 @@ describe("retries", () => {
     expect(value?.source).toBe("fixtures");
   });
 
-  it("a slow failure is not retried past the 2 s budget", async () => {
-    state.delayMs = 1_900;
+  it("a slow failure is not retried once the budget is spent", async () => {
+    state.delays = [1_800];
     state.outcomes = [p1001()];
-    await read();
+    const { value } = await read();
     expect(state.calls).toBe(1);
     expect(retryLogs()).toEqual([]);
+    expect(value?.source).toBe("fixtures");
+  });
+
+  it("concurrent reads share one database read", async () => {
+    state.delays = [100];
+    const both = Promise.all([getCatalogSnapshot(), getCatalogSnapshot()]);
+    await vi.runAllTimersAsync();
+    const [a, b] = await both;
+    expect(state.calls).toBe(1);
+    expect(a.source).toBe("db");
+    expect(b.source).toBe("db");
   });
 
   it("classifies connection failures as transient and everything else as not", () => {
@@ -159,6 +181,7 @@ describe("retries", () => {
     for (const code of ["P1002", "P1008", "P1017"]) expect(isTransientDbError(prismaError("PrismaClientKnownRequestError", { code }))).toBe(true);
     expect(isTransientDbError(prismaError("PrismaClientInitializationError", { errorCode: "P1001" }))).toBe(true);
     expect(isTransientDbError(prismaError("PrismaClientInitializationError", {}))).toBe(true);
+    expect(isTransientDbError(new catalog.CatalogReadDeadlineError(1_900))).toBe(true);
     expect(isTransientDbError(new Error("Can't reach database server at `host:6543`"))).toBe(true);
     expect(isTransientDbError(prismaError("PrismaClientInitializationError", { errorCode: "P1000" }, "Authentication failed"))).toBe(false);
     expect(isTransientDbError(prismaError("PrismaClientKnownRequestError", { code: "P2002" }, "Unique constraint failed"))).toBe(false);
@@ -179,6 +202,27 @@ describe("outside production", () => {
     expect(vi.mocked(log.error).mock.calls[0]?.[1]).toMatchObject({ attempts: 3, errorCode: "P1001" });
   });
 
+  it("no category rows fall back to the bundled categories", async () => {
+    const { value } = await read();
+    expect(value?.source).toBe("db");
+    expect(value?.categories.length).toBeGreaterThan(0);
+  });
+
+  it("a failed read is not followed by a cool-down: the next read tries the database again", async () => {
+    state.outcomes = [p1001(), p1001(), p1001()];
+    await read();
+    const { value } = await read();
+    expect(state.calls).toBe(4);
+    expect(value?.source).toBe("db");
+  });
+
+  it("a slow but healthy read is not cut by a deadline (cold dev server, CI runner)", async () => {
+    state.delays = [3_000];
+    const { value, tookMs } = await read();
+    expect(tookMs).toBe(3_000);
+    expect(value?.source).toBe("db");
+  });
+
   it("an unseeded database still serves the fixtures, and an empty seeded one stays empty", async () => {
     state.products = [];
     state.productCount = 0;
@@ -192,6 +236,87 @@ describe("outside production", () => {
 
 describe("in production", () => {
   beforeEach(() => setEnv("production"));
+
+  it("a first attempt that hangs (a 5 s connect timeout) is cut at the budget and not retried", async () => {
+    state.delays = [5_000];
+    state.outcomes = [p1001()];
+    const { error, tookMs } = await read();
+    expect(tookMs).toBe(CATALOG_READ_BUDGET_MS);
+    expect(state.calls).toBe(1);
+    expect(retryLogs()).toEqual([]);
+    expect(error).toBeInstanceOf(CatalogUnavailableError);
+    expect(vi.mocked(log.error).mock.calls[0]?.[1]).toMatchObject({ attempts: 1, errorCode: "CATALOG_DEADLINE" });
+  });
+
+  it("a retried attempt that hangs cannot take the read past the budget", async () => {
+    state.delays = [0, 5_000];
+    state.outcomes = [p1001(), p1001()];
+    const { error, tookMs } = await read();
+    expect(state.calls).toBe(2);
+    expect(tookMs).toBe(CATALOG_READ_BUDGET_MS);
+    expect(tookMs).toBeLessThan(2_000);
+    expect(retryLogs().map(([, f]) => f)).toEqual([{ attempt: 1, errorCode: "P1001" }]);
+    expect(error).toBeInstanceOf(CatalogUnavailableError);
+  });
+
+  it("a slow but healthy first read inside the budget is served", async () => {
+    state.delays = [1_500];
+    const { value, tookMs } = await read();
+    expect(tookMs).toBe(1_500);
+    expect(value?.source).toBe("db");
+  });
+
+  it("a successful read with no category rows has no categories, never the bundled ones", async () => {
+    const { value } = await read();
+    expect(value?.source).toBe("db");
+    expect(value?.categories).toEqual([]);
+  });
+
+  it("an unseeded database is unavailable, never the fixtures", async () => {
+    state.products = [];
+    state.productCount = 0;
+    const { value, error } = await read();
+    expect(value).toBeUndefined();
+    expect(error).toBeInstanceOf(CatalogUnavailableError);
+    expect(state.calls).toBe(1);
+    expect(vi.mocked(log.error).mock.calls.map(([event]) => event)).toContain("catalog.unseeded_db — production, treating the catalogue as unavailable");
+  });
+
+  it("an unseeded database answers with the last real snapshot when there is one", async () => {
+    await read();
+    state.products = [];
+    state.productCount = 0;
+    const { value } = await read();
+    expect(value?.source).toBe("db");
+    expect(value?.activities.map((a) => a.slug)).toEqual([realProduct.slug]);
+  });
+
+  it("after a failure the database is left alone for the cool-down, then tried again", async () => {
+    state.outcomes = [p1001(), p1001(), p1001()];
+    expect((await read()).error).toBeInstanceOf(CatalogUnavailableError);
+    expect(state.calls).toBe(3);
+    const during = await read();
+    expect(during.error).toBeInstanceOf(CatalogUnavailableError);
+    expect(during.tookMs).toBe(0);
+    expect(state.calls).toBe(3);
+    vi.advanceTimersByTime(CATALOG_COOL_DOWN_MS);
+    const after = await read();
+    expect(after.value?.source).toBe("db");
+    expect(state.calls).toBe(4);
+  });
+
+  it("the last real snapshot is still gated by the live release switch", async () => {
+    vi.stubEnv("INSTANT_RELEASE_ENABLED", "true");
+    resetEnvCache();
+    state.products = [{ ...realProduct, eligibility: { effectiveMode: "instant", readinessVersion: READINESS_RULES_VERSION } }];
+    expect((await read()).value?.activities[0]?.fulfilmentMode).toBe("instant");
+    vi.stubEnv("INSTANT_RELEASE_ENABLED", "false");
+    resetEnvCache();
+    state.outcomes = [p1001(), p1001(), p1001()];
+    const { value } = await read();
+    expect(value?.source).toBe("db");
+    expect(value?.activities[0]?.fulfilmentMode).toBe("inquiry");
+  });
 
   it("a final failure serves the last real snapshot of this instance, never the fixtures", async () => {
     const first = await read();

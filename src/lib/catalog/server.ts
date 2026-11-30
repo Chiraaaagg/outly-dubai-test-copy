@@ -24,20 +24,24 @@ import { CATALOG_UNAVAILABLE_DIGEST } from "./unavailable";
  *
  * Fallback policy ("retry, then last good", owner decision 30 Nov 2026):
  *  - A transient connection failure (the pooler briefly out of reach) is
- *    retried twice, after 150 ms and 500 ms, and only while the whole read is
- *    inside a 2 s budget. Other errors are not retried.
- *  - Production never serves the bundled fixtures on a failed read. The read
- *    throws `CatalogUnavailableError`, so `unstable_cache` stores nothing and
- *    keeps its previous (stale) entry where it has one. When the cache has no
+ *    retried twice, after 150 ms and 500 ms, only while the read stays within
+ *    1.9 s. In production every attempt also races a deadline, so the whole
+ *    read, retries included, ends within 1.9 s. Other errors are not retried.
+ *  - Production never serves the bundled fixtures. A failed read throws
+ *    `CatalogUnavailableError`, so `unstable_cache` stores nothing and keeps
+ *    its previous (stale) entry where it has one. When the cache has no
  *    entry to fall back on, `getCatalogSnapshot` serves the last real
  *    snapshot this server instance saw; with none, the error reaches the
  *    page and the visitor sees the short "try again" state (src/app/error.tsx).
+ *    After a failed read the instance skips the database for 10 s (a
+ *    cool-down), and concurrent reads share one attempt, so an outage does
+ *    not multiply the load on the pooler.
  *  - Outside production (local, CI, previews without a database) the fixtures
- *    are served as before.
- *  - A database that has never been seeded (zero product rows) serves the
- *    fixtures in every environment. A seeded catalogue with nothing published
- *    renders empty on purpose — an operator retiring every listing must see
- *    that reflected.
+ *    are served as before, for a failed read and for a database that has
+ *    never been seeded (zero product rows). In production an unseeded
+ *    database counts as unavailable. A seeded catalogue with nothing
+ *    published renders empty on purpose — an operator retiring every listing
+ *    must see that reflected.
  *
  * Mode: every activity carries its EFFECTIVE mode (`product_eligibility`,
  * PRD-11), never the requested column and never the copy inside `content`.
@@ -62,8 +66,12 @@ function fixtureSnapshot(): CatalogSnapshot {
 
 /** Backoff before each retry of a transient failure; two retries in all. */
 export const CATALOG_RETRY_DELAYS_MS = [150, 500] as const;
-/** A retry only starts while the whole read, its delay included, stays under this. */
-export const CATALOG_RETRY_BUDGET_MS = 2_000;
+/** The whole read, every attempt and delay included, ends within this (owner: "under 2 seconds"). */
+export const CATALOG_READ_BUDGET_MS = 1_900;
+/** A retry starts only if at least this much of the budget is left for it after its delay. */
+export const CATALOG_MIN_ATTEMPT_MS = 200;
+/** After a failed read in production, this instance answers "unavailable" at once for this long. */
+export const CATALOG_COOL_DOWN_MS = 10_000;
 
 /**
  * Prisma codes for "the database could not be reached right now": P1001 can't
@@ -73,7 +81,30 @@ export const CATALOG_RETRY_BUDGET_MS = 2_000;
  * server at …pooler.supabase.com:6543"); on a first connect the same failure
  * comes as a `PrismaClientInitializationError` carrying `errorCode`.
  */
-const TRANSIENT_DB_CODES = new Set(["P1001", "P1002", "P1008", "P1017"]);
+const TRANSIENT_DB_CODES = new Set(["P1001", "P1002", "P1008", "P1017", "CATALOG_DEADLINE"]);
+
+/** An attempt that ran out of the read budget. Counts as transient: a later attempt may still fit. */
+export class CatalogReadDeadlineError extends Error {
+  readonly code = "CATALOG_DEADLINE";
+  constructor(ms: number) {
+    super(`Catalogue read did not finish within ${ms} ms`);
+    this.name = "CatalogReadDeadlineError";
+  }
+}
+
+/**
+ * Race one attempt against the time left in the budget. Prisma cannot cancel
+ * a query, so an abandoned attempt keeps running until its own timeout; its
+ * late result or failure is ignored (never an unhandled rejection).
+ */
+function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  work.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new CatalogReadDeadlineError(ms)), Math.max(0, ms));
+  });
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+}
 
 /** The Prisma error code of a failure, if it carries one (`code` on request errors, `errorCode` on initialization errors). */
 export function dbErrorCode(error: unknown): string | undefined {
@@ -133,29 +164,53 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * copy held here can never replace a newer one there.
  */
 let lastGoodSnapshot: CatalogSnapshot | null = null;
+/** Production only: until this time (ms since epoch) the database is not tried again after a failed read. */
+let coolDownUntil = 0;
+/** One read at a time per instance: concurrent callers share it. */
+let inflightLoad: Promise<CatalogSnapshot> | null = null;
 
-/** Test seam: forget the last good snapshot. */
-export function resetLastGoodSnapshot(): void {
+/** Test seam: forget the last good snapshot, the cool-down and any shared read. */
+export function resetCatalogReadState(): void {
   lastGoodSnapshot = null;
+  coolDownUntil = 0;
+  inflightLoad = null;
+}
+
+function loadSnapshotShared(): Promise<CatalogSnapshot> {
+  inflightLoad ??= loadSnapshot().finally(() => {
+    inflightLoad = null;
+  });
+  return inflightLoad;
 }
 
 async function loadSnapshot(): Promise<CatalogSnapshot> {
+  const production = isProduction();
+  if (production && Date.now() < coolDownUntil) throw new CatalogUnavailableError();
   const started = Date.now();
   let attempt = 1;
   for (;;) {
     try {
-      return await readSnapshot();
+      // The deadline is production's: outside it a slow but healthy read (a cold
+      // `next dev`, a CI runner) must still return real data, as before.
+      const attemptRead = readSnapshot(production);
+      return await (production ? withDeadline(attemptRead, CATALOG_READ_BUDGET_MS - (Date.now() - started)) : attemptRead);
     } catch (error) {
+      if (error instanceof CatalogUnavailableError) {
+        // Production with an unseeded database: already logged, never retried.
+        coolDownUntil = Date.now() + CATALOG_COOL_DOWN_MS;
+        throw error;
+      }
       const delay = CATALOG_RETRY_DELAYS_MS[attempt - 1];
-      if (delay !== undefined && isTransientDbError(error) && Date.now() - started + delay < CATALOG_RETRY_BUDGET_MS) {
+      if (delay !== undefined && isTransientDbError(error) && Date.now() - started + delay + CATALOG_MIN_ATTEMPT_MS <= CATALOG_READ_BUDGET_MS) {
         log.warn("catalog.load_retry", { attempt, errorCode: dbErrorCode(error) ?? "none" });
         await sleep(delay);
         attempt += 1;
         continue;
       }
-      if (isProduction()) {
+      if (production) {
         // Never fixtures in production. Throwing keeps unstable_cache from
         // storing anything: its previous entry stays and is served stale.
+        coolDownUntil = Date.now() + CATALOG_COOL_DOWN_MS;
         log.error("catalog.load_failed — serving the previous catalogue, no fixtures", { attempts: attempt, errorCode: dbErrorCode(error) ?? "none", error });
         throw new CatalogUnavailableError();
       }
@@ -165,7 +220,7 @@ async function loadSnapshot(): Promise<CatalogSnapshot> {
   }
 }
 
-async function readSnapshot(): Promise<CatalogSnapshot> {
+async function readSnapshot(production: boolean): Promise<CatalogSnapshot> {
   const [products, cats] = await Promise.all([
     prisma.product.findMany({ where: { status: "published", deletedAt: null }, select: { id: true, content: true, slug: true, eligibility: { select: { effectiveMode: true, readinessVersion: true } }, listingLink: { select: { noindex: true, deactivatedAt: true, unavailableSince: true, hiddenAt: true } } } }),
     prisma.category.findMany({ where: { status: "published", deletedAt: null }, orderBy: [{ sortOrder: "asc" }, { name: "asc" }] }),
@@ -185,11 +240,16 @@ async function readSnapshot(): Promise<CatalogSnapshot> {
   }
   // An empty catalogue is a real state (everything unpublished/retired), not a
   // failure: never resurrect the bundled fixtures here. Fixtures only serve
-  // when the seed never ran, or outside production when the database cannot
-  // be reached (loadSnapshot above).
+  // outside production, when the seed never ran or the database cannot be
+  // reached (loadSnapshot above).
   if (activities.length === 0) {
     const anyProduct = await prisma.product.count();
     if (anyProduct === 0) {
+      if (production) {
+        // An empty or wrongly connected database in production: never sample listings.
+        log.error("catalog.unseeded_db — production, treating the catalogue as unavailable");
+        throw new CatalogUnavailableError();
+      }
       log.warn("catalog.unseeded_db — serving fixtures");
       return fixtureSnapshot();
     }
@@ -204,11 +264,12 @@ async function readSnapshot(): Promise<CatalogSnapshot> {
     if (ia !== ib) return ia - ib;
     return a.title.localeCompare(b.title);
   });
-  const categories = cats.length ? cats.map(toCategory) : fixtureCategories;
+  // No published category rows: the bundled list outside production, none in production (the footer and 404 hide an empty list).
+  const categories = cats.length ? cats.map(toCategory) : production ? [] : fixtureCategories;
   return { activities, categories, generatedAt: new Date().toISOString(), source: "db" };
 }
 
-const cachedSnapshot = unstable_cache(loadSnapshot, ["catalog-snapshot-v1", `readiness-${READINESS_RULES_VERSION}`], { tags: [CATALOG_TAG], revalidate: 60 });
+const cachedSnapshot = unstable_cache(loadSnapshotShared, ["catalog-snapshot-v1", `readiness-${READINESS_RULES_VERSION}`], { tags: [CATALOG_TAG], revalidate: 60 });
 
 /** A cached snapshot under the live release switch: off means every activity is inquiry, whatever was cached. */
 export function gateSnapshot(snapshot: CatalogSnapshot, releaseEnabled: boolean): CatalogSnapshot {
@@ -232,7 +293,7 @@ export async function getCatalogSnapshot(): Promise<CatalogSnapshot> {
       log.error("catalog.unavailable — no last good snapshot, showing the try-again page");
       throw error;
     }
-    log.warn("catalog.serving_last_good", { generatedAt: lastGoodSnapshot.generatedAt });
+    log.warn("catalog.serving_last_good", { generatedAt: lastGoodSnapshot.generatedAt, ageMinutes: Math.round((Date.now() - Date.parse(lastGoodSnapshot.generatedAt)) / 60_000) });
     snapshot = lastGoodSnapshot;
   }
   if (snapshot.source === "db") lastGoodSnapshot = snapshot;

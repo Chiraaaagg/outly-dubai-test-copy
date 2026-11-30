@@ -19,7 +19,7 @@ import type { Activity } from "@/lib/types";
  */
 export default function SavedPage() {
   const { wishlist, hydrated, toast, currency } = useApp();
-  const { activities } = useCatalog();
+  const { activities, unavailable } = useCatalog();
   const activityBySlug = (slug: string) => activities.find((a) => a.slug === slug);
   const saved = wishlist.map(activityBySlug).filter((a): a is Activity => Boolean(a));
   const total = saved.reduce((sum, a) => sum + a.price.adult.inr, 0);
@@ -44,7 +44,9 @@ export default function SavedPage() {
           <p className="mt-1 text-sm text-ink-600">
             {saved.length
               ? `${saved.length} saved · about ₹${total.toLocaleString("en-IN")} for one adult across all of them`
-              : "Tap the heart on any activity to keep it here."}
+              : unavailable && wishlist.length > 0
+                ? "Your saved activities couldn't be loaded just now."
+                : "Tap the heart on any activity to keep it here."}
           </p>
         </div>
         {saved.length > 0 && (
@@ -66,7 +68,16 @@ export default function SavedPage() {
         )}
       </div>
 
-      {saved.length === 0 ? (
+      {unavailable && wishlist.length > 0 ? (
+        // Production, catalogue fetch failed: the saved list is kept; never sample listings in its place.
+        <EmptyState
+          illustration="saved"
+          icon={<Heart className="h-6 w-6" />}
+          title="We couldn't load activities right now"
+          body="Your saved list is still here. Please try again in a moment."
+          action={<Button onClick={() => window.location.reload()}>Try again</Button>}
+        />
+      ) : saved.length === 0 ? (
         <EmptyState
           illustration="saved"
           icon={<Heart className="h-6 w-6" />}
