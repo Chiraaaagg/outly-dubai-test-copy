@@ -404,7 +404,9 @@ async function prepareAccountLinkNotice(ref: { linkIds: readonly string[] }): Pr
   const byId = new Map(rows.map((l) => [l.id, l]));
   // Payload order is attach order: a retry renders the bookings in the same order.
   const links = ref.linkIds.map((id) => byId.get(id)).filter((l): l is NonNullable<typeof l> => Boolean(l && (l.rule === "verified_email" || l.rule === "guest_session")));
-  if (!links.length) return { ok: false, outcome: { status: "failed", retryable: false, code: "link_missing" } };
+  // Every link the row names must exist with an attach rule: a booking is never dropped from the email silently
+  // (the row would end `sent` and its link would raise no alert).
+  if (links.length !== ref.linkIds.length) return { ok: false, outcome: { status: "failed", retryable: false, code: "link_missing" } };
   const active = links.filter((l) => !l.detachedAt);
   // Already detached (the customer used the link, or staff did): nothing left to tell.
   if (!active.length) return { ok: false, outcome: { status: "failed", retryable: false, code: "link_detached" } };
@@ -1586,6 +1588,10 @@ export const notificationService = {
             const grant = await capabilityService.findForNotification(n.id);
             if (grant) await capabilityService.clearCiphertext(grant.id).catch(() => {});
           }
+          // An attach notice handed to a human is never re-sent automatically: its kept "not me" tokens, one per
+          // booking it names, are no longer needed (their hashes stay, so the links already sent keep working).
+          const linkRef = n.event === ACCOUNT_LINK_NOTICE_EVENT ? parseAccountLinkRef(n.payload) : null;
+          if (linkRef) await prisma.orderAccountLink.updateMany({ where: { id: { in: linkRef.linkIds } }, data: { disputeTokenCiphertext: null } }).catch(() => {});
         }
         continue;
       }

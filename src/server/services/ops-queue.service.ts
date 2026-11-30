@@ -714,6 +714,11 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   const v = viewer(actor);
   const order = await prisma.order.findUnique({ where: { reference }, select: orderDetailSelect(v) });
   if (!order) return null;
+  // An attach notice is one row for every booking one sign-in attached, stored under the first booking: each
+  // booking it covers shows it, through its link row (review 122 M3).
+  const linkNoticeIds = (await prisma.orderAccountLink.findMany({ where: { orderId: order.id, notificationId: { not: null } }, select: { notificationId: true } }))
+    .map((l) => l.notificationId)
+    .filter((id): id is string => Boolean(id));
   const [items, bookings, sagas, refunds, remedies, cancellations, documents, notifications, wallet, pending] = await Promise.all([
     prisma.orderItem.findMany({ where: { orderId: order.id }, select: itemDetailSelect(v), orderBy: { serviceDate: "asc" } }),
     prisma.supplierBooking.findMany({ where: { orderId: order.id }, select: bookingDetailSelect(v), orderBy: [{ orderItemId: "asc" }, { attempt: "asc" }] }),
@@ -745,7 +750,7 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
       orderBy: [{ kind: "asc" }, { version: "desc" }],
     }),
     prisma.notification.findMany({
-      where: { orderId: order.id },
+      where: linkNoticeIds.length ? { OR: [{ orderId: order.id }, { id: { in: linkNoticeIds } }] } : { orderId: order.id },
       select: { id: true, event: true, channel: true, status: true, attempt: true, recipient: true, attentionRequiredAt: true, createdAt: true, sentAt: true },
       orderBy: { createdAt: "desc" },
       take: 30,

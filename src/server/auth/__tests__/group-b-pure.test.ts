@@ -93,7 +93,23 @@ describe("Group B emails", () => {
     const one = renderAccountLinkDigest({ bookings: [booking(0)], supportEmail: "help@outlyy.test" });
     expect(one).toEqual(renderAccountLinkNotice({ ...booking(0), supportEmail: "help@outlyy.test" }));
     expect(one.subject).toBe("Booking OUT-100 was added to an account");
-    expect(one.text).toContain("Booking OUT-100 was added to an OUTLYY account on 30 Nov 2026, 09:12 Dubai time");
+    // The exact one-booking email sent before the summary (review 122 L2): text in full, the HTML's parts.
+    expect(one.text).toBe(
+      [
+        "Booking OUT-100 was added to an OUTLYY account on 30 Nov 2026, 09:12 Dubai time, because someone signed in to an OUTLYY account with this email address, confirmed by a one-time code or by Google.",
+        "If that was you, there is nothing to do: the booking is in your account, and your booking links still work.",
+        `If it was not you, remove the booking from that account: https://outlyy.com/booking/not-me#${tokenOf(0)}`,
+        "The link works once, until 30 Dec 2026. Our team is told when it is used.",
+      ].join("\n\n"),
+    );
+    expect(one.html).toContain(">A booking was added to an account</h1>");
+    expect(one.html).toContain(
+      '<p style="margin:0 0 12px;line-height:1.5">Booking <strong>OUT-100</strong> was added to an OUTLYY account on 30 Nov 2026, 09:12 Dubai time, because someone signed in to an OUTLYY account with this email address, confirmed by a one-time code or by Google.</p>' +
+        '<p style="margin:0 0 12px;line-height:1.5">If that was you, there is nothing to do: the booking is in your account, and your booking links still work.</p>' +
+        '<p style="margin:0 0 12px;line-height:1.5">If it was not you:</p>' +
+        `<p style="margin:0 0 12px;line-height:1.5"><a href="https://outlyy.com/booking/not-me#${tokenOf(0)}" style="display:inline-block;background:#1c1917;color:#fff;padding:10px 16px;border-radius:999px;text-decoration:none">This was not me</a></p>` +
+        '<p style="margin:0 0 12px;line-height:1.5">The link works once, until 30 Dec 2026. Our team is told when it is used.</p>',
+    );
     expect(one.text).not.toMatch(/bookings were added/);
     expect(one.html).toContain(">This was not me</a>");
     expect(() => renderAccountLinkDigest({ bookings: [] })).toThrow();
