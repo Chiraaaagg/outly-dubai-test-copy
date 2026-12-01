@@ -220,6 +220,33 @@ describe("text rules, version 2: inclusion and exclusion lists (doc 30 §3.7)", 
     expect(tight.importantInfo).toEqual([INTRO, "Additional services:", "Photo package"]);
   });
 
+  it.each([
+    "Optional Extras",
+    "Optional extras (at additional cost)",
+    "Additional services",
+    "Additional Services",
+    "For an additional fee, you can:",
+    "At an extra cost",
+    "Extras",
+    "Please note",
+    "Important information",
+    "Note",
+  ])("ends a list at %s directly under the last item, so later paid extras are never inclusions (review 135 M1)", (stop) => {
+    const d = describeText(INTRO, `What's included:\n\n• Buffet dinner\n${stop}\n\n• Quad bike ride\n\n• Camel ride`);
+    expect(d.inclusions).toEqual(["Buffet dinner"]);
+    expect(d.exclusions).toEqual([]);
+    expect(d.importantInfo).toEqual([INTRO, stop, "Quad bike ride", "Camel ride"]);
+  });
+
+  it("ends a list at a footnote: a bullet sign without a space is not a bullet, blank line or not", () => {
+    const tight = describeText(INTRO, "What's included:\n\n• Entrance ticket\n*Tickets are non-refundable once issued.");
+    expect(tight.inclusions).toEqual(["Entrance ticket"]);
+    expect(tight.importantInfo).toEqual([INTRO, "*Tickets are non-refundable once issued."]);
+    const after = describeText(INTRO, "What's included:\n\n• Entrance ticket\n\n*Tickets are non-refundable once issued.");
+    expect(after.inclusions).toEqual(["Entrance ticket"]);
+    expect(after.importantInfo).toEqual([INTRO, "*Tickets are non-refundable once issued."]);
+  });
+
   it("ends a list at a plain line after a blank one: a heading without a colon, an additional-fee line, prose", () => {
     const noColon = describeText(INTRO, `${list("What's included:", ["Dinner"])}\n\nOptional Extras (at additional cost)\n\n• Sandboarding`);
     expect(noColon.inclusions).toEqual(["Dinner"]);
@@ -247,10 +274,23 @@ describe("text rules, version 2: inclusion and exclusion lists (doc 30 §3.7)", 
     expect(d.importantInfo).toEqual([INTRO]);
   });
 
-  it("moves an inclusion bullet that says 'not included' to the exclusions, without the words", () => {
-    const d = describeText(INTRO, list("What's included:", ["Dinner", "Pick up and drop off not included", "Drinks are not included.", "Not included: souvenirs"]));
+  it("moves an inclusion bullet that is wholly an exclusion to the exclusions, without the words", () => {
+    const d = describeText(INTRO, list("What's included:", ["Dinner", "Pick up and drop off not included", "Drinks are not included.", "Hotel transfers is not included", "Not included: souvenirs"]));
     expect(d.inclusions).toEqual(["Dinner"]);
-    expect(d.exclusions).toEqual(["Pick up and drop off", "Drinks", "Not included: souvenirs"]);
+    expect(d.exclusions).toEqual(["Pick up and drop off", "Drinks", "Hotel transfers", "Not included: souvenirs"]);
+  });
+
+  it("keeps an inclusion that only mentions an exclusion in a clause, as written (review 135 H1)", () => {
+    const items = [
+      "Entrance ticket to the synthetic theme park (karting not included).",
+      "Lunch (drinks not included)",
+      "Tickets, drinks not included",
+      "Lunch; dessert not included",
+      "Desert drive [quad bike not included]",
+    ];
+    const d = describeText(INTRO, list("The price includes:", items));
+    expect(d.inclusions).toEqual(items);
+    expect(d.exclusions).toEqual([]);
   });
 
   it("drops empty bullets and duplicates (any case); keeps the item and list caps", () => {

@@ -17,13 +17,18 @@
  *    "The price includes:", "Not included:" …) becomes those lists, every
  *    other paragraph is an "important info" item. The activity document has
  *    no free description field.
- *  - A list (version 2) runs from its heading over bullet lines, blank lines
- *    between them included. It ends at another heading, at a line that is
- *    not a bullet and follows a blank line (prose, "Optional Extras", "For an
- *    additional fee you can:"), or at the end of the text. A non-bullet line
+ *  - A list (version 2) runs from its heading over bullet lines (a bullet
+ *    sign and a space), blank lines between them included. It ends at
+ *    another heading, at a line that is not a bullet and follows a blank
+ *    line (prose), at a line that opens a section of extras or notes
+ *    ("Optional Extras", "Additional services", "For an additional fee, you
+ *    can:", "Please note") or a footnote ("*Tickets are non-refundable"),
+ *    blank line or not, or at the end of the text. Any other non-bullet line
  *    directly under the heading or the previous item is still an item
- *    (unbulleted lists, wrapped lines). An inclusion item that says "not
- *    included" is an exclusion.
+ *    (unbulleted lists, wrapped lines). An inclusion item that is wholly an
+ *    exclusion ("Not included: …", "Hotel transfers not included") is moved
+ *    to the exclusions; an item that only mentions one ("Entrance ticket
+ *    (karting not included)") stays an inclusion as written.
  *  - Category: a pre-fill from a reviewed keyword table. Always confirmed by
  *    the editor at review (it is a pending field).
  *
@@ -170,7 +175,11 @@ const INCLUDE_HEAD = /^(?:(?:tour )?inclusions?|what(?:['’]?s| is) included|in
 const EXCLUDE_HEAD = /^(?:(?:tour )?exclusions?|what(?:['’]?s| is) not included|not included|excludes?|(?:the )?price (?:does not|doesn['’]t) include|not included in the price)\s*:?\s*$/i;
 const OTHER_HEAD = /^[A-Z][A-Za-z'’ &/-]{2,40}:\s*$/;
 const BULLET = /^[•*·-]\s*/;
-const NOT_INCLUDED = /\bnot included\b/i;
+/** In a list, a bullet is a bullet sign followed by a space (or nothing: an empty bullet, skipped). */
+const LIST_BULLET = /^[•*·-](?:\s|$)/;
+/** Ends a list even directly under an item: a section of extras or notes, or a bullet sign without a space ("*footnote", "---"). */
+const LIST_STOP = /^(?:(?:optional|additional|extras?|important|please note|notes?)\b|for an additional fee\b|at (?:an )?(?:extra|additional) cost\b|[•*·-](?!\s))/i;
+const NOT_INCLUDED_HEAD = /^not included\b/i;
 const NOT_INCLUDED_TAIL = /\s+(?:(?:is|are)\s+)?not included\.?$/i;
 
 function cap(s: string, max: number) {
@@ -195,10 +204,14 @@ export function describe(salesDescription: string, terms: string): { subtitle: s
   };
   const addItem = (mode: "inc" | "exc", text: string) => {
     if (mode === "exc") return add(exclusions, text);
-    if (!NOT_INCLUDED.test(text)) return add(inclusions, text);
-    // "Pick up and drop off not included" under an inclusions heading is an exclusion.
-    const short = text.replace(NOT_INCLUDED_TAIL, "").trim();
-    add(exclusions, short.length >= 3 ? short : text);
+    // Under an inclusions heading, an item that is wholly an exclusion moves: "Not included: souvenirs" as written,
+    // "Pick up and drop off not included" without the words. One that only mentions an exclusion inside a clause
+    // ("Entrance ticket (karting not included).", "Tickets, drinks not included") stays an inclusion, unchanged.
+    if (NOT_INCLUDED_HEAD.test(text)) return add(exclusions, text);
+    const tail = NOT_INCLUDED_TAIL.exec(text);
+    const short = tail ? text.slice(0, tail.index).trim() : "";
+    if (short.length >= 3 && !/[,;:()[\]]/.test(short)) return add(exclusions, short);
+    add(inclusions, text);
   };
   const walk = (text: string) => {
     let mode: "body" | "inc" | "exc" = "body";
@@ -223,9 +236,9 @@ export function describe(salesDescription: string, terms: string): { subtitle: s
         continue;
       }
       if (mode !== "body") {
-        // A bullet is an item; so is a plain line directly under the heading or the previous item. Another heading,
-        // or a plain line after a blank one, ends the list and is read as body text.
-        if (BULLET.test(line) || (!gap && !OTHER_HEAD.test(line))) {
+        // A bullet is an item; so is a plain line directly under the heading or the previous item. Another heading, a
+        // section of extras or notes, a footnote, or a plain line after a blank one ends the list and is body text.
+        if (LIST_BULLET.test(line) || (!gap && !OTHER_HEAD.test(line) && !LIST_STOP.test(line))) {
           addItem(mode, line.replace(BULLET, ""));
           gap = false;
           continue;
