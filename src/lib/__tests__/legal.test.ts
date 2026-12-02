@@ -67,11 +67,12 @@ const NEW_PROCESSORS = [
   "Resend, transactional email delivery, including sign-in codes",
   "Google, sign-in with Google if you choose it: Google confirms your email address and account ID to us",
   "Cloudflare, a bot check (Turnstile) on the sign-in page before we email you a code; Cloudflare sees your IP address and the browser running the check",
+  // Reworded to match Consent Mode (src/lib/google-tag.ts): the tag loads denied and sends cookieless pings before consent.
+  "Google, website analytics (Google Analytics 4): until you accept measurement cookies, Google gets only cookieless pings with no device identifier; after you accept, it may set its cookies",
 ];
 /** Processors that stay exactly as they were. */
 const KEPT_PROCESSORS = [
   "Vercel, website and application hosting (Mumbai, India region)",
-  "Google, website analytics (Google Analytics 4), only where you have accepted measurement cookies",
   "Pexels, stock photography shown on the site (no personal data is sent to them)",
   "Our WhatsApp messaging provider, named here before we switch WhatsApp messaging on",
   "Stripe, payment processing for online bookings",
@@ -112,6 +113,20 @@ describe("privacy: sign-in and processors follow the code", () => {
     expect(processorsOf(page)).toContain(MSG91);
     expect(processorsOf(page)).toEqual(expect.arrayContaining([...NEW_PROCESSORS, ...KEPT_PROCESSORS]));
     expect(processorsOf(page)).toHaveLength(NEW_PROCESSORS.length + KEPT_PROCESSORS.length + 1);
+  });
+
+  it("the Google Analytics lines match Consent Mode: cookieless pings before consent, never 'nothing leaves'", async () => {
+    // src/lib/google-tag.ts loads the tag on every page with every consent signal denied,
+    // so Google gets cookieless pings before consent. The copy must say so.
+    const { googleTagBootstrap } = await import("@/lib/google-tag");
+    expect(googleTagBootstrap("G-TEST")).toContain("'analytics_storage':'denied'");
+    const ga = processorsOf(legalPages.privacy).filter((b) => b.includes("Google Analytics"));
+    expect(ga).toHaveLength(1);
+    expect(ga[0]).toMatch(/cookieless pings/);
+    expect(ga[0]).not.toMatch(/only where you have accepted/);
+    const cookieText = legalPages.cookies.sections.flatMap((s) => s.paragraphs).join(" ");
+    expect(cookieText).toMatch(/cookieless pings/);
+    expect(cookieText).not.toMatch(/no analytics event leaves your browser/);
   });
 
   it("only the exact value \"on\" names MSG91", async () => {
@@ -196,7 +211,7 @@ describe("cookie tables", () => {
       ["__Host-outlyy_email_start", "15 minutes, deleted once you are signed in"],
       ["__Host-outlyy_oauth", "10 minutes, deleted when you come back from Google"],
       ["__Host-outlyy_guest_session", "24 hours"],
-      ["__Host-outlyy_ticket_access", "up to 12 hours"],
+      ["__Host-outlyy_ticket_access", "up to 24 hours"],
       ["outlyy_inquiry_receipt", "24 hours"],
       ["outlyy_ccy", "1 year"],
       ["__Host-outlyy_admin_session", "8 hours"],
@@ -239,6 +254,16 @@ describe("cookie tables", () => {
     expect(found.size).toBeGreaterThan(10);
     const listed = new Set(COOKIES_THE_CODE_SETS.map((n) => n.replace(/^__Host-/, "")));
     for (const name of found) expect(listed.has(name), `${name} is set by the code but not in the cookie policy`).toBe(true);
+  });
+
+  it("the ticket access lifetime covers the longest entry the code can write (checkout grant, 24 hours)", () => {
+    // Read as text: capability.service.ts is server-only. A ticket-link exchange lives 12 hours
+    // (accessSessionMs); a checkout grant up to checkoutGrantMaxMs, so the cookie can live 24.
+    const src = readFileSync(join(process.cwd(), "src/server/services/capability.service.ts"), "utf8");
+    const hours = (field: string) => Number(new RegExp(`${field}:\\s*(\\d+)\\s*\\*\\s*3600_000`).exec(src)?.[1]);
+    expect(hours("accessSessionMs")).toBe(12);
+    expect(hours("checkoutGrantMaxMs")).toBe(24);
+    expect(rows.find((r) => r.name === "__Host-outlyy_ticket_access")?.lifetime).toBe(`up to ${Math.max(hours("accessSessionMs"), hours("checkoutGrantMaxMs"))} hours`);
   });
 
   it("names are the identifiers and lifetimes are durations", () => {

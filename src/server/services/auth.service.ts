@@ -116,20 +116,32 @@ export function patchRemovesOrDemotesAdmin(before: { roles: readonly string[]; s
 }
 
 /**
- * One guard for every use of an admin's authenticator code: the sign-in step
- * (`completeTotp`), the approval and FX step-up (`stepUp` in
+ * One replay guard for every use of an admin's authenticator code: the
+ * sign-in step (`completeTotp`), the approval and FX step-up (`stepUp` in
  * approval.service.ts) and the privileged re-auth (`requireFreshTotp`). All
- * three charge the same attempt bucket and burn the code under the same replay
- * key, so a code accepted by one cannot be accepted again by another inside
- * its window, and the guessing budget is one budget, not one per path (final
- * review LOW-1). Pure; exported for the unit test and approval.service.ts.
+ * three burn the code under the same replay key and scope, so a code accepted
+ * by one cannot be accepted again by another inside its window (final review
+ * LOW-1).
+ *
+ * Attempt budgets are separate. `enforceRateLimit` counts every call, the
+ * successful ones too, so one shared bucket let a busy admin's step-ups and
+ * user-admin re-auths lock them out of signing in. The sign-in and the
+ * step-up keep the `admin_totp:<id>` bucket they always shared; the re-auth
+ * has its own `admin_reauth:<id>` bucket with the same budget. Pure; exported
+ * for the unit test and approval.service.ts.
  */
 export const ADMIN_TOTP_ATTEMPTS = { limit: 8, windowSeconds: 600 } as const;
 /** `idempotency_keys.scope` of a burned admin TOTP code. */
 export const ADMIN_TOTP_REPLAY_SCOPE = "admin_totp";
-/** Postgres rate-limit bucket for TOTP attempts by one admin. */
+/** Postgres rate-limit bucket for sign-in and step-up TOTP attempts by one admin. */
 export function adminTotpAttemptKey(userId: string): string {
   return `admin_totp:${userId}`;
+}
+/** Attempt budget of the privileged re-auth: its own bucket, same size as the sign-in's. */
+export const ADMIN_REAUTH_ATTEMPTS = { limit: 8, windowSeconds: 600 } as const;
+/** Postgres rate-limit bucket for privileged re-auth TOTP attempts by one admin. */
+export function adminReauthAttemptKey(userId: string): string {
+  return `admin_reauth:${userId}`;
 }
 /** Replay-guard key for one code of one admin (whitespace ignored, code hashed). */
 export function adminTotpReplayKey(userId: string, code: string): string {
@@ -142,10 +154,11 @@ const ADMIN_TOTP_REPLAY_MS = 120_000;
  * Fresh TOTP re-authentication for a privileged admin mutation (audit L1):
  * admin user-create, role/status change, and password+TOTP reset. The actor
  * must supply a current code from their own authenticator; it is verified the
- * same way a sign-in is (`openTotpSecret` + `verifyTotp`), and charged and
- * burned through the shared admin TOTP guard above, so a code already used to
- * sign in or for a step-up is refused here, and the reverse. Fails closed: a
- * missing code is refused, not waved through. Exported for the unit test.
+ * same way a sign-in is (`openTotpSecret` + `verifyTotp`), charged to its own
+ * attempt bucket, and burned through the shared admin TOTP replay guard above,
+ * so a code already used to sign in or for a step-up is refused here, and the
+ * reverse. Fails closed: a missing code is refused, not waved through.
+ * Exported for the unit test.
  */
 export async function requireFreshTotp(actor: Actor, code: string | undefined): Promise<void> {
   const userId = actor.id;
@@ -153,7 +166,7 @@ export async function requireFreshTotp(actor: Actor, code: string | undefined): 
   const normalized = code?.replace(/\s+/g, "") ?? "";
   const ctx = { ipHash: actor.ipHash, userAgent: actor.userAgent };
   if (!normalized) throw Errors.totpRequired();
-  await enforceRateLimit({ key: adminTotpAttemptKey(userId), ...ADMIN_TOTP_ATTEMPTS });
+  await enforceRateLimit({ key: adminReauthAttemptKey(userId), ...ADMIN_REAUTH_ATTEMPTS });
   const user = await adminRepo.findTotpSecret(userId);
   if (!user || user.deletedAt || user.status !== "active" || !user.totpEnabled || !user.totpSecretEncrypted) {
     throw Errors.totpEnrolmentRequired();

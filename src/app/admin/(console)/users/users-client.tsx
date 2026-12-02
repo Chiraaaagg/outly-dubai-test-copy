@@ -161,18 +161,32 @@ function ErrorBanner({ state, id }: { state: { ok: false; message: string; recov
 type FailedResult = Extract<CreateUserResult | UpdateUserResult | ResetCredentialsResult, { ok: false }>;
 
 /**
- * Banner errors that are about the authenticator code. The service reports
- * them as top-level errors, not as a `totpCode` field error:
- * - TOTP_REQUIRED: no code was sent;
- * - UNAUTHORIZED: the code did not match, or was already used;
- * - CONFLICT: the save failed after the code was checked, so it is spent.
- * A `totpCode` field error (schema or service validation) counts too.
+ * The UNAUTHORIZED messages `requireFreshTotp` (auth.service.ts) uses when the
+ * code itself is wrong: it did not match, or it was already used. Any other
+ * UNAUTHORIZED, such as an expired admin session ("Sign in required"), is not
+ * about the code. users-client.test.ts pins these against the service source.
  */
-const TOTP_ERROR_CODES: ReadonlySet<string> = new Set(["TOTP_REQUIRED", "UNAUTHORIZED", "CONFLICT"]);
+export const TOTP_CODE_REFUSALS: ReadonlySet<string> = new Set([
+  "That authenticator code didn't match. Codes change every 30 seconds.",
+  "That code was already used. Wait for the next one.",
+]);
 
-export function isTotpError(state: { ok: boolean; code?: string; fields?: Record<string, string> } | null): boolean {
+/**
+ * Errors that are really about the authenticator code, so the code field is
+ * marked invalid and takes focus:
+ * - TOTP_REQUIRED: no code was sent;
+ * - UNAUTHORIZED with one of the TOTP_CODE_REFUSALS messages;
+ * - a `totpCode` field error (schema or service validation).
+ * Not CONFLICT: the code was accepted and the save failed for another reason
+ * (a duplicate email, a concurrent admin change). The code is still spent, so
+ * the field is cleared and the banner says to use a new one (withSpentCodeNote),
+ * but the field itself was not wrong.
+ */
+export function isTotpError(state: { ok: boolean; code?: string; message?: string; fields?: Record<string, string> } | null): boolean {
   if (!state || state.ok) return false;
-  return (state.code !== undefined && TOTP_ERROR_CODES.has(state.code)) || Boolean(state.fields?.totpCode);
+  if (state.fields?.totpCode) return true;
+  if (state.code === "TOTP_REQUIRED") return true;
+  return state.code === "UNAUTHORIZED" && state.message !== undefined && TOTP_CODE_REFUSALS.has(state.message);
 }
 
 /** CONFLICT comes after the code was checked and spent; say so, so the retry asks for a new one. */

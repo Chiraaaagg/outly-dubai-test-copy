@@ -138,8 +138,10 @@ function staffId(actor: Actor): string | null {
 
 /**
  * Verifies a fresh TOTP code for `userId` and burns it. Same rate-limit
- * bucket and replay keys as the login TOTP step and the privileged re-auth
- * (the shared admin TOTP guard in auth.service.ts, final review LOW-1).
+ * bucket as the login TOTP step (`admin_totp:<id>`, unchanged), and the same
+ * replay keys as the login step and the privileged re-auth (the shared admin
+ * TOTP guard in auth.service.ts, final review LOW-1). The re-auth has its own
+ * attempt bucket, so user-admin work cannot spend this one.
  */
 async function stepUp(userId: string, code: string, now: Date): Promise<StepUpFailure | null> {
   await enforceRateLimit({ key: adminTotpAttemptKey(userId), ...ADMIN_TOTP_ATTEMPTS });

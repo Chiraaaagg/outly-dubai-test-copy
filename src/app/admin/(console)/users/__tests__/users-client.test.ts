@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -7,8 +9,10 @@ import { describe, expect, it, vi } from "vitest";
  * submit through onSubmit, not a function `action`, so React 19 does not reset
  * them after a result and a wrong authenticator code keeps what the admin
  * typed. The code field is linked to its hint and error, and a banner error
- * about the code (TOTP_REQUIRED, UNAUTHORIZED, CONFLICT) marks it invalid.
- * Static render only; the server actions are replaced and never called.
+ * really about the code (TOTP_REQUIRED, or UNAUTHORIZED for a wrong or reused
+ * code) marks it invalid. A duplicate email (CONFLICT) or an expired session
+ * (UNAUTHORIZED "Sign in required") does not. Static render only; the server
+ * actions are replaced and never called.
  */
 
 vi.mock("@/app/admin/_actions/users", () => ({
@@ -17,19 +21,36 @@ vi.mock("@/app/admin/_actions/users", () => ({
   resetCredentialsAction: async () => null,
 }));
 
-const { CreateUserForm, isTotpError, ResetCredentialsForm, TotpField } = await import("../users-client");
+const { CreateUserForm, isTotpError, ResetCredentialsForm, TOTP_CODE_REFUSALS, TotpField } = await import("../users-client");
 
-const failed = (code: string, fields?: Record<string, string>) => ({ ok: false as const, code, message: "x", fields });
+const failed = (code: string, fields?: Record<string, string>, message = "x") => ({ ok: false as const, code, message, fields });
+
+/** The exact messages the service sends (auth.service.ts requireFreshTotp, Errors). */
+const MISMATCH = "That authenticator code didn't match. Codes change every 30 seconds.";
+const REPLAYED = "That code was already used. Wait for the next one.";
 
 /** The opening tag of the element with this id. */
 const tagWithId = (html: string, id: string) => html.match(new RegExp(`<[a-z]+[^>]*\\bid="${id}"[^>]*>`))?.[0] ?? "";
 
 describe("isTotpError", () => {
-  it("treats a missing, rejected, replayed or spent code as a code error", () => {
-    expect(isTotpError(failed("TOTP_REQUIRED"))).toBe(true);
-    expect(isTotpError(failed("UNAUTHORIZED"))).toBe(true);
-    expect(isTotpError(failed("CONFLICT"))).toBe(true);
+  it("treats a missing, rejected or replayed code as a code error", () => {
+    expect(isTotpError(failed("TOTP_REQUIRED", undefined, "Enter your authenticator code"))).toBe(true);
+    expect(isTotpError(failed("UNAUTHORIZED", undefined, MISMATCH))).toBe(true);
+    expect(isTotpError(failed("UNAUTHORIZED", undefined, REPLAYED))).toBe(true);
     expect(isTotpError(failed("VALIDATION_FAILED", { totpCode: "Too long" }))).toBe(true);
+  });
+
+  it("an expired admin session is not a code error", () => {
+    // Errors.unauthorized() default, from requireCookies when the session has gone.
+    expect(isTotpError(failed("UNAUTHORIZED", undefined, "Sign in required"))).toBe(false);
+    expect(isTotpError(failed("UNAUTHORIZED"))).toBe(false);
+  });
+
+  it("a conflict after the code was accepted is not a code error", () => {
+    // createUser: the code is checked (and spent) before the duplicate-email check.
+    expect(isTotpError(failed("CONFLICT", undefined, "An account with that email already exists"))).toBe(false);
+    // updateUser: a concurrent admin change lost the serialization race.
+    expect(isTotpError(failed("CONFLICT", undefined, "Another administrator change was in progress, so this one was not saved."))).toBe(false);
   });
 
   it("leaves other errors and successes alone", () => {
@@ -37,7 +58,16 @@ describe("isTotpError", () => {
     expect(isTotpError({ ok: true })).toBe(false);
     expect(isTotpError(failed("VALIDATION_FAILED", { email: "Enter an email" }))).toBe(false);
     expect(isTotpError(failed("FORBIDDEN"))).toBe(false);
+    expect(isTotpError(failed("TOTP_ENROLMENT_REQUIRED"))).toBe(false);
     expect(isTotpError(failed("error"))).toBe(false);
+  });
+
+  it("the code refusals are the service's exact messages, so a reworded message cannot silently stop matching", () => {
+    expect([...TOTP_CODE_REFUSALS].sort()).toEqual([MISMATCH, REPLAYED].sort());
+    const service = readFileSync(join(process.cwd(), "src/server/services/auth.service.ts"), "utf8");
+    const body = service.slice(service.indexOf("export async function requireFreshTotp"), service.indexOf("async function assertNotLastActiveAdmin"));
+    expect(body.length).toBeGreaterThan(100);
+    for (const message of TOTP_CODE_REFUSALS) expect(body, message).toContain(`Errors.unauthorized(${JSON.stringify(message)})`);
   });
 });
 

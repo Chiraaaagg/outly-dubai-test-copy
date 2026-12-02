@@ -3,9 +3,12 @@ import type { Actor } from "@/server/lib/actor";
 
 /**
  * Final review LOW-1: the privileged re-auth (`requireFreshTotp`) shares the
- * admin TOTP guard with the sign-in step (`completeTotp`) and the approval
- * step-up: one attempt bucket and one replay key per code. A code burned by
- * the sign-in is refused by the re-auth, and the reverse. The database is a
+ * admin TOTP replay guard with the sign-in step (`completeTotp`) and the
+ * approval step-up: one replay key per code. A code burned by the sign-in is
+ * refused by the re-auth, and the reverse. Attempt buckets stay separate: the
+ * sign-in and the step-up share `admin_totp:<id>` as before, the re-auth has
+ * `admin_reauth:<id>`, so re-auths cannot lock an admin out of signing in
+ * (rate-limit buckets count successful calls too). The database is a
  * small in-memory stand-in for `idempotency_keys` (unique on key, P2002 on a
  * duplicate); the authenticator check is replaced so no real secret is used.
  */
@@ -94,14 +97,34 @@ describe("shared admin TOTP guard (LOW-1)", () => {
     expect(auth.adminTotpReplayKey(USER, CODE).startsWith(`totp:${USER}:`)).toBe(true);
   });
 
-  it("both paths charge the one attempt bucket with the one budget", async () => {
+  it("the sign-in and the re-auth charge separate attempt buckets with the same budget", async () => {
     const { auth, signIn } = await load();
     await signIn(CODE);
     await auth.requireFreshTotp(actor, "654321").catch(() => {}); // a wrong code still spends an attempt
-    const expected = { key: `admin_totp:${USER}`, limit: 8, windowSeconds: 600 };
-    expect(state.rateLimitCalls).toEqual([expected, expected]);
-    expect(auth.adminTotpAttemptKey(USER)).toBe(expected.key);
+    const signInBucket = { key: `admin_totp:${USER}`, limit: 8, windowSeconds: 600 };
+    const reauthBucket = { key: `admin_reauth:${USER}`, limit: 8, windowSeconds: 600 };
+    expect(state.rateLimitCalls).toEqual([signInBucket, reauthBucket]);
+    // The sign-in bucket is the one it had before LOW-1, still shared with the approval step-up.
+    expect(auth.adminTotpAttemptKey(USER)).toBe(signInBucket.key);
     expect(auth.ADMIN_TOTP_ATTEMPTS).toEqual({ limit: 8, windowSeconds: 600 });
+    expect(auth.adminReauthAttemptKey(USER)).toBe(reauthBucket.key);
+    expect(auth.ADMIN_REAUTH_ATTEMPTS).toEqual({ limit: 8, windowSeconds: 600 });
+    expect(auth.adminReauthAttemptKey(USER)).not.toBe(auth.adminTotpAttemptKey(USER));
+  });
+
+  it("re-auths never spend the sign-in bucket, even many in a row", async () => {
+    const { auth } = await load();
+    for (let i = 0; i < 10; i++) await auth.requireFreshTotp(actor, "000000").catch(() => {});
+    expect(state.rateLimitCalls).toHaveLength(10);
+    expect(state.rateLimitCalls.every((c) => c.key === `admin_reauth:${USER}`)).toBe(true);
+  });
+
+  it("a code consumed by the approval step-up cannot be reused for the re-auth, and both keep their own bucket", async () => {
+    const { auth } = await load();
+    const { verifyStepUp } = await import("../approval.service");
+    await expect(verifyStepUp(actor, CODE)).resolves.toBeNull();
+    await expect(auth.requireFreshTotp(actor, CODE)).rejects.toMatchObject({ status: 401, message: expect.stringMatching(/already used/) });
+    expect(state.rateLimitCalls.map((c) => c.key)).toEqual([`admin_totp:${USER}`, `admin_reauth:${USER}`]);
   });
 
   it("a missing code is refused before any attempt is charged", async () => {

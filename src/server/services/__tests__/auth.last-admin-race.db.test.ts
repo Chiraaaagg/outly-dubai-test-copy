@@ -148,8 +148,9 @@ describe.skipIf(!dbEnabled)("L1: concurrent demotion of the last two admins (upd
       if (parked.size) await prisma.adminUser.updateMany({ where: { id: { in: [...parked] } }, data: { status: "active" } });
     } finally {
       const ids = Object.values(staff).map((s) => s.id);
-      // LOW-1: the re-auth shares the sign-in/step-up TOTP bucket and replay keys.
-      await prisma.rateLimitBucket.deleteMany({ where: { key: { in: ids.map((id) => `admin_totp:${id}`) } } }).catch(() => {});
+      // LOW-1: the re-auth shares the sign-in/step-up replay keys (scope admin_totp) but charges its own
+      // `admin_reauth:<id>` attempt bucket; clear both buckets and the replay rows.
+      await prisma.rateLimitBucket.deleteMany({ where: { key: { in: ids.flatMap((id) => [`admin_totp:${id}`, `admin_reauth:${id}`]) } } }).catch(() => {});
       await prisma.idempotencyKey.deleteMany({ where: { scope: "admin_totp", OR: ids.map((id) => ({ key: { startsWith: `totp:${id}:` } })) } });
       await cleanupPeople(RUN);
     }

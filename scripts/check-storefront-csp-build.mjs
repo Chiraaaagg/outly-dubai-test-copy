@@ -29,6 +29,9 @@
  * Behaviour:
  *   - STOREFRONT_CSP_MODE unset/empty/off/unrecognised → mode `off` → exit 0 (no-op).
  *   - report/enforce, manifest missing or unreadable → exit 1 (run this AFTER `next build`).
+ *   - report/enforce, manifest of an unexpected shape, or listing none of the
+ *     routes Next always prerenders (ANCHOR_ROUTES) → exit 1, so a changed
+ *     format cannot pass with zero routes.
  *   - report/enforce, storefront routes prerendered → exit 1, listing them.
  *   - report/enforce, none prerendered → exit 0.
  *
@@ -122,10 +125,54 @@ try {
   process.exit(1);
 }
 
+/**
+ * Shape check, so a changed manifest format cannot pass with zero routes. `routes`
+ * must be a plain object keyed by path; `dynamicRoutes`, when present, too.
+ */
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+if (!isPlainObject(manifest) || !isPlainObject(manifest.routes) || (manifest.dynamicRoutes !== undefined && !isPlainObject(manifest.dynamicRoutes))) {
+  console.error(
+    `[check-storefront-csp-build] FAIL: ${prerenderManifestPath} does not have the expected shape ` +
+      `(an object with a \`routes\` object keyed by path). The Next manifest format may have changed; ` +
+      `update this guard before trusting it.`,
+  );
+  process.exit(1);
+}
+
+/**
+ * Routes a Next 16.4 build of this app lists in `routes` (checked against a real
+ * mode-off manifest). At least one must be present. The root metadata files
+ * (src/app/robots.ts, icon.svg, apple-icon.png, opengraph-image.png) never render
+ * the root layout, so they stay prerendered whatever STOREFRONT_CSP_MODE is;
+ * /_not-found renders the layout and may turn dynamic under report/enforce, so it
+ * is accepted but not relied on. If none is present, the manifest was not parsed
+ * the way this guard expects (renamed keys, a new layout), and "no storefront
+ * route prerendered" would be a vacuous pass: fail instead.
+ */
+const ANCHOR_ROUTES = [
+  "/robots.txt",
+  "/sitemap.xml",
+  "/manifest.webmanifest",
+  "/icon.svg",
+  "/apple-icon.png",
+  "/opengraph-image.png",
+  "/_global-error",
+  "/_not-found",
+];
+
 // `routes` = concrete prerendered pages (SSG/ISR); `dynamicRoutes` = prerendered
 // dynamic patterns (a configured fallback still ships static HTML). Both must be
 // empty of storefront routes once the flag turns the root layout dynamic.
-const prerendered = [...Object.keys(manifest.routes ?? {}), ...Object.keys(manifest.dynamicRoutes ?? {})];
+const prerendered = [...Object.keys(manifest.routes), ...Object.keys(manifest.dynamicRoutes ?? {})];
+const anchors = ANCHOR_ROUTES.filter((route) => Object.hasOwn(manifest.routes, route));
+if (anchors.length === 0) {
+  console.error(
+    `[check-storefront-csp-build] FAIL: ${prerenderManifestPath} lists ${prerendered.length} route(s) but none of ` +
+      `the routes Next always prerenders (${ANCHOR_ROUTES.join(", ")}). The manifest format may have changed, ` +
+      `so an empty result proves nothing. Check the build output and update this guard.`,
+  );
+  process.exit(1);
+}
 const offending = prerendered.filter(isStorefrontRoute).sort();
 
 if (offending.length > 0) {

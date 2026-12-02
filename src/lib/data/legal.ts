@@ -361,7 +361,8 @@ export const legalPages: Record<string, LegalPage> = {
           ...(SMS_CODES_ON ? ["MSG91, delivery of sign-in codes by SMS"] : []),
           "Google, sign-in with Google if you choose it: Google confirms your email address and account ID to us",
           "Cloudflare, a bot check (Turnstile) on the sign-in page before we email you a code; Cloudflare sees your IP address and the browser running the check",
-          "Google, website analytics (Google Analytics 4), only where you have accepted measurement cookies",
+          // Consent Mode (src/lib/google-tag.ts): the tag loads denied and sends only cookieless pings until consent.
+          "Google, website analytics (Google Analytics 4): until you accept measurement cookies, Google gets only cookieless pings with no device identifier; after you accept, it may set its cookies",
           "Pexels, stock photography shown on the site (no personal data is sent to them)",
           "Our WhatsApp messaging provider, named here before we switch WhatsApp messaging on",
           "Stripe, payment processing for online bookings",
@@ -461,7 +462,8 @@ export const legalPages: Record<string, LegalPage> = {
           {
             name: "__Host-outlyy_ticket_access",
             purpose: "lets this browser open the tickets and booking status of an order you paid for or recovered; holds no order details",
-            lifetime: "up to 12 hours",
+            // 12 hours from a ticket link; up to 24 from checkout (checkoutGrantMs, capped by checkoutGrantMaxMs).
+            lifetime: "up to 24 hours",
           },
           { name: "outlyy_inquiry_receipt", purpose: "lets the confirmation page check that your enquiry reached us", lifetime: "24 hours" },
           {
@@ -484,7 +486,7 @@ export const legalPages: Record<string, LegalPage> = {
         paragraphs: [
           "These tell us which pages lead to enquiries so we can fix the ones that do not. Most are first-party, set by this site, and we do not sell what any of them record.",
           "One is not ours: we use Google Analytics 4, so if you accept measurement, Google receives your IP address (truncated before storage), the pages you view and a random device identifier. Google acts as our processor for this and is in the United States, so the transfer note in our privacy policy applies. Advertising personalisation and data sharing with Google Ads stay switched off unless you also accept the advertising category.",
-          "None of them are set until you agree. Before you choose, and if you choose no, they are not written at all and no analytics event leaves your browser, the site simply does not measure you. Measurement and advertising attribution can be accepted separately.",
+          "None of them are set until you agree. Before you choose, and if you choose no, they are not written at all and our own analytics sends nothing. The Google tag still loads, but it sets no cookies and sends Google only cookieless pings with no device identifier. Measurement and advertising attribution can be accepted separately.",
         ],
         // Each row is one line of the earlier bullet list, split at its separators; `legal.test.ts` pins the lines.
         table: [
