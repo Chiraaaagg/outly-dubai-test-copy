@@ -111,7 +111,9 @@ describe("no usable photo: one branded tile (B3-4, Batch 3 review S3)", () => {
 
   it("source: no operator-photo guess decides the tile", () => {
     expect(code).not.toContain("isOperatorPhoto");
-    expect(code).toContain("if (count === 0) return <BrandedTile");
+    // The branded tile is decided only by whether a usable photo exists (the first one, `lead`).
+    expect(code).toContain("const [lead] = photos;");
+    expect(code).toContain("if (!lead) return <BrandedTile");
   });
 });
 

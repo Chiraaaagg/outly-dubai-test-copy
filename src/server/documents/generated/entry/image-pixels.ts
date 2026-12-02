@@ -121,7 +121,8 @@ export function imagePixels(ctx: PDFContext, stream: PDFRawStream): PixelResult 
   const d = stream.dict;
   const width = num(ctx, d, "Width");
   const height = num(ctx, d, "Height");
-  if (!width || !height || width < 1 || height < 1 || width * height > MAX_PIXELS) return { ok: false, reason: "bad_size" };
+  // A fractional Width or Height would make the last pixel read past the decoded data; refuse that image only.
+  if (!width || !height || !Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height > MAX_PIXELS) return { ok: false, reason: "bad_size" };
   const f = filters(ctx, d);
   if (f.some((x) => x !== "FlateDecode" && x !== "Fl")) return { ok: false, reason: `filter_${f.join("_").toLowerCase().replace(/[^a-z0-9_]/g, "")}` };
   const mask = lookup(ctx, d.get(PDFName.of("ImageMask")));

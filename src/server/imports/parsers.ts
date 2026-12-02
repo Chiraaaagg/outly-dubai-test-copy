@@ -1020,10 +1020,11 @@ export function readRow(headers: string[], row: string[], mapping: Mapping): Row
     const pick = own.length === 1 ? own[0] : own.length === 0 && bare.length === 1 ? bare[0] : undefined;
     const label = want.toUpperCase();
     const [firstOther] = other;
-    if (readable && !pick && firstOther && !own.length && !bare.length) {
+    const otherCurrency = firstOther?.currency; // `other` only holds amounts with a currency, so this is set whenever firstOther is.
+    if (readable && !pick && firstOther && otherCurrency && !own.length && !bare.length) {
       // "AED 89" in the INR column: the amount may still fill a blank AED column, but INR is not stated.
       for (const o of other) spill.set(`${f.slice(0, f.lastIndexOf("."))}.${o.currency}`, { value: o.value, from: raw });
-      fail(f, `the cell holds a ${firstOther.currency!.toUpperCase()} amount, not ${label} — add the ${label} price or check the column mapping`, raw);
+      fail(f, `the cell holds a ${otherCurrency.toUpperCase()} amount, not ${label} — add the ${label} price or check the column mapping`, raw);
       continue;
     }
     if (!readable || !pick) {
