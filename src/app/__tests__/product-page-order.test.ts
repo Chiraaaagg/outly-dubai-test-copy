@@ -200,7 +200,7 @@ describe("HotelCheck", () => {
   const listing = { timeSlots: [], variants: variants(["shared"]) };
   const render = () =>
     renderToStaticMarkup(
-      h(BookingStateProvider, { initial: initialBookingSelection(listing, "2026-12-05") }, h(HotelCheck, { productId: "00000000-0000-4000-8000-000000000000", variants: listing.variants })),
+      h(BookingStateProvider, { initial: initialBookingSelection(listing, "2026-12-05"), children: h(HotelCheck, { productId: "00000000-0000-4000-8000-000000000000", variants: listing.variants }) }),
     );
 
   it("starts closed: a 44px disclosure button named Check my hotel, its panel hidden, nothing asked yet", () => {
@@ -226,8 +226,10 @@ describe("HotelCheck", () => {
     const html = renderToStaticMarkup(
       h(
         BookingStateProvider,
-        { initial: initialBookingSelection(listing, "2026-12-05") },
-        h(HotelCheck, { productId: "00000000-0000-4000-8000-000000000000", variants: listing.variants, instant: true }),
+        {
+          initial: initialBookingSelection(listing, "2026-12-05"),
+          children: h(HotelCheck, { productId: "00000000-0000-4000-8000-000000000000", variants: listing.variants, instant: true }),
+        },
       ),
     );
     expect(html).not.toContain(CHECKOUT_HOTEL_TEXT);

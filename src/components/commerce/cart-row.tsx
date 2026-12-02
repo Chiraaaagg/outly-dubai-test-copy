@@ -3,7 +3,8 @@ import { Trash2 } from "lucide-react";
 import { PriceText } from "@/components/commerce/dirham-sign";
 import { Scene } from "@/components/ui/scene";
 import { removeButtonId } from "@/lib/cart-focus";
-import type { CartItem, Currency } from "@/lib/types";
+import type { CartItem } from "@/lib/types";
+import type { DisplayCurrency } from "@/lib/currency";
 import { cancellationPolicyBeforeQuote, cn, paxLabel, priceIn } from "@/lib/utils";
 
 /**
@@ -26,7 +27,7 @@ export function CartRow({
   onRemove,
 }: {
   item: CartItem;
-  currency: Currency;
+  currency: DisplayCurrency;
   /** The modes endpoint no longer lists this listing. */
   unavailable?: boolean;
   onRemove: () => void;

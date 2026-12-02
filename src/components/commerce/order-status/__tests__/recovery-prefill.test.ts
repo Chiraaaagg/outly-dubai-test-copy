@@ -11,16 +11,20 @@ import { RecoveryForm } from "../recovery-form";
  * visitor still adds the contact and sends the form.
  */
 
+// RecoveryForm's props parameter defaults to `{}`, so createElement cannot infer them; name the type.
+type RecoveryProps = NonNullable<Parameters<typeof RecoveryForm>[0]>;
+const Form = RecoveryForm as (props: RecoveryProps) => ReturnType<typeof RecoveryForm>;
+
 const page = readFileSync(join(process.cwd(), "src/app/manage-booking/page.tsx"), "utf8");
 
 describe("manage-booking reference from the URL", () => {
   it("prefills the reference field, upper-cased", () => {
-    const html = renderToStaticMarkup(h(RecoveryForm, { channels: ["email"], defaultReference: "out-123456" }));
+    const html = renderToStaticMarkup(h(Form, { channels: ["email"], defaultReference: "out-123456" }));
     expect(html).toMatch(/<input[^>]*id="ref"[^>]*value="OUT-123456"|<input[^>]*value="OUT-123456"[^>]*id="ref"/);
   });
 
   it("leaves the field empty without one", () => {
-    const html = renderToStaticMarkup(h(RecoveryForm, { channels: ["email"] }));
+    const html = renderToStaticMarkup(h(Form, { channels: ["email"] }));
     expect(html).not.toMatch(/value="OUT-/);
   });
 

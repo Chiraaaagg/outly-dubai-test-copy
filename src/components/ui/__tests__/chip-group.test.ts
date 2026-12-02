@@ -119,7 +119,7 @@ describe("motion", () => {
 
 describe("variants", () => {
   it("ChipLink is a link with the chip look and no pressed state", () => {
-    const html = renderToStaticMarkup(h(ChipLink, { href: "/search?pickup=1" }, "Hotel pickup"));
+    const html = renderToStaticMarkup(h(ChipLink, { href: "/search?pickup=1", children: "Hotel pickup" }));
     expect(html).toMatch(/^<a /);
     expect(html).toContain('href="/search?pickup=1"');
     expect(html).toContain("min-h-11");

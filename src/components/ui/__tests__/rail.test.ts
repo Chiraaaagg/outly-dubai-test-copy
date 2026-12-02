@@ -11,9 +11,9 @@ import { Rail, RailItem, RAIL_MAX } from "@/components/ui/rail";
  * on touch, no dots, no autoplay, nothing moving at first paint.
  */
 
-const items = (n: number) => Array.from({ length: n }, (_, i) => h(RailItem, { key: i }, h("a", { href: `/x/${i}` }, `Item ${i + 1}`)));
+const items = (n: number) => Array.from({ length: n }, (_, i) => h(RailItem, { key: i, children: h("a", { href: `/x/${i}` }, `Item ${i + 1}`) }));
 const render = (n: number, props: Partial<Parameters<typeof Rail>[0]> = {}) =>
-  renderToStaticMarkup(h(Rail, { ariaLabel: "Good places to start", ...props }, items(n)));
+  renderToStaticMarkup(h(Rail, { ariaLabel: "Good places to start", ...props, children: items(n) }));
 const SRC = readFileSync(join(process.cwd(), "src/components/ui/rail.tsx"), "utf8");
 
 describe("Rail", () => {
@@ -62,6 +62,6 @@ describe("Rail", () => {
   });
 
   it("RailItem keeps its snap class", () => {
-    expect(renderToStaticMarkup(h(RailItem, { className: "w-64" }, "x"))).toBe('<div class="rail-item w-64">x</div>');
+    expect(renderToStaticMarkup(h(RailItem, { className: "w-64", children: "x" }))).toBe('<div class="rail-item w-64">x</div>');
   });
 });
