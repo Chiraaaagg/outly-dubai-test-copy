@@ -29,6 +29,7 @@ import {
   type TicketDeliveryView,
   type UnlockChannel,
 } from "@/lib/customer-status";
+import { maskEmail as maskEmailShared } from "@/lib/mask-email";
 
 /**
  * The customer status projection (doc 22 §23 B5; PRD-17, TKT-8, F1, F15,
@@ -732,17 +733,12 @@ export function pollAfterFor(s: StatusSnapshot, state: CustomerOrderState, per: 
  * ------------------------------------------------------------------------ */
 
 /**
- * "j•••@example.com": the first character of the local part, then a fixed
- * mask, then the domain. Computed on the server; the address never reaches
- * the projection. Null for anything that is not an address.
+ * "j•••@example.com": the shared mask (src/lib/mask-email.ts), trimmed and
+ * lower-cased. Computed on the server; the address never reaches the
+ * projection. Null for anything that is not an address.
  */
 export function maskEmail(email: string | null | undefined): string | null {
-  const v = (email ?? "").trim();
-  const at = v.lastIndexOf("@");
-  if (at < 1 || at === v.length - 1) return null;
-  const domain = v.slice(at + 1).toLowerCase();
-  if (domain.length > 120 || /\s/.test(domain)) return null;
-  return `${Array.from(v)[0].toLowerCase()}•••@${domain}`;
+  return maskEmailShared(email, { lowerCase: true });
 }
 
 const latest = (dates: (Date | null | undefined)[]): Date | null => {

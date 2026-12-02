@@ -56,29 +56,30 @@ describe("startCheckoutCode", () => {
 });
 
 describe("maskEmail", () => {
-  it("shows two characters of the local part and the domain", () => {
-    expect(maskEmail("traveller@example.test")).toBe("tr•••@example.test");
+  it("shows one character of the local part and the domain", () => {
+    expect(maskEmail("traveller@example.test")).toBe("t•••@example.test");
     expect(maskEmail("ab@example.test")).toBe("a•••@example.test");
     expect(maskEmail("a@example.test")).toBe("a•••@example.test");
   });
   it("never echoes something that is not an address", () => {
     expect(maskEmail("not-an-email")).toBe("•••");
     expect(maskEmail("@example.test")).toBe("•••");
+    expect(maskEmail("traveller@")).toBe("•••");
   });
 });
 
 describe("codeCopy", () => {
   it("names the channel the code went to", () => {
-    expect(codeCopy("email", "tr•••@example.test", 6, null)).toMatchObject({
+    expect(codeCopy("email", "t•••@example.test", 6, null)).toMatchObject({
       title: "Confirm your email",
       helpText: "Wrong email?",
-      description: expect.stringContaining("we emailed to tr•••@example.test"),
+      description: expect.stringContaining("we emailed to t•••@example.test"),
     });
     expect(codeCopy(undefined, "+971 •••• 0000", 6, null)).toMatchObject({
       title: "Confirm your mobile number",
       helpText: "Wrong number?",
       description: "Enter the 6-digit code we sent by SMS to +971 •••• 0000.",
     });
-    expect(codeCopy("email", "tr•••@example.test", 6, "14:05").description).toBe("We sent a new code at 14:05 to tr•••@example.test. The previous code no longer works.");
+    expect(codeCopy("email", "t•••@example.test", 6, "14:05").description).toBe("We sent a new code at 14:05 to t•••@example.test. The previous code no longer works.");
   });
 });

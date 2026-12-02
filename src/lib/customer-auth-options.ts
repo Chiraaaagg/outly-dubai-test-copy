@@ -84,11 +84,5 @@ export function normaliseEmail(raw: unknown): string | null {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
 }
 
-/** `j•••@example.com` style mask for the "code sent" line. */
-export function maskEmail(email: string): string {
-  const at = email.lastIndexOf("@");
-  if (at < 1) return "•••";
-  const local = email.slice(0, at);
-  const domain = email.slice(at + 1);
-  return `${local[0]}•••@${domain}`;
-}
+/** `j•••@example.com` style mask for the "code sent" line; "•••" when it is not an address. */
+export { maskEmailOrPlaceholder as maskEmail } from "./mask-email";

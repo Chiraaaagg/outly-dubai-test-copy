@@ -34,8 +34,8 @@ const CHUNKS = path.join(process.cwd(), ".next", "static", "chunks");
 /** Strings that only the deleted mock layer contained. Any of them in a client chunk fails the check. */
 const MOCK_SENTINELS = [
   // MockUnavailableError: its name and message (src/lib/api/client.ts).
+  // (Its message, "is not available online yet", is ordinary wording that real copy could use, so it is not a sentinel.)
   "MockUnavailableError",
-  "is not available online yet",
   // The mocked price re-check (reverifyPrice, src/lib/api/index.ts).
   "The operator raised the rate for this date",
   // A mock inquiry reference only src/lib/data/inquiries.ts held.
@@ -63,6 +63,10 @@ if (!fs.existsSync(CHUNKS) || !fs.statSync(CHUNKS).isDirectory()) {
 }
 
 const files = listJs(CHUNKS);
+if (files.length === 0) {
+  console.error("[check-client-bundle] no .js files under .next/static/chunks: the build output changed shape, so nothing could be checked.");
+  process.exit(1);
+}
 let raw = 0;
 let gzip = 0;
 const sizes = [];

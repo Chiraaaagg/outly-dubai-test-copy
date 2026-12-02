@@ -37,19 +37,8 @@ export async function startCheckoutCode(
   }
 }
 
-/**
- * "ja•••@example.com": the first two characters of the local part, the
- * domain in full. One- and two-character local parts show only their first
- * character. For customer copy.
- */
-export function maskEmail(email: string): string {
-  const trimmed = email.trim();
-  const at = trimmed.lastIndexOf("@");
-  if (at <= 0) return "•••";
-  const local = trimmed.slice(0, at);
-  const shown = local.length > 2 ? local.slice(0, 2) : local.slice(0, 1);
-  return `${shown}•••${trimmed.slice(at)}`;
-}
+/** "j•••@example.com" for the verify card; "•••" when it is not an address. */
+export { maskEmailOrPlaceholder as maskEmail } from "./mask-email";
 
 /** The verify card's words for each channel. */
 export function codeCopy(channel: CodeChannel | undefined, masked: string, codeLength: number, resentAt: string | null) {
