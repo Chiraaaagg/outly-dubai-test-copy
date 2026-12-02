@@ -16,12 +16,12 @@ describe("legal slugs and metadata source", () => {
   it("keeps the seven legal slugs, titles and dates; About is its own page now", () => {
     expect(Object.fromEntries(all.map((p) => [p.slug, [p.title, p.updated]]))).toEqual({
       "cancellation-policy": ["Cancellation & refund policy", "22 September 2026"],
-      "price-guarantee": ["How our prices work", "22 September 2026"],
-      terms: ["Terms of service", "22 September 2026"],
-      privacy: ["Privacy policy", "23 October 2026"],
+      "price-guarantee": ["How our prices work", "2 December 2026"],
+      terms: ["Terms of service", "2 December 2026"],
+      privacy: ["Privacy policy", "2 December 2026"],
       cookies: ["Cookie policy", "22 September 2026"],
       "data-rights": ["Your data rights & how to complain", "22 September 2026"],
-      disclaimer: ["Disclaimer", "22 September 2026"],
+      disclaimer: ["Disclaimer", "2 December 2026"],
     });
     for (const [key, page] of Object.entries(legalPages)) expect(page.slug).toBe(key);
   });

@@ -100,6 +100,8 @@ export function splitLegalText(text: string, links: readonly LegalLink[] = []): 
 }
 
 const UPDATED = "22 September 2026";
+/** Pages whose payment wording changed with the owner's sign-off on 2 Dec 2026 (O-1). */
+const PAYMENT_WORDING_UPDATED = "2 December 2026";
 
 const company = siteConfig.legalName ?? "the company operating OUTLYY";
 const identity = entityLine() ?? "";
@@ -166,7 +168,7 @@ export const legalPages: Record<string, LegalPage> = {
   "price-guarantee": {
     slug: "price-guarantee",
     title: "How our prices work",
-    updated: UPDATED,
+    updated: PAYMENT_WORDING_UPDATED,
     intro:
       "Tickets you can book online show their final price and are paid by card on Stripe's payment page. For experiences we check first, the listing price is indicative until we confirm availability and the final price with the operator. This page explains exactly what the number on a listing means.",
     sections: [
@@ -202,7 +204,7 @@ export const legalPages: Record<string, LegalPage> = {
   terms: {
     slug: "terms",
     title: "Terms of service",
-    updated: UPDATED,
+    updated: PAYMENT_WORDING_UPDATED,
     intro: `${identity || `These terms are between you and ${company}.`} They cover how enquiries, confirmations and bookings work.`,
     sections: [
       {
@@ -282,7 +284,7 @@ export const legalPages: Record<string, LegalPage> = {
     slug: "privacy",
     title: "Privacy policy",
     // Database host changed from Neon (US) to Supabase (Mumbai) on this date.
-    updated: "23 October 2026",
+    updated: PAYMENT_WORDING_UPDATED,
     intro:
       "What we collect, why we collect it, who else sees it, where it is stored, how long we keep it, and how to make us delete it. Written to be read.",
     sections: [
@@ -508,7 +510,7 @@ export const legalPages: Record<string, LegalPage> = {
   disclaimer: {
     slug: "disclaimer",
     title: "Disclaimer",
-    updated: UPDATED,
+    updated: PAYMENT_WORDING_UPDATED,
     intro: "What the information on this site is, and what it is not.",
     sections: [
       {
@@ -518,9 +520,9 @@ export const legalPages: Record<string, LegalPage> = {
         ],
       },
       {
-        heading: "Prices and availability are indicative",
+        heading: "Prices and availability",
         paragraphs: [
-          "Listing prices and availability are our best current information, gathered from operators. They are not a quotation. The price and the date become binding only in the written confirmation we send you.",
+          "For tickets you book online, the price and date shown at checkout are the ones you pay for. For experiences we check first, listing prices and availability are our best current information from operators, not a quotation; the price and date become binding only in the written confirmation we send you.",
         ],
       },
       {
