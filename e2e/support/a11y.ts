@@ -95,10 +95,14 @@ export async function expectTabReaches(page: Page, target: Locator, maxTabs = 80
   }
   expect(reached, `Tab did not reach the primary action within ${maxTabs} presses`).toBe(true);
   const focus = await target.evaluate((el) => {
-    const s = getComputedStyle(el);
-    const outline = s.outlineStyle !== "none" && Number.parseFloat(s.outlineWidth) > 0;
-    const ring = s.boxShadow !== "none" && s.boxShadow !== "";
-    return { visible: el.matches(":focus-visible"), outline, ring };
+    // A stretched card link draws its focus on its ::after box, which covers the whole card.
+    const drawn = (s: CSSStyleDeclaration) => ({
+      outline: s.outlineStyle !== "none" && Number.parseFloat(s.outlineWidth) > 0,
+      ring: s.boxShadow !== "none" && s.boxShadow !== "",
+    });
+    const own = drawn(getComputedStyle(el));
+    const after = drawn(getComputedStyle(el, "::after"));
+    return { visible: el.matches(":focus-visible"), outline: own.outline || after.outline, ring: own.ring || after.ring };
   });
   expect(focus.visible, "the primary action matches :focus-visible").toBe(true);
   expect(focus.outline || focus.ring, "the focused primary action shows an outline or ring").toBe(true);

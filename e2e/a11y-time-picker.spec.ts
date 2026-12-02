@@ -175,7 +175,8 @@ test.describe("product page start-time picker", () => {
   test("a sold-out date: no time can be chosen, said in words with the way out, and Book now does not add the trip", async ({ page }) => {
     await open(page, `?date=${SOLD_OUT_DATE}`);
     await expect(page.locator("#book").getByText(/No start times can be booked on this date\. Pick another date, or ask our team on WhatsApp\./)).toBeVisible();
-    await expect(page.getByRole("radiogroup")).toHaveCount(0);
+    // Only the start-time group goes; the option cards are a radiogroup of their own (B3-2).
+    await expect(group(page)).toHaveCount(0);
     await expect(page.locator("#book").getByRole("status").filter({ hasText: /start times/ })).toHaveText("No start times can be booked on this date");
     await expect(page.locator("#book").getByRole("link", { name: /WhatsApp/ }).or(page.locator("#book").getByRole("button", { name: /WhatsApp/ })).first()).toBeVisible();
     await bookNow(page).focus();
