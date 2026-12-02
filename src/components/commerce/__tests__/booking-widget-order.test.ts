@@ -189,11 +189,15 @@ describe("primary action and what happens next", () => {
   });
 });
 
+/** React escapes text and attribute values in static markup. */
+const escapeHtml = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 describe("P12 states (review S6)", () => {
   it("currently unavailable: banner first, last known price, the inquiry button kept (D19) with Ask us about dates beside it", () => {
     const html = render(listing({ currentlyUnavailable: true, fulfilmentMode: "inquiry" }));
-    expect(html).toContain(UNAVAILABLE_TEXT);
-    expect(html.indexOf(UNAVAILABLE_TEXT)).toBeLessThan(at(html, "date"));
+    expect(html).toContain(escapeHtml(UNAVAILABLE_TEXT));
+    expect(html.indexOf(escapeHtml(UNAVAILABLE_TEXT))).toBeLessThan(at(html, "date"));
     expect(html).toContain("Price when last available");
     expect(html).toContain("Request availability &amp; price");
     expect(html).toContain("Ask us about dates");

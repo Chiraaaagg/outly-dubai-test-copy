@@ -43,7 +43,7 @@
  *     every width (the home grid passes its own); radius `--radius-card`;
  *     Bricolage 17px name, 13px count;
  *   - no `"use client"` (the author marked it, but nothing in it needs the
- *     client); `dark:` and `bg-muted` mapped onto OUTLYY tokens.
+ *     client); dark-mode classes and `bg-muted` mapped onto OUTLYY tokens.
  */
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";

@@ -258,7 +258,7 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
       timelineRows(status.steps, word).map((row) => {
         const at = row.step.status === "done" && row.step.at ? dubaiClock(row.step.at) : "";
         return { label: row.title, value: at ? `${STEP_STATUS_TEXT.done}, ${at} Dubai time` : STEP_STATUS_TEXT[row.step.status] };
-      }));
+      });
   // A6: while the booking is on its way, the progress card stands in for the item and progress cards.
   const onItsWay = IN_FLIGHT_STATES.includes(status.state);
   const progress = onItsWay ? (

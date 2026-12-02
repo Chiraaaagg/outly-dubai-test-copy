@@ -136,7 +136,8 @@ describe("Field", () => {
     const cls = controlClass(html, "select");
     expect(cls).toContain("h-12");
     expect(cls).toContain("text-base");
-    expect(cls).toContain("focus-visible:ring-sun-500/40");
+    // The select is in its error state here, so the danger ring replaces the sun ring.
+    expect(cls).toContain("focus-visible:ring-danger/20");
   });
 
   it("does not wrap a single field in an unnamed group", () => {

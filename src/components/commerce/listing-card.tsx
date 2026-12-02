@@ -42,7 +42,7 @@
  *     no underline; the author's `transition-shadow duration-300` dropped;
  *   - sizes and colours on OUTLYY tokens: `--radius-card` (20px), 1px
  *     `ink-200` border, 12px padding, `--radius-control` photo, Bricolage 17px
- *     title on two lines, 13px `ink-600` meta; `dark:` classes removed (the
+ *     title on two lines, 13px `ink-600` meta; dark-mode classes removed (the
  *     site is light only);
  *   - no `"use client"` and no hooks: the card renders on the server for
  *     combos and collections and inside the client `ActivityCard`.

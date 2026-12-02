@@ -31,6 +31,10 @@ const text = (html: string) =>
 const ctx: WhatsAppContext = { intent: "general", placement: "faq" };
 const source = readFileSync(join(process.cwd(), "src/components/commerce/whatsapp.tsx"), "utf8");
 
+/** React escapes text and attribute values in static markup. */
+const escapeHtml = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
 describe("WhatsAppLine", () => {
   it("reads as one sentence with the hours: the preview's default", () => {
     const html = renderToStaticMarkup(h(WhatsAppLine, { context: ctx }));
@@ -41,7 +45,7 @@ describe("WhatsAppLine", () => {
 
   it("links to the wa.me chat with the page context, so it works without JavaScript", () => {
     const html = renderToStaticMarkup(h(WhatsAppLine, { context: ctx }));
-    expect(html).toContain(`href="${whatsAppUrl(ctx)}"`);
+    expect(html).toContain(`href="${escapeHtml(whatsAppUrl(ctx))}"`);
     expect(whatsAppUrl(ctx)).toMatch(/^https:\/\/wa\.me\/\d+\?text=/);
   });
 
@@ -72,9 +76,9 @@ describe("FloatingWhatsApp", () => {
   it("hides itself while the sticky bar marks <html>", () => {
     expect(FLOATING_WHATSAPP_HIDE_CLASS).toBe(`[html[${STICKY_BAR_ATTR}]_&]:hidden`);
     const html = renderToStaticMarkup(h(FloatingWhatsApp, { context: ctx }));
-    expect(html).toContain(FLOATING_WHATSAPP_HIDE_CLASS);
+    expect(html).toContain(escapeHtml(FLOATING_WHATSAPP_HIDE_CLASS));
     const raised = renderToStaticMarkup(h(FloatingWhatsApp, { context: ctx, raised: true }));
-    expect(raised).toContain(FLOATING_WHATSAPP_HIDE_CLASS);
+    expect(raised).toContain(escapeHtml(FLOATING_WHATSAPP_HIDE_CLASS));
   });
 
   it("keeps its name for screen readers", () => {

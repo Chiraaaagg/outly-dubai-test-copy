@@ -136,8 +136,7 @@ function MenuGroups({
       {/* The categories arrive a moment after the drawer opens. Reserving the list's height
           (1 + 8 categories + 2 rows of 44px, 2px apart = 504px) keeps the groups below
           from being pushed down when they do (review N N-11). */}
-      <MenuGroup
-        title="Browse"
+      <MenuGroup title="Browse"
         links={browse}
         pathname={pathname}
         onNavigate={onNavigate}
