@@ -1,8 +1,8 @@
 /**
- * M2 pre-enforce build guard (security audit M2, docs/security/csp-storefront-plan.md §6).
+ * M2 pre-enforce build guard (security audit M2, docs/security/csp-storefront-plan.md).
  *
  * When STOREFRONT_CSP_MODE is `report` or `enforce`, the root layout reads the
- * per-request `x-nonce` header (src/app/layout.tsx), which MUST turn every
+ * per-request nonce headers (src/app/layout.tsx), which MUST turn every
  * storefront route dynamic. If a storefront HTML route is still statically
  * prerendered under those modes, that page ships bare inline <script> tags that
  * the nonce-only policy cannot stamp — under `enforce` that is a site-wide white
@@ -12,35 +12,34 @@
  *
  * What it checks: `.next/prerender-manifest.json` (the authoritative list of
  * routes Next prerendered to static HTML / ISR) is read, and its `routes` and
- * `dynamicRoutes` keys are inspected. Any route that is NOT under /admin and NOT
- * under /api (i.e. a storefront route), excluding Next's own framework pages
- * (/_not-found, /404, /500, /_error and /_next/*), is a failure. `/admin` is
- * legitimately force-dynamic already and /api has no HTML, so neither is affected
- * by the storefront flag. `.next/routes-manifest.json` is consulted only as a
- * fallback source of the route list if the prerender manifest is unreadable.
+ * `dynamicRoutes` keys are inspected. Any storefront HTML route in it is a
+ * failure. Not storefront HTML, and so ignored:
+ *   - /admin/** (already force-dynamic, with its own nonce policy);
+ *   - /api/** (route handlers, no HTML);
+ *   - Next's framework routes: anything starting with `/_` (/_not-found,
+ *     /_global-error, /_error, /_next/*; an app folder starting with `_` is
+ *     private and never routable, so no storefront page can start with `/_`)
+ *     plus /404 and /500;
+ *   - metadata routes (src/app/robots.ts, sitemap.ts, manifest.ts, icon.svg,
+ *     apple-icon.png, opengraph-image.png, and the same file conventions in any
+ *     route segment). Next always prerenders them; they are route handlers that
+ *     return a text, XML, JSON or image body and never render the root layout, so
+ *     they carry no inline script. See isMetadataRoute() for the exact names.
  *
  * Behaviour:
  *   - STOREFRONT_CSP_MODE unset/empty/off/unrecognised → mode `off` → exit 0 (no-op).
- *   - report/enforce, manifest missing → exit 1 (run this AFTER `next build`).
+ *   - report/enforce, manifest missing or unreadable → exit 1 (run this AFTER `next build`).
  *   - report/enforce, storefront routes prerendered → exit 1, listing them.
  *   - report/enforce, none prerendered → exit 0.
  *
- * CI wiring (do NOT run this before the build — it needs `.next/`):
- *   Add a step to the production build job that runs immediately AFTER
- *   `next build`, in the same job (so it sees the same `.next/` and the same
- *   STOREFRONT_CSP_MODE value the build used), e.g.:
+ * CI wiring: the `build-csp-report` job in .github/workflows/ci.yml runs
+ * `next build` with STOREFRONT_CSP_MODE=report and then this script, in the same
+ * job and with the same job-level value, so it sees the `.next/` that build
+ * produced. Do NOT run it before the build. Before switching production to
+ * report or enforce, run the same two steps with the value being deployed.
  *
- *     - run: npm run build
- *     - run: node scripts/check-storefront-csp-build.mjs
- *       env:
- *         STOREFRONT_CSP_MODE: ${{ env.STOREFRONT_CSP_MODE }}   # same value as the build
- *
- *   A non-zero exit must fail the job. Keep it gating deploys whenever the flag
- *   is report/enforce; when it is off the step is a no-op and is safe to always run.
- *   The .github workflow edit is tracked separately (see
- *   side-session-notes/.../150-security-audit/05-ci-ruleset.md, "M2 pre-enforce gate").
- *
- * Run locally: STOREFRONT_CSP_MODE=enforce node scripts/check-storefront-csp-build.mjs
+ * Run locally (after a build with the same value):
+ *   STOREFRONT_CSP_MODE=enforce node scripts/check-storefront-csp-build.mjs
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -63,14 +62,47 @@ if (mode === "off") {
 const NEXT_DIR = process.env.NEXT_DIST_DIR || ".next";
 const prerenderManifestPath = path.join(NEXT_DIR, "prerender-manifest.json");
 
-/** Next framework pages that are not storefront content and may be prerendered regardless. */
-const FRAMEWORK_ROUTES = new Set(["/_not-found", "/404", "/500", "/_error"]);
+/**
+ * Next framework pages that are not storefront content and may be prerendered
+ * regardless. App Router folders starting with `_` are private (never routed),
+ * so every route starting with `/_` is Next's own: /_not-found, /_global-error,
+ * /_error, /_next/*.
+ */
 function isFrameworkRoute(route) {
-  return FRAMEWORK_ROUTES.has(route) || route.startsWith("/_next");
+  return route === "/404" || route === "/500" || route.startsWith("/_");
 }
-/** A storefront route is any HTML route that is not admin and not an API route. */
+
+/**
+ * Metadata file routes, named as Next writes them into prerender-manifest.json.
+ * They can sit in any route segment, so only the last segment (or, for the
+ * generateSitemaps / generateImageMetadata variants, the last two) is matched:
+ *
+ *   robots.txt  sitemap.xml  manifest.webmanifest  manifest.json  favicon.ico
+ *   icon | apple-icon | opengraph-image | twitter-image, each with an optional
+ *     numeric suffix (icon1), an optional route-group hash suffix Next appends
+ *     (opengraph-image-1a2b3c: six base-36 characters) and an optional
+ *     extension (icon.svg, apple-icon.png, opengraph-image.png; a
+ *     code-generated image has none);
+ *   sitemap/<id>.xml (generateSitemaps) and <image name>/<id>
+ *     (generateImageMetadata), including the `[__metadata_id__]` pattern.
+ */
+const METADATA_FILE = /^(?:robots\.txt|sitemap\.xml|manifest\.(?:webmanifest|json)|favicon\.ico)$/;
+const METADATA_IMAGE = /^(?:icon|apple-icon|opengraph-image|twitter-image)\d*(?:-[a-z0-9]{6})?(?:\.[a-z0-9]+)?$/i;
+const METADATA_IMAGE_BASE = /^(?:icon|apple-icon|opengraph-image|twitter-image)\d*(?:-[a-z0-9]{6})?$/i;
+function isMetadataRoute(route) {
+  const segments = route.split("/").filter(Boolean);
+  const last = segments.at(-1) ?? "";
+  const parent = segments.at(-2) ?? "";
+  if (METADATA_FILE.test(last) || METADATA_IMAGE.test(last)) return true;
+  if (parent === "sitemap" && (last.endsWith(".xml") || last === "[__metadata_id__]")) return true;
+  return METADATA_IMAGE_BASE.test(parent);
+}
+
+/** A storefront route is any HTML route that is not admin, API, framework or metadata. */
 function isStorefrontRoute(route) {
-  return !route.startsWith("/admin") && !route.startsWith("/api") && !isFrameworkRoute(route);
+  const isAdmin = route === "/admin" || route.startsWith("/admin/");
+  const isApi = route === "/api" || route.startsWith("/api/");
+  return !isAdmin && !isApi && !isFrameworkRoute(route) && !isMetadataRoute(route);
 }
 
 if (!fs.existsSync(prerenderManifestPath)) {
@@ -100,7 +132,7 @@ if (offending.length > 0) {
   console.error(
     `[check-storefront-csp-build] FAIL: STOREFRONT_CSP_MODE=${mode} but ${offending.length} storefront ` +
       `route(s) were still statically prerendered. Under a nonce policy these ship bare inline scripts ` +
-      `(white screen under \`enforce\`). The root layout must read x-nonce so every storefront route is ` +
+      `(white screen under \`enforce\`). The root layout must read the request nonce headers so every storefront route is ` +
       `dynamic — confirm STOREFRONT_CSP_MODE was set at BUILD time, not only at runtime:`,
   );
   for (const route of offending) console.error(`  - ${route}`);
@@ -109,6 +141,6 @@ if (offending.length > 0) {
 
 console.log(
   `[check-storefront-csp-build] OK: STOREFRONT_CSP_MODE=${mode} and no storefront route is statically ` +
-    `prerendered (${prerendered.length} prerendered route(s), all admin/api/framework).`,
+    `prerendered (${prerendered.length} prerendered route(s), all admin/api/framework/metadata).`,
 );
 process.exit(0);

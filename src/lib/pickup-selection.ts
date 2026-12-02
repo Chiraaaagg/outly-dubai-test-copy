@@ -1,5 +1,6 @@
 import type { PickupHotelList, PickupHotelOption } from "@/lib/api/pickup-hotels";
-import type { Activity, CartItem, PickupHotelChoice } from "@/lib/types";
+import type { CartItem, PickupHotelChoice } from "@/lib/types";
+import type { PublicActivity } from "@/lib/catalog/public-activity";
 
 /**
  * Which hotel each pickup activity in the cart collects from (doc 29 §7.3
@@ -43,7 +44,7 @@ export interface PickupPlanRow {
 }
 
 /** The cart lines that need a pickup hotel, with the variant the quote will price (as `quoteLinesFor` picks it). */
-export function pickupItemsFor(cart: readonly CartItem[], activities: readonly Activity[]): PickupItem[] {
+export function pickupItemsFor(cart: readonly CartItem[], activities: readonly PublicActivity[]): PickupItem[] {
   const out: PickupItem[] = [];
   for (const item of cart) {
     if (item.kind !== "activity") continue;

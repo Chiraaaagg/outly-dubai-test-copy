@@ -148,13 +148,58 @@ export function UsersClient({ users, roleOptions }: { users: UserRow[]; roleOpti
 
 /* --------------------------------------------------------------- forms */
 
-function ErrorBanner({ state }: { state: { ok: false; message: string; recovery?: string } | null }) {
+function ErrorBanner({ state, id }: { state: { ok: false; message: string; recovery?: string } | null; id?: string }) {
   if (!state) return null;
   return (
-    <Alert tone="danger" title={state.message} className="mb-4">
+    <Alert tone="danger" title={state.message} className="mb-4" id={id}>
       {state.recovery}
     </Alert>
   );
+}
+
+/** The error half of every result these forms get back from their actions. */
+type FailedResult = Extract<CreateUserResult | UpdateUserResult | ResetCredentialsResult, { ok: false }>;
+
+/**
+ * Banner errors that are about the authenticator code. The service reports
+ * them as top-level errors, not as a `totpCode` field error:
+ * - TOTP_REQUIRED: no code was sent;
+ * - UNAUTHORIZED: the code did not match, or was already used;
+ * - CONFLICT: the save failed after the code was checked, so it is spent.
+ * A `totpCode` field error (schema or service validation) counts too.
+ */
+const TOTP_ERROR_CODES: ReadonlySet<string> = new Set(["TOTP_REQUIRED", "UNAUTHORIZED", "CONFLICT"]);
+
+export function isTotpError(state: { ok: boolean; code?: string; fields?: Record<string, string> } | null): boolean {
+  if (!state || state.ok) return false;
+  return (state.code !== undefined && TOTP_ERROR_CODES.has(state.code)) || Boolean(state.fields?.totpCode);
+}
+
+/** CONFLICT comes after the code was checked and spent; say so, so the retry asks for a new one. */
+function withSpentCodeNote(state: FailedResult): FailedResult {
+  if (state.code !== "CONFLICT") return state;
+  return { ...state, recovery: `${state.recovery ? `${state.recovery} ` : ""}You'll need a new authenticator code: the one you entered can't be used again.` };
+}
+
+/**
+ * After a failed save, clear the authenticator code (the service spends it
+ * before it saves, so it cannot be used again) and, when the failure was about
+ * the code, move focus to the field so the admin can type a fresh one.
+ * Keyed on `state` only, so a parent re-render never wipes a code being typed.
+ * The forms submit through onSubmit, not `action={...}`, so React does not
+ * reset them: every other value the admin typed stays as it was.
+ */
+function useSpentCodeReset(state: FailedResult | { ok: true } | null) {
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (!state || state.ok) return;
+    // No code field (an edit with no role or status change): nothing to clear.
+    const codeInput = formRef.current?.elements.namedItem("totpCode");
+    if (!(codeInput instanceof HTMLInputElement)) return;
+    codeInput.value = "";
+    if (isTotpError(state)) codeInput.focus();
+  }, [state]);
+  return formRef;
 }
 
 /**
@@ -196,17 +241,59 @@ function RoleCheckboxes({ roleOptions, selected, error, onToggle }: { roleOption
  * fiscal / traveldesk / products admin forms use: the service verifies it and
  * fails closed if it is missing, so the UI only has to collect and forward it.
  */
-function TotpField({ id, error, hint = "6 digits" }: { id: string; error?: string; hint?: string }) {
+export function TotpField({
+  id,
+  error,
+  hint = "6 digits",
+  invalid = false,
+  describedBy,
+}: {
+  id: string;
+  /** A `totpCode` field error: shown under the field in place of the hint. */
+  error?: string;
+  hint?: string;
+  /** The last result was a banner error about the code (see isTotpError). */
+  invalid?: boolean;
+  /** Id of that banner, so the reason is read out with the field. */
+  describedBy?: string;
+}) {
+  // FormField renders the error in place of the hint, with these ids.
+  const describedByIds = [error ? `${id}-error` : hint ? `${id}-hint` : undefined, invalid ? describedBy : undefined].filter(Boolean).join(" ") || undefined;
   return (
     <FormField label="Authenticator code" htmlFor={id} hint={hint} error={error} required>
-      <input id={id} name="totpCode" inputMode="numeric" autoComplete="one-time-code" pattern="\d{6}" maxLength={6} required aria-invalid={!!error} className={INPUT_CLASS} />
+      <input
+        id={id}
+        name="totpCode"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        pattern="\d{6}"
+        maxLength={6}
+        required
+        aria-invalid={invalid || !!error}
+        aria-describedby={describedByIds}
+        className={INPUT_CLASS}
+      />
     </FormField>
   );
 }
 
-function CreateUserForm({ roleOptions, onDone }: { roleOptions: RoleOption[]; onDone: () => void }) {
+export function CreateUserForm({ roleOptions, onDone }: { roleOptions: RoleOption[]; onDone: () => void }) {
   const [state, action, pending] = useActionState<CreateUserResult | null, FormData>(createUserAction, null);
   const fields = state && !state.ok ? state.fields ?? {} : {};
+  const failed = state && !state.ok ? withSpentCodeNote(state) : null;
+  const totpError = isTotpError(state);
+
+  // Submitted through onSubmit, not `action={...}`: a function form action
+  // makes React 19 reset the form after every result, so a wrong code would
+  // wipe the name, email and roles the admin typed. Only the spent code is
+  // cleared (useSpentCodeReset).
+  const [, startTransition] = useTransition();
+  const formRef = useSpentCodeReset(state);
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const fd = new FormData(e.currentTarget);
+    startTransition(() => action(fd));
+  };
 
   if (state?.ok) {
     return (
@@ -226,8 +313,10 @@ function CreateUserForm({ roleOptions, onDone }: { roleOptions: RoleOption[]; on
   }
 
   return (
-    <form action={action} className="space-y-4">
-      <ErrorBanner state={state && !state.ok ? state : null} />
+    // method="post": if the form is submitted before hydration, the browser
+    // must not fall back to a GET that puts the fields in the URL.
+    <form ref={formRef} method="post" onSubmit={submit} className="space-y-4">
+      <ErrorBanner state={failed} id="c-error" />
       <FormField label="Full name" htmlFor="c-fullName" required error={fields.fullName}>
         <input id="c-fullName" name="fullName" required className={INPUT_CLASS} data-autofocus />
       </FormField>
@@ -258,7 +347,7 @@ function CreateUserForm({ roleOptions, onDone }: { roleOptions: RoleOption[]; on
       <FormField label="Initial password" htmlFor="c-password" hint="Leave blank to generate a one-time password (recommended). Minimum 12 characters." error={fields.password}>
         <input id="c-password" name="password" type="password" autoComplete="new-password" className={INPUT_CLASS} />
       </FormField>
-      <TotpField id="c-totp" error={fields.totpCode} hint="6 digits from your authenticator. Creating a staff account is a privileged action." />
+      <TotpField id="c-totp" error={fields.totpCode} invalid={totpError} describedBy="c-error" hint="6 digits from your authenticator. Creating a staff account is a privileged action." />
       <Button type="submit" block loading={pending} loadingLabel="Creating…">
         Create user
       </Button>
@@ -314,30 +403,20 @@ function EditUserForm({ user, roleOptions, onDone }: { user: UserRow; roleOption
   }, [state, onDone]);
 
   // The service spends the authenticator code (replay guard) before it saves,
-  // so after a failed save that code cannot be used again. Clear the field on
-  // every error result so the retry asks for a fresh one. Keyed on `state`
-  // only, so a parent re-render never wipes a code being typed.
-  const formRef = useRef<HTMLFormElement>(null);
-  useEffect(() => {
-    if (!state || state.ok) return;
-    const codeInput = formRef.current?.elements.namedItem("totpCode");
-    if (codeInput instanceof HTMLInputElement) codeInput.value = "";
-  }, [state]);
+  // so after a failed save that code cannot be used again: the field is
+  // cleared on every error result, and focused when the error was the code.
+  const formRef = useSpentCodeReset(state);
 
   // A 409 on a role or status change comes after the code was spent.
-  const errorState =
-    state && !state.ok
-      ? state.code === "CONFLICT" && privilegeChange
-        ? { ...state, recovery: `${state.recovery ? `${state.recovery} ` : ""}You'll need a new authenticator code: the one you entered can't be used again.` }
-        : state
-      : null;
+  const errorState = state && !state.ok ? (privilegeChange ? withSpentCodeNote(state) : state) : null;
+  const totpError = privilegeChange && isTotpError(state);
 
   return (
     // method="post": if the form is submitted before hydration, the browser
     // must not fall back to a GET that puts the fields in the URL.
     <form ref={formRef} method="post" onSubmit={submit} className="space-y-4">
       <input type="hidden" name="userId" value={user.id} />
-      <ErrorBanner state={errorState} />
+      <ErrorBanner state={errorState} id="e-error" />
       <FormField label="Full name" htmlFor="e-fullName" error={fields.fullName}>
         <input id="e-fullName" name="fullName" defaultValue={user.fullName} className={INPUT_CLASS} data-autofocus />
       </FormField>
@@ -388,7 +467,7 @@ function EditUserForm({ user, roleOptions, onDone }: { user: UserRow; roleOption
       <p role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {privilegeChange ? "Changing a role or the account status needs your authenticator code. An authenticator code field is now shown before the Save changes button." : ""}
       </p>
-      {privilegeChange && <TotpField id="e-totp" error={fields.totpCode} hint="6 digits. Required to change a role or the account status." />}
+      {privilegeChange && <TotpField id="e-totp" error={fields.totpCode} invalid={totpError} describedBy="e-error" hint="6 digits. Required to change a role or the account status." />}
       <Button type="submit" block loading={pending} loadingLabel="Saving…">
         Save changes
       </Button>
@@ -396,8 +475,20 @@ function EditUserForm({ user, roleOptions, onDone }: { user: UserRow; roleOption
   );
 }
 
-function ResetCredentialsForm({ user }: { user: UserRow }) {
+export function ResetCredentialsForm({ user }: { user: UserRow }) {
   const [state, action, pending] = useActionState<ResetCredentialsResult | null, FormData>(resetCredentialsAction, null);
+  const failed = state && !state.ok ? withSpentCodeNote(state) : null;
+  const totpError = isTotpError(state);
+
+  // onSubmit, not `action={...}`, so a failed reset keeps "Also reset
+  // two-factor" as the admin left it; only the spent code is cleared.
+  const [, startTransition] = useTransition();
+  const formRef = useSpentCodeReset(state);
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const fd = new FormData(e.currentTarget);
+    startTransition(() => action(fd));
+  };
 
   if (state?.ok) {
     return (
@@ -415,9 +506,10 @@ function ResetCredentialsForm({ user }: { user: UserRow }) {
   }
 
   return (
-    <form action={action} className="space-y-4">
+    // method="post": no GET fallback before hydration.
+    <form ref={formRef} method="post" onSubmit={submit} className="space-y-4">
       <input type="hidden" name="userId" value={user.id} />
-      <ErrorBanner state={state && !state.ok ? state : null} />
+      <ErrorBanner state={failed} id="r-error" />
       <p className="text-sm text-ink-700">
         This sets a new one-time password for <strong>{user.email}</strong>, clears any lockout and signs them out of every device.
       </p>
@@ -425,7 +517,7 @@ function ResetCredentialsForm({ user }: { user: UserRow }) {
         <input type="checkbox" name="resetTotp" className="h-4 w-4 accent-[var(--color-sun-500)]" />
         Also reset two-factor (lost phone)
       </label>
-      <TotpField id="r-totp" error={state && !state.ok ? state.fields?.totpCode : undefined} hint="6 digits from your authenticator. Resetting credentials is a privileged action." />
+      <TotpField id="r-totp" error={failed?.fields?.totpCode} invalid={totpError} describedBy="r-error" hint="6 digits from your authenticator. Resetting credentials is a privileged action." />
       <Button type="submit" variant="danger" block loading={pending} loadingLabel="Resetting…">
         Reset credentials
       </Button>

@@ -130,6 +130,34 @@ jobs:
           NEXT_PUBLIC_SITE_URL: http://localhost:3000
         run: npm run build
 
+  build-csp-report:
+    # Security audit M2: with STOREFRONT_CSP_MODE on, the root layout reads the
+    # request nonce headers and every storefront route must render dynamically.
+    # Same setup as `build`, plus the flag; then the guard fails the job if any
+    # storefront page was still prerendered (docs/security/csp-storefront-plan.md).
+    # Job-level env so the build and the guard always read the same value.
+    name: production build with STOREFRONT_CSP_MODE=report and the M2 guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      STOREFRONT_CSP_MODE: report
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: next build with STOREFRONT_CSP_MODE=report (no deployment)
+        env:
+          APP_ENV: development
+          NEXT_PUBLIC_SITE_URL: http://localhost:3000
+        run: npm run build
+      - name: M2 guard (no storefront route statically prerendered)
+        run: node scripts/check-storefront-csp-build.mjs
+
   a11y:
     name: browser and accessibility checks
     runs-on: ubuntu-24.04

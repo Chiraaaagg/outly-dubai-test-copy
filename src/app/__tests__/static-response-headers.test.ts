@@ -3,23 +3,33 @@ import { describe, expect, it } from "vitest";
 // responses the request proxy excludes. The rule builder is pure and lives in
 // next.config.mjs so the build and this test share one source of truth.
 import { staticResponseHeaderRules } from "../../../next.config.mjs";
+import { config as proxyConfig } from "@/proxy";
 
-/** The exact paths src/proxy.ts's matcher excludes — the ones this must cover. */
-const EXPECTED_SOURCES = [
-  "/_next/static/:path*",
-  "/_next/image",
-  "/favicon.ico",
-  "/icon.svg",
-  "/robots.txt",
-  "/sitemap.xml",
-  "/manifest.webmanifest",
-];
+/**
+ * The exact paths src/proxy.ts's matcher excludes — the ones this must cover.
+ * Read from the matcher itself, so adding an exclusion there without a header
+ * rule here fails this test. (The matcher has to stay a literal string: Next
+ * reads `config` statically, so it cannot be built from a shared constant.)
+ */
+function matcherExcludedSources(): string[] {
+  const matcher = proxyConfig.matcher[0]!;
+  const lookahead = /^\/\(\(\?!([^)]+)\)\.\*\)$/.exec(matcher);
+  if (!lookahead) throw new Error(`unexpected proxy matcher shape: ${matcher}`);
+  // `_next/static` is a directory; every other exclusion is a single path.
+  return lookahead[1]!.split("|").map((p) => (p === "_next/static" ? "/_next/static/:path*" : `/${p}`));
+}
+const EXPECTED_SOURCES = matcherExcludedSources();
 
 function headerMap(rule: { headers: { key: string; value: string }[] }): Record<string, string> {
   return Object.fromEntries(rule.headers.map((h) => [h.key, h.value]));
 }
 
 describe("staticResponseHeaderRules (M5)", () => {
+  it("reads the proxy matcher's exclusions (sanity check on the parser)", () => {
+    expect(proxyConfig.matcher).toHaveLength(1);
+    expect(EXPECTED_SOURCES).toEqual(expect.arrayContaining(["/_next/static/:path*", "/_next/image", "/robots.txt", "/sitemap.xml"]));
+  });
+
   it("covers exactly the paths the proxy matcher excludes", () => {
     const rules = staticResponseHeaderRules({ siteUrl: "https://outlyy.com", isProd: true });
     expect(rules.map((r) => r.source).sort()).toEqual([...EXPECTED_SOURCES].sort());

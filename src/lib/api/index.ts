@@ -24,6 +24,7 @@ import { bookingReference } from "../utils";
 import * as analytics from "../analytics";
 import { ApiError, assertMockFulfilmentAllowed, currentScenario, mockCall, type MockScenario } from "./client";
 import { isSignInReason, type SignInReason } from "@/lib/customer-auth-options";
+import type { PublicActivity } from "@/lib/catalog/public-activity";
 
 /* ---------------------------------------------------------------------------
  * Real transport — the inquiry endpoints are live; everything else is still
@@ -277,7 +278,7 @@ export async function createServerQuote(input: { lines: QuoteLineInput[]; curren
  * instant quote line (a combo, a fixture product without a database id, an
  * unknown variant), and then the whole cart goes to the inquiry path.
  */
-export function quoteLinesFor(items: CartItem[], activities: Activity[]): QuoteLineInput[] | null {
+export function quoteLinesFor(items: CartItem[], activities: readonly PublicActivity[]): QuoteLineInput[] | null {
   const lines: QuoteLineInput[] = [];
   for (const item of items) {
     if (item.kind !== "activity") return null;

@@ -106,7 +106,7 @@ describe("legal page layout (P27)", () => {
 
   it("prose at 68ch, Last updated at 14px ink-700, no WhatsApp band", () => {
     expect(src).toContain("max-w-[68ch]");
-    expect(html).toContain('<p class="mt-2 text-sm text-ink-700">Last updated 22 September 2026</p>');
+    expect(html).toContain('<p class="mt-2 text-sm text-ink-700">Last updated 3 December 2026</p>');
     expect(src).not.toContain("WhatsAppCard");
     expect(src).not.toContain("Rather just ask");
     expect(src).not.toContain("Policies are policies");

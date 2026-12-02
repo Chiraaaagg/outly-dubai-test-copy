@@ -22,7 +22,9 @@
  *                 `'unsafe-inline'` is gone from the storefront `script-src`.
  *
  * Admin (`/admin/**`, already force-dynamic with its own nonce policy) and
- * development are never affected by this flag.
+ * development are never affected by this flag. In `report` and `enforce` the
+ * analytics tags get their nonce from `STOREFRONT_NONCE_HEADER` (below), never
+ * from `x-nonce`, so they cannot run on /admin or private customer pages.
  */
 export const STOREFRONT_CSP_MODES = ["off", "report", "enforce"] as const;
 
@@ -38,3 +40,19 @@ export type StorefrontCspMode = (typeof STOREFRONT_CSP_MODES)[number];
 export function storefrontCspMode(raw: string | undefined): StorefrontCspMode {
   return raw === "report" || raw === "enforce" ? raw : "off";
 }
+
+/**
+ * Request header that carries the per-request nonce for storefront-only
+ * third-party scripts (today: the Google tag bootstrap and gtag.js in the root
+ * layout). Shared by the proxy, which sets it, and the root layout, which reads
+ * it.
+ *
+ * It is deliberately separate from `x-nonce`. `x-nonce` is set on every page
+ * request and on /admin equals the admin policy's nonce, so a script stamped
+ * with it runs everywhere under `'strict-dynamic'`, admin and private customer
+ * pages included. This header is set only where analytics may run: not /admin,
+ * not a private customer route, not any other path the Google tag is never
+ * configured on, not /api, and only when the mode is not `off`. Anywhere else
+ * the layout gets no analytics nonce and does not render the analytics tags.
+ */
+export const STOREFRONT_NONCE_HEADER = "x-storefront-nonce";

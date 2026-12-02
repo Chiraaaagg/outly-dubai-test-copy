@@ -18,8 +18,8 @@ import { NextRequest } from "next/server";
 
 vi.mock("@/lib/catalog/server", () => ({ getActivities: async () => [], getCategories: async () => [] }));
 
-const { buildCsp, edgePolicy, proxy } = await import("@/proxy");
-const { storefrontCspMode } = await import("@/lib/csp-mode");
+const { allowsStorefrontNonce, buildCsp, edgePolicy, proxy } = await import("@/proxy");
+const { STOREFRONT_NONCE_HEADER, storefrontCspMode } = await import("@/lib/csp-mode");
 
 const base = { isProd: true, nonce: "bm9uY2U=", analyticsConfigured: false, otpWidgetConfigured: false } as const;
 
@@ -95,6 +95,37 @@ describe("edgePolicy storefront CSP modes", () => {
     const p = edgePolicy({ ...base, isProd: false, pathname: "/", storefrontCspMode: mode });
     expect(directive(p.csp, "script-src")).toEqual(["'self'", "'unsafe-inline'", "'unsafe-eval'"]);
     expect(p.reportOnlyCsp).toBeNull();
+  });
+});
+
+// MED-1 (final review): the Google tag must not get a usable nonce on /admin or
+// a private customer page. x-nonce is set on every page (on /admin it IS the
+// admin nonce), so the tag reads a separate storefront-only header instead.
+describe("allowsStorefrontNonce()", () => {
+  it.each(["report", "enforce"] as const)("%s: storefront pages yes; admin, private customer, unmeasured and API paths no", (mode) => {
+    for (const path of ["/", "/terms", "/activities/desert-safari", "/login", "/maintenance", "/tours"]) {
+      expect(allowsStorefrontNonce(path, mode), path).toBe(true);
+    }
+    for (const path of [
+      "/admin",
+      "/admin/login",
+      "/admin/orders/OUT-10000017",
+      "/t",
+      "/t/abc",
+      "/booking/OUT-10000017",
+      "/manage-booking",
+      "/voucher/OUT-10000017",
+      "/tickets",
+      "/tickets/OUT-10000017",
+      "/api/health",
+      "/api/orders/OUT-10000017",
+    ]) {
+      expect(allowsStorefrontNonce(path, mode), path).toBe(false);
+    }
+  });
+
+  it("off: never, on any path", () => {
+    for (const path of ["/", "/terms", "/admin", "/booking/OUT-10000017"]) expect(allowsStorefrontNonce(path, "off")).toBe(false);
   });
 });
 
@@ -232,5 +263,62 @@ describe("proxy() applies the flag to real responses", () => {
     expect(reqHeader(res, "content-security-policy-report-only")).toBeNull();
     // the response still carries today's enforcing storefront policy
     expect(res.headers.get("content-security-policy")).toMatch(/script-src 'self' 'unsafe-inline'/);
+  });
+  describe("storefront-only script nonce (MED-1)", () => {
+    const SF = STOREFRONT_NONCE_HEADER;
+
+    it.each(["report", "enforce"] as const)("%s: a storefront page gets it, equal to the page nonce", async (mode) => {
+      process.env.APP_ENV = "production";
+      process.env.STOREFRONT_CSP_MODE = mode;
+      const res = await proxy(new NextRequest("http://localhost:3000/terms"));
+      const nonce = reqHeader(res, "x-nonce");
+      expect(nonce).toBeTruthy();
+      expect(reqHeader(res, SF)).toBe(nonce);
+    });
+
+    it.each(["report", "enforce"] as const)("%s: /admin does not get it, while x-nonce (the admin nonce) is still set", async (mode) => {
+      process.env.APP_ENV = "production";
+      process.env.STOREFRONT_CSP_MODE = mode;
+      // /admin/login renders without a session (no redirect), so the request headers are forwarded.
+      const res = await proxy(new NextRequest("http://localhost:3000/admin/login"));
+      expect(res.headers.get("location")).toBeNull();
+      expect(reqHeader(res, "x-nonce")).toBeTruthy();
+      expect(reqHeader(res, SF)).toBeNull();
+    });
+
+    it.each(["report", "enforce"] as const)("%s: a private customer page does not get it", async (mode) => {
+      process.env.APP_ENV = "production";
+      process.env.STOREFRONT_CSP_MODE = mode;
+      for (const path of ["/booking/OUT-10000017", "/t/abc", "/voucher/OUT-10000017"]) {
+        const res = await proxy(new NextRequest(`http://localhost:3000${path}`));
+        expect(reqHeader(res, "x-nonce"), path).toBeTruthy();
+        expect(reqHeader(res, SF), path).toBeNull();
+      }
+    });
+
+    it("off: no page gets it", async () => {
+      process.env.APP_ENV = "production";
+      delete process.env.STOREFRONT_CSP_MODE;
+      for (const path of ["/terms", "/admin/login", "/booking/OUT-10000017"]) {
+        expect(reqHeader(await proxy(new NextRequest(`http://localhost:3000${path}`)), SF), path).toBeNull();
+      }
+    });
+
+    it.each(["off", "report", "enforce"] as const)("%s: a client-sent copy is dropped on /admin and private pages", async (mode) => {
+      process.env.APP_ENV = "production";
+      process.env.STOREFRONT_CSP_MODE = mode;
+      for (const path of ["/admin/login", "/booking/OUT-10000017"]) {
+        const res = await proxy(new NextRequest(`http://localhost:3000${path}`, { headers: { [SF]: "c3Bvb2Y=" } }));
+        expect(reqHeader(res, SF), path).toBeNull();
+      }
+    });
+
+    it("enforce: a client-sent copy on a storefront page is replaced by the real nonce", async () => {
+      process.env.APP_ENV = "production";
+      process.env.STOREFRONT_CSP_MODE = "enforce";
+      const res = await proxy(new NextRequest("http://localhost:3000/terms", { headers: { [SF]: "c3Bvb2Y=" } }));
+      expect(reqHeader(res, SF)).not.toBe("c3Bvb2Y=");
+      expect(reqHeader(res, SF)).toBe(reqHeader(res, "x-nonce"));
+    });
   });
 });

@@ -3,7 +3,8 @@ import { jwtVerify } from "jose";
 import { CURRENCY_COOKIE, currencyForCountry, isDisplayCurrency } from "@/lib/currency";
 import { isPrivateCustomerPath } from "@/lib/customer-status";
 import { gaMeasurementId } from "@/lib/ga-config";
-import { type StorefrontCspMode, storefrontCspMode } from "@/lib/csp-mode";
+import { isGoogleTagExcludedPath } from "@/lib/google-tag";
+import { STOREFRONT_NONCE_HEADER, type StorefrontCspMode, storefrontCspMode } from "@/lib/csp-mode";
 import { smsOtpEnabled } from "./lib/sms-otp-switch.mjs";
 
 /**
@@ -31,7 +32,10 @@ import { smsOtpEnabled } from "./lib/sms-otp-switch.mjs";
  *         'strict-dynamic' policy reaches every inline script just as it does on
  *         /admin. 'report' adds that policy as Content-Security-Policy-Report-Only
  *         while the enforcing header still allows 'unsafe-inline'; 'enforce'
- *         makes it the enforcing policy with no 'unsafe-inline'. The flag must
+ *         makes it the enforcing policy with no 'unsafe-inline'. The Google tag
+ *         scripts do NOT use x-nonce (on /admin that is the admin nonce): they
+ *         get x-storefront-nonce, set only on storefront pages where analytics
+ *         may run (allowsStorefrontNonce below). The flag must
  *         read the same at build and run time (the layout decides static-vs-
  *         dynamic at build), which an env change + redeploy gives for free.
  *       - Development keeps eval for the toolchain.
@@ -309,6 +313,26 @@ export function edgePolicy({ pathname, isProd, nonce, analyticsConfigured, otpWi
   return { isAdmin, isPrivateCustomer, csp, reportOnlyCsp, headers };
 }
 
+/**
+ * Whether this request gets the storefront-only script nonce
+ * (`STOREFRONT_NONCE_HEADER`, src/lib/csp-mode.ts), which the root layout puts
+ * on the Google tag scripts. Pure; exported for tests.
+ *
+ * Never in `off` (the layout reads no headers then, and the tags keep their
+ * nonce-less markup). Never on /api (no HTML). Never on /admin, a private
+ * customer route, or any other path the Google tag is never configured on
+ * (`isGoogleTagExcludedPath`, which covers all three page families): under
+ * 'strict-dynamic' a nonce is the only thing that lets a script run, so the
+ * tag must not get one there. `x-nonce` cannot be used for this because on
+ * /admin it IS the admin policy's nonce.
+ */
+export function allowsStorefrontNonce(pathname: string, mode: StorefrontCspMode): boolean {
+  if (mode === "off") return false;
+  if (pathname === "/api" || pathname.startsWith("/api/")) return false;
+  if (pathname.startsWith("/admin") || isPrivateCustomerPath(pathname)) return false;
+  return !isGoogleTagExcludedPath(pathname);
+}
+
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
   const isProd = process.env.APP_ENV === "production" || process.env.NODE_ENV === "production";
@@ -339,6 +363,11 @@ export async function proxy(req: NextRequest) {
   // Only page routes render, so /api is skipped.
   const requestHeaders = new Headers(req.headers);
   requestHeaders.set("x-nonce", nonce);
+  // Storefront-only script nonce (MED-1): only on storefront pages where the
+  // Google tag may run, and never in `off`. A client-sent copy is always dropped
+  // first, so the layout only ever sees the value set here.
+  requestHeaders.delete(STOREFRONT_NONCE_HEADER);
+  if (allowsStorefrontNonce(pathname, mode)) requestHeaders.set(STOREFRONT_NONCE_HEADER, nonce);
   const isApi = pathname.startsWith("/api");
   if (isAdmin) {
     requestHeaders.set("Content-Security-Policy", csp);
@@ -356,9 +385,10 @@ export async function proxy(req: NextRequest) {
     requestHeaders.set("Content-Security-Policy-Report-Only", reportOnlyCsp);
   }
   // In `off` none of the branches run (not admin, mode is not enforce,
-  // reportOnlyCsp is null), so only x-nonce is added — exactly what the normal
-  // NextResponse.next path already did, and the layout never reads x-nonce in
-  // `off`. The rewrites below therefore stay a no-op in `off`.
+  // reportOnlyCsp is null) and no storefront nonce is set, so only x-nonce is
+  // added (plus dropping any client-sent x-storefront-nonce) — exactly what the
+  // normal NextResponse.next path already did, and the layout reads no request
+  // header in `off`. The rewrites below therefore stay a no-op in `off`.
 
   // 3. Debug surfaces never ship to production by omission.
   if (pathname.startsWith("/design-system") && process.env.APP_ENV === "production" && process.env.FEATURE_DESIGN_SYSTEM_PAGE !== "true") {

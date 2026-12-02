@@ -98,10 +98,10 @@ describe.skipIf(!dbEnabled)("H04 origin and media type on mutation routes", () =
     if (savedTrust === undefined) delete process.env.TRUST_PROXY_IP_HEADERS;
     else process.env.TRUST_PROXY_IP_HEADERS = savedTrust;
     if (prisma) {
-      // L1 re-auth: the replay-guard row and rate-limit bucket for the acting admin.
+      // L1 re-auth shares the sign-in TOTP guard: its replay row and attempt bucket for the acting admin.
       if (admin) {
-        await prisma.idempotencyKey.deleteMany({ where: { scope: "admin_reauth", key: { startsWith: `reauth:${admin.id}:` } } });
-        await prisma.rateLimitBucket.deleteMany({ where: { key: `admin_reauth:${admin.id}` } }).catch(() => {});
+        await prisma.idempotencyKey.deleteMany({ where: { scope: "admin_totp", key: { startsWith: `totp:${admin.id}:` } } });
+        await prisma.rateLimitBucket.deleteMany({ where: { key: `admin_totp:${admin.id}` } }).catch(() => {});
       }
       await prisma.guestCapabilityGrant.deleteMany({ where: { order: { leadName: { startsWith: `zz-sec-${run}` } } } });
       await cleanupBusinessRows(run);

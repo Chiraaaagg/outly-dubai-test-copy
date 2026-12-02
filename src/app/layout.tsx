@@ -13,7 +13,7 @@ import { DirhamSignDefs } from "@/components/commerce/dirham-sign";
 import { CURRENCY_BOOTSTRAP_SCRIPT } from "@/lib/currency";
 import { googleTagBootstrap, googleTagSrc } from "@/lib/google-tag";
 import { gaMeasurementId } from "@/lib/ga-config";
-import { storefrontCspMode } from "@/lib/csp-mode";
+import { STOREFRONT_NONCE_HEADER, storefrontCspMode } from "@/lib/csp-mode";
 
 /**
  * Type pairing:
@@ -67,25 +67,41 @@ export const viewport: Viewport = {
 const GA_ID = gaMeasurementId();
 
 /**
- * The per-request CSP nonce for the hand-written inline scripts below (security
- * audit M2, src/lib/csp-mode.ts). React does not stamp author-written <script>
- * tags, so the nonce the proxy generated is read from the `x-nonce` request
- * header and passed to each one.
+ * The per-request CSP nonces for the hand-written scripts below (security audit
+ * M2, src/lib/csp-mode.ts). React does not stamp author-written <script> tags,
+ * so the nonces the proxy generated are read from request headers:
  *
- * Only when STOREFRONT_CSP_MODE is `report` or `enforce`. With the flag `off`
- * (the default) this must NOT call headers(): a request-time API in the single
- * root layout would make every storefront route dynamic and drop static/ISR for
- * all 36 prerendered patterns. `nonce={undefined}` renders no attribute, so off
- * mode emits byte-identical HTML to before. `process.env` is read (not `env()`)
- * so `off` never forces a full environment validation during `next build`.
+ *   - `page` (`x-nonce`): set on every page request, admin included (where it is
+ *     the admin policy's nonce). Only for scripts that must run everywhere: the
+ *     currency bootstrap.
+ *   - `analytics` (`STOREFRONT_NONCE_HEADER`): set by the proxy only on
+ *     storefront pages where the Google tag may run (allowsStorefrontNonce in
+ *     src/proxy.ts). Never on /admin or a private customer page, so under
+ *     'strict-dynamic' the Google tag cannot run there (MED-1).
+ *
+ * Returns null when STOREFRONT_CSP_MODE is `off` (the default). Then this must
+ * NOT call headers(): a request-time API in the single root layout would make
+ * every storefront route dynamic and drop static/ISR for all 36 prerendered
+ * patterns. With null every `nonce` below is undefined, which renders no
+ * attribute, and the Google tag condition reduces to `GA_ID && ...` exactly as
+ * before, so off mode emits byte-identical HTML. `process.env` is read (not
+ * `env()`) so `off` never forces a full environment validation during
+ * `next build`.
  */
-async function storefrontNonce(): Promise<string | undefined> {
-  if (storefrontCspMode(process.env.STOREFRONT_CSP_MODE) === "off") return undefined;
-  return (await headers()).get("x-nonce") ?? undefined;
+async function scriptNonces(): Promise<{ page: string | undefined; analytics: string | undefined } | null> {
+  if (storefrontCspMode(process.env.STOREFRONT_CSP_MODE) === "off") return null;
+  const h = await headers();
+  return { page: h.get("x-nonce") ?? undefined, analytics: h.get(STOREFRONT_NONCE_HEADER) ?? undefined };
 }
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
-  const nonce = await storefrontNonce();
+  const nonces = await scriptNonces();
+  const nonce = nonces?.page;
+  const analyticsNonce = nonces?.analytics;
+  // `off` (nonces === null): the tag renders wherever GA_ID is set, as before.
+  // `report`/`enforce`: only where the proxy granted the analytics nonce; on
+  // /admin and private customer pages it is left out of the HTML entirely.
+  const renderGoogleTag = nonces === null || analyticsNonce !== undefined;
   return (
     // `suppressHydrationWarning` covers this element's own attributes and nothing
     // else — children still report mismatches normally. It is required because
@@ -109,11 +125,13 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           src/lib/google-tag.ts for why the gate moved from "do not load" to
           "load denied". No measurement id configured means no tag at all,
           rather than a preview deployment polluting production analytics.
+          Under STOREFRONT_CSP_MODE report/enforce it is left out of /admin and
+          private customer pages and nonced only with the storefront nonce.
         */}
-        {GA_ID && (
+        {GA_ID && renderGoogleTag && (
           <>
-            <script nonce={nonce} dangerouslySetInnerHTML={{ __html: googleTagBootstrap(GA_ID) }} />
-            <script nonce={nonce} async src={googleTagSrc(GA_ID)} />
+            <script nonce={analyticsNonce} dangerouslySetInnerHTML={{ __html: googleTagBootstrap(GA_ID) }} />
+            <script nonce={analyticsNonce} async src={googleTagSrc(GA_ID)} />
           </>
         )}
       </head>

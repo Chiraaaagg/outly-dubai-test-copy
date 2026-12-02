@@ -16,7 +16,7 @@ import { SlaCountdown, RelativeTime } from "@/app/admin/_components/inquiry/sla-
 import { ItemEditor } from "@/app/admin/_components/inquiry/item-editor";
 import { AssignPicker, type RoutableAgent } from "@/app/admin/_components/inquiry/assign-picker";
 import { ClaimButton, ConvertForm, LogContactButton, StatusActions } from "@/app/admin/_components/inquiry/status-actions";
-import { convertAccess, ConvertNeedsLeadNote, showsNeedsLeadNote } from "@/app/admin/_components/inquiry/convert-access";
+import { CONVERT_NOT_OWNER_TEXT, convertAccess, ConvertNeedsLeadPanel, showsNeedsLeadPanel } from "@/app/admin/_components/inquiry/convert-access";
 import { NotesComposer } from "@/app/admin/_components/inquiry/notes";
 import { Timeline } from "@/app/admin/_components/inquiry/timeline";
 import { NotificationsList } from "@/app/admin/_components/inquiry/notifications";
@@ -118,7 +118,7 @@ export default async function InquiryDetailPage({ params }: { params: Promise<{ 
   if (noDate.length) blockers.push(`Needs a service date: ${noDate.map((i) => i.title).join(", ")}`);
   const noPrice = inquiry.items.filter((i) => !i.confirmedTotal);
   if (noPrice.length) blockers.push(`Confirm the price on: ${noPrice.map((i) => i.title).join(", ")}`);
-  if (convert === "not_owner") blockers.push("Only the assigned agent or a lead can convert");
+  if (convert === "not_owner") blockers.push(CONVERT_NOT_OWNER_TEXT);
   if (convert === "no_permission") blockers.push("You do not have permission to convert inquiries");
 
   const agentFirst = (user.whatsappDisplayName ?? user.fullName).split(/\s+/)[0];
@@ -300,8 +300,9 @@ export default async function InquiryDetailPage({ params }: { params: Promise<{ 
 
           {(has("inquiries.convert") || inquiry.status === "won") && (
             <Panel title="Convert to order">
-              {showsNeedsLeadNote(convert, inquiry.status) ? (
-                <ConvertNeedsLeadNote />
+              {/* A plain agent: the readiness checklist, read-only, so they can get it ready for a lead (review MED-3). */}
+              {showsNeedsLeadPanel(convert, inquiry.status) ? (
+                <ConvertNeedsLeadPanel status={inquiry.status} blockers={blockers} />
               ) : (
                 <ConvertForm
                   inquiryId={inquiry.id}

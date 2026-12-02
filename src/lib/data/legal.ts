@@ -20,16 +20,24 @@
  * unchanged until the owner approves a sentence (O-1 holds two of them). The
  * About page is no longer a legal page: it has its own layout in
  * `src/app/about/page.tsx`.
+ *
+ * 3 Dec 2026 (owner: "Update privacy page"; security audit batch 1): the
+ * privacy sign-in line and processor list follow the code (email code,
+ * Google sign-in, Cloudflare Turnstile; SMS codes and MSG91 only while
+ * SMS_OTP_ENABLED is on), and the cookie table lists every cookie the code
+ * sets. Still to be checked by counsel like the rest.
  */
 
 import { entityLine, siteConfig } from "@/lib/site-config";
 
 /**
- * One row of a cookie table (Name · Purpose · Lifetime). The words are the
- * policy's own, split at the separators of the line they came from; nothing
- * is reworded (frontend review 140, P27; `legal.test.ts` pins every row to
- * its original line). `note` is the rest of a line that says more than the
- * three columns hold.
+ * One row of a cookie table (Name · Purpose · Lifetime). The measurement rows
+ * are the policy's own words, split at the separators of the line they came
+ * from (frontend review 140, P27; `legal.test.ts` pins them to their original
+ * lines). The strictly necessary rows were rewritten on 3 Dec 2026 to list
+ * every cookie the code sets, with lifetimes taken from the setters;
+ * `legal.test.ts` pins them row by row. `note` is the rest of a line that says
+ * more than the three columns hold.
  */
 export interface LegalTableRow {
   name: string;
@@ -102,6 +110,18 @@ export function splitLegalText(text: string, links: readonly LegalLink[] = []): 
 const UPDATED = "22 September 2026";
 /** Pages whose payment wording changed with the owner's sign-off on 2 Dec 2026 (O-1). */
 const PAYMENT_WORDING_UPDATED = "2 December 2026";
+/** Privacy and cookie pages: sign-in, processors and the full cookie list brought in line with the code (3 Dec 2026). */
+const SIGN_IN_AND_COOKIES_UPDATED = "3 December 2026";
+
+/**
+ * The SMS code switch (security audit L10, `src/lib/sms-otp-switch.mjs`):
+ * the server's SMS_OTP_ENABLED, inlined into both bundles by next.config.mjs
+ * as NEXT_PUBLIC_SMS_OTP_ENABLED = "on" | "off". Off (the default) means no
+ * SMS code is sent and MSG91 receives nothing, so the privacy policy names the
+ * phone code and MSG91 only while it is on. Read once at import, like
+ * `src/lib/msg91-widget.ts`: a test that changes it re-imports this module.
+ */
+const SMS_CODES_ON = process.env.NEXT_PUBLIC_SMS_OTP_ENABLED === "on";
 
 const company = siteConfig.legalName ?? "the company operating OUTLYY";
 const identity = entityLine() ?? "";
@@ -283,8 +303,8 @@ export const legalPages: Record<string, LegalPage> = {
   privacy: {
     slug: "privacy",
     title: "Privacy policy",
-    // Database host changed from Neon (US) to Supabase (Mumbai) on this date.
-    updated: PAYMENT_WORDING_UPDATED,
+    // 2 Dec 2026: database host changed from Neon (US) to Supabase (Mumbai). 3 Dec 2026: sign-in and processors follow the code.
+    updated: SIGN_IN_AND_COOKIES_UPDATED,
     intro:
       "What we collect, why we collect it, who else sees it, where it is stored, how long we keep it, and how to make us delete it. Written to be read.",
     sections: [
@@ -301,7 +321,8 @@ export const legalPages: Record<string, LegalPage> = {
         heading: "What we collect",
         paragraphs: [
           "When you send an enquiry: your name, phone number, email address, travel dates, number and type of travellers, hotel or pickup area, any dietary preference, any special request you type, your budget band, and the experiences you were looking at.",
-          "When you sign in: your phone number and the one-time code we send you, plus the profile and preferences you choose to save.",
+          // The phone-code sentence appears only while SMS_OTP_ENABLED is on (SMS_CODES_ON).
+          `When you sign in: your email address, plus the one-time code we email you or, if you use Google, your Google account ID.${SMS_CODES_ON ? " If you sign in with a phone code instead: your phone number and the code we send you by SMS." : ""} We also keep the profile and preferences you choose to save.`,
           "Automatically: pages viewed, searches and filters used, the approximate country your request came from, a shortened one-way fingerprint of your IP address, your browser's user-agent string, and the identifiers described in our cookie policy, including the advertising click identifiers (for example from Google or Meta) that were attached to the link you arrived on.",
         ],
         bullets: [
@@ -334,9 +355,12 @@ export const legalPages: Record<string, LegalPage> = {
         ],
         bullets: [
           "Vercel, website and application hosting (Mumbai, India region)",
-          "Supabase, database hosting (Mumbai, India region)",
-          "Resend, transactional email delivery",
-          "MSG91, delivery of sign-in codes by SMS",
+          "Supabase, database hosting (Mumbai, India region), and the accounts behind email and Google sign-in",
+          "Resend, transactional email delivery, including sign-in codes",
+          // MSG91 receives nothing while SMS codes are off (SMS_OTP_ENABLED); it is listed again when they are on.
+          ...(SMS_CODES_ON ? ["MSG91, delivery of sign-in codes by SMS"] : []),
+          "Google, sign-in with Google if you choose it: Google confirms your email address and account ID to us",
+          "Cloudflare, a bot check (Turnstile) on the sign-in page before we email you a code; Cloudflare sees your IP address and the browser running the check",
           "Google, website analytics (Google Analytics 4), only where you have accepted measurement cookies",
           "Pexels, stock photography shown on the site (no personal data is sent to them)",
           "Our WhatsApp messaging provider, named here before we switch WhatsApp messaging on",
@@ -402,19 +426,51 @@ export const legalPages: Record<string, LegalPage> = {
   cookies: {
     slug: "cookies",
     title: "Cookie policy",
-    updated: UPDATED,
+    updated: SIGN_IN_AND_COOKIES_UPDATED,
     intro: "Every cookie and browser identifier this site sets, what it is for, how long it lasts, and how to refuse the ones that are not essential.",
     sections: [
       {
         heading: "Strictly necessary",
         paragraphs: ["These make the site work. They cannot be switched off and they are not used for advertising."],
-        // Each row is one line of the earlier bullet list, split at its separators; `legal.test.ts` pins the lines.
-        // The two sign-in cookies carry the `__Host-` prefix on the deployed site (non-development); their setters
-        // emit Secure, Path=/ and no Domain so the prefix's rules are met (Batch 2 B8, session.ts/customer-session.ts).
+        // Every first-party cookie the code sets without asking, by the name the deployed site uses. `__Host-` names:
+        // the setters use the prefix whenever APP_ENV is not "development" and emit Secure, Path=/ and no Domain, so
+        // the prefix's rules are met (customer-session.ts, session.ts, oauth-cookie.ts, email-start-cookie.ts).
+        // Lifetimes come from the setters; `legal.test.ts` pins each row and checks no `*_COOKIE` constant is missing.
         table: [
-          { name: "__Host-outlyy_customer_session", purpose: "keeps you signed in after a one-time code", lifetime: "expires with the session" },
-          { name: "outlyy_customer", purpose: "a flag that tells the site to show account links; no personal data" },
-          { name: "__Host-outlyy_admin_session, outlyy_admin_pending", purpose: "staff sign-in only", lifetime: "8 hours" },
+          {
+            name: "__Host-outlyy_customer_session",
+            purpose: "keeps you signed in to your account; a random token, nothing else",
+            lifetime: "30 days, or until you sign out",
+          },
+          { name: "outlyy_customer", purpose: "a flag that tells the site to show account links; no personal data", lifetime: "same as the sign-in cookie" },
+          {
+            name: "__Host-outlyy_email_start",
+            purpose: "used only while you sign in with an email code, to check the code is entered in the browser that asked for it; holds a one-way hash of your email address, never the address",
+            lifetime: "15 minutes, deleted once you are signed in",
+          },
+          {
+            name: "__Host-outlyy_oauth",
+            purpose: "used only while you sign in with Google, to check that Google's reply belongs to the sign-in you started",
+            lifetime: "10 minutes, deleted when you come back from Google",
+          },
+          {
+            name: "__Host-outlyy_guest_session",
+            purpose: "links your checkout to this browser when you book tickets online without an account; a random token, nothing else",
+            lifetime: "24 hours",
+          },
+          {
+            name: "__Host-outlyy_ticket_access",
+            purpose: "lets this browser open the tickets and booking status of an order you paid for or recovered; holds no order details",
+            lifetime: "up to 12 hours",
+          },
+          { name: "outlyy_inquiry_receipt", purpose: "lets the confirmation page check that your enquiry reached us", lifetime: "24 hours" },
+          {
+            name: "outlyy_ccy",
+            purpose: "the currency prices are shown in (rupees, dirhams or US dollars), first set from the country your visit comes from, then from your own choice",
+            lifetime: "1 year",
+          },
+          { name: "__Host-outlyy_admin_session", purpose: "staff sign-in only", lifetime: "8 hours" },
+          { name: "outlyy_admin_pending", purpose: "staff sign-in only, between the password and the second step", lifetime: "10 minutes" },
           { name: "outlyy_consent", purpose: "the cookie choice you made on this banner, so we do not ask again", lifetime: "6 months" },
           {
             name: "Local storage",

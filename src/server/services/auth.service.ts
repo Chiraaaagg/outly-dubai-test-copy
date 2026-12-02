@@ -116,20 +116,44 @@ export function patchRemovesOrDemotesAdmin(before: { roles: readonly string[]; s
 }
 
 /**
+ * One guard for every use of an admin's authenticator code: the sign-in step
+ * (`completeTotp`), the approval and FX step-up (`stepUp` in
+ * approval.service.ts) and the privileged re-auth (`requireFreshTotp`). All
+ * three charge the same attempt bucket and burn the code under the same replay
+ * key, so a code accepted by one cannot be accepted again by another inside
+ * its window, and the guessing budget is one budget, not one per path (final
+ * review LOW-1). Pure; exported for the unit test and approval.service.ts.
+ */
+export const ADMIN_TOTP_ATTEMPTS = { limit: 8, windowSeconds: 600 } as const;
+/** `idempotency_keys.scope` of a burned admin TOTP code. */
+export const ADMIN_TOTP_REPLAY_SCOPE = "admin_totp";
+/** Postgres rate-limit bucket for TOTP attempts by one admin. */
+export function adminTotpAttemptKey(userId: string): string {
+  return `admin_totp:${userId}`;
+}
+/** Replay-guard key for one code of one admin (whitespace ignored, code hashed). */
+export function adminTotpReplayKey(userId: string, code: string): string {
+  return `totp:${userId}:${sha256Hex(code.replace(/\s+/g, "")).slice(0, 24)}`;
+}
+/** How long a burned code stays burned: longer than its ±1-step validity window. */
+const ADMIN_TOTP_REPLAY_MS = 120_000;
+
+/**
  * Fresh TOTP re-authentication for a privileged admin mutation (audit L1):
  * admin user-create, role/status change, and password+TOTP reset. The actor
  * must supply a current code from their own authenticator; it is verified the
- * same way a sign-in is (`openTotpSecret` + `verifyTotp`), rate-limited, and
- * replay-guarded so a sniffed code cannot be reused inside its window. Fails
- * closed: a missing code is refused, not waved through.
+ * same way a sign-in is (`openTotpSecret` + `verifyTotp`), and charged and
+ * burned through the shared admin TOTP guard above, so a code already used to
+ * sign in or for a step-up is refused here, and the reverse. Fails closed: a
+ * missing code is refused, not waved through. Exported for the unit test.
  */
-async function requireFreshTotp(actor: Actor, code: string | undefined): Promise<void> {
+export async function requireFreshTotp(actor: Actor, code: string | undefined): Promise<void> {
   const userId = actor.id;
   if (!userId) throw Errors.unauthorized();
   const normalized = code?.replace(/\s+/g, "") ?? "";
   const ctx = { ipHash: actor.ipHash, userAgent: actor.userAgent };
   if (!normalized) throw Errors.totpRequired();
-  await enforceRateLimit({ key: `admin_reauth:${userId}`, limit: 8, windowSeconds: 600 });
+  await enforceRateLimit({ key: adminTotpAttemptKey(userId), ...ADMIN_TOTP_ATTEMPTS });
   const user = await adminRepo.findTotpSecret(userId);
   if (!user || user.deletedAt || user.status !== "active" || !user.totpEnabled || !user.totpSecretEncrypted) {
     throw Errors.totpEnrolmentRequired();
@@ -139,19 +163,21 @@ async function requireFreshTotp(actor: Actor, code: string | undefined): Promise
     await audit({ type: "admin", id: userId, roles: [], permissions: new Set(), ...ctx }, "auth.reauth_failed", { type: "admin_user", id: userId });
     throw Errors.unauthorized("That authenticator code didn't match. Codes change every 30 seconds.");
   }
-  // Replay guard mirrors completeTotp: a code used to re-authorise a privileged
-  // change cannot be reused inside its validity window (kept 2 minutes).
-  const replayKey = `reauth:${userId}:${sha256Hex(normalized).slice(0, 24)}`;
+  // Shared replay guard (LOW-1): the same key and scope as the sign-in and the
+  // step-up, so a code burned by any of them is refused here, and the reverse.
   try {
     await prisma.idempotencyKey.create({
-      data: { key: replayKey, scope: "admin_reauth", requestHash: "used", completedAt: new Date(), expiresAt: new Date(Date.now() + 120_000) },
+      data: { key: adminTotpReplayKey(userId, normalized), scope: ADMIN_TOTP_REPLAY_SCOPE, requestHash: "used", completedAt: new Date(), expiresAt: new Date(Date.now() + ADMIN_TOTP_REPLAY_MS) },
     });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      await audit({ type: "admin", id: userId, roles: [], permissions: new Set(), ...ctx }, "auth.totp_replayed", { type: "admin_user", id: userId });
       throw Errors.unauthorized("That code was already used. Wait for the next one.");
     }
     throw error;
   }
+  // Like the step-up: only after the code matched and was burned; conditional and never throws.
+  if (opened.legacy) await authService.rewrapLegacyTotp(userId, user.totpSecretEncrypted, opened.secret, ctx);
 }
 
 /**
@@ -270,7 +296,7 @@ export const authService = {
   async completeTotp(input: { pendingToken?: string; code: string; ip?: string; userAgent?: string }) {
     const claims = input.pendingToken ? await verifyPendingToken(input.pendingToken) : null;
     if (!claims) throw Errors.unauthorized("Your sign-in expired. Start again.");
-    await enforceRateLimit({ key: `admin_totp:${claims.sub}`, limit: 8, windowSeconds: 600 });
+    await enforceRateLimit({ key: adminTotpAttemptKey(claims.sub), ...ADMIN_TOTP_ATTEMPTS });
 
     const user = await adminRepo.findTotpSecret(claims.sub);
     if (!user || user.deletedAt || user.status !== "active" || !user.totpSecretEncrypted) {
@@ -286,10 +312,10 @@ export const authService = {
     // Replay guard: a code that already minted a session cannot be used again
     // inside its validity window (RFC 6238 §5.2). Keyed on user + code, kept
     // for 2 minutes, so a sniffed code is worthless after first use.
-    const replayKey = `totp:${claims.sub}:${sha256Hex(input.code.replace(/\s+/g, "")).slice(0, 24)}`;
+    // Shared with the step-up and the privileged re-auth (LOW-1): see adminTotpReplayKey.
     try {
       await prisma.idempotencyKey.create({
-        data: { key: replayKey, scope: "admin_totp", requestHash: "used", completedAt: new Date(), expiresAt: new Date(Date.now() + 120_000) },
+        data: { key: adminTotpReplayKey(claims.sub, input.code), scope: ADMIN_TOTP_REPLAY_SCOPE, requestHash: "used", completedAt: new Date(), expiresAt: new Date(Date.now() + ADMIN_TOTP_REPLAY_MS) },
       });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
@@ -298,7 +324,7 @@ export const authService = {
       }
       throw error;
     }
-    void prisma.idempotencyKey.deleteMany({ where: { scope: "admin_totp", expiresAt: { lt: new Date() } } }).catch(() => {});
+    void prisma.idempotencyKey.deleteMany({ where: { scope: ADMIN_TOTP_REPLAY_SCOPE, expiresAt: { lt: new Date() } } }).catch(() => {});
 
     if (claims.stage === "enrol" && !user.totpEnabled) {
       await prisma.adminUser.update({ where: { id: claims.sub }, data: { totpEnabled: true } });

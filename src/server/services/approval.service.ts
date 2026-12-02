@@ -9,7 +9,7 @@ import { audit } from "../lib/audit";
 import { hasPermission, type Actor } from "../lib/actor";
 import { PERMISSIONS, type Permission } from "../lib/permissions";
 import { adminRepo } from "../repositories/admin.repo";
-import { authService } from "./auth.service";
+import { ADMIN_TOTP_ATTEMPTS, ADMIN_TOTP_REPLAY_SCOPE, adminTotpAttemptKey, adminTotpReplayKey, authService } from "./auth.service";
 import type { PrivilegedApproval, PrivilegedOperation } from "../suppliers/booking-port";
 import { ownerAlertRecipient, queueOwnerAlertInTx, sendOwnerAlert } from "./owner-alert";
 
@@ -138,20 +138,20 @@ function staffId(actor: Actor): string | null {
 
 /**
  * Verifies a fresh TOTP code for `userId` and burns it. Same rate-limit
- * bucket and replay keys as the login TOTP step (auth.service.ts).
+ * bucket and replay keys as the login TOTP step and the privileged re-auth
+ * (the shared admin TOTP guard in auth.service.ts, final review LOW-1).
  */
 async function stepUp(userId: string, code: string, now: Date): Promise<StepUpFailure | null> {
-  await enforceRateLimit({ key: `admin_totp:${userId}`, limit: 8, windowSeconds: 600 });
+  await enforceRateLimit({ key: adminTotpAttemptKey(userId), ...ADMIN_TOTP_ATTEMPTS });
   const user = await adminRepo.findTotpSecret(userId);
   if (!user || user.deletedAt || user.status !== "active" || !user.totpEnabled || !user.totpSecretEncrypted) return "not_enrolled";
   // Lazy TOTP re-wrap (B4 recheck P3-2): a secret still under the temporary legacy key verifies, then moves to the current key.
   const opened = openTotpSecret(user.totpSecretEncrypted);
   if (!verifyTotp(opened.secret, code, now.getTime())) return "invalid_code";
-  const replayKey = `totp:${userId}:${sha256Hex(code.replace(/\s+/g, "")).slice(0, 24)}`;
   try {
     // Outside any transaction: a duplicate-key error would abort it.
     await prisma.idempotencyKey.create({
-      data: { key: replayKey, scope: "admin_totp", requestHash: "used", completedAt: new Date(), expiresAt: new Date(Date.now() + 120_000) },
+      data: { key: adminTotpReplayKey(userId, code), scope: ADMIN_TOTP_REPLAY_SCOPE, requestHash: "used", completedAt: new Date(), expiresAt: new Date(Date.now() + 120_000) },
     });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") return "replayed";

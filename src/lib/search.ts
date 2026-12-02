@@ -1,6 +1,7 @@
 import { activities as fixtureActivities } from "./data/activities";
 import { priceDisplayFor } from "./catalog/price-display";
 import { amountIn, formatIn, isDisplayCurrency, type DisplayCurrency } from "./currency";
+import type { PublicActivity } from "./catalog/public-activity";
 import type { Activity, Money, SearchFilters, SearchResult, SortKey } from "./types";
 
 /**
@@ -74,7 +75,22 @@ export function parsePriceCcy(raw: string | null | undefined): DisplayCurrency |
 /** The currency `maxPrice` and `minPrice` are in. */
 export const priceCcyOf = (f: Pick<SearchFilters, "priceCcy">): DisplayCurrency => f.priceCcy ?? "INR";
 
-export function matches(a: Activity, f: SearchFilters): boolean {
+/**
+ * What filtering and sorting may be given: the full server document, or the
+ * public one the browser gets from /api/catalog, which has no `supplier`
+ * block (security audit M3b). Only the "Recommended" score reads it.
+ */
+type RankableActivity = PublicActivity & { supplier?: Activity["supplier"] };
+
+/**
+ * Reliability used when the supplier block is absent (a PublicActivity).
+ * The midpoint of the 0–100 score: it is the same for every such listing, so
+ * it never reorders them. The server snapshot always carries the block, so
+ * server-side ranking is unchanged.
+ */
+const NEUTRAL_SUPPLIER_RELIABILITY = 50;
+
+export function matches(a: PublicActivity, f: SearchFilters): boolean {
   if (f.q && textScore(a, f.q) === 0) return false;
   if (f.category && a.categorySlug !== f.category && !a.secondaryCategorySlugs.includes(f.category))
     return false;
@@ -101,13 +117,13 @@ export function matches(a: Activity, f: SearchFilters): boolean {
   return true;
 }
 
-function recommendedScore(a: Activity, f: SearchFilters): number {
+function recommendedScore(a: RankableActivity, f: SearchFilters): number {
   const w = RANKING_WEIGHTS;
   const relevance = textScore(a, f.q);
   // Proxy for conversion rate until we have real data; review volume + rating.
   const conversion = Math.min(1, (a.rating / 5) * 0.6 + Math.min(a.bookedThisMonth / 1200, 1) * 0.4);
   const margin = w.tierScore[a.tier] ?? 0.5;
-  const reliability = a.supplier.reliability / 100;
+  const reliability = (a.supplier?.reliability ?? NEUTRAL_SUPPLIER_RELIABILITY) / 100;
   return (
     relevance * w.relevance +
     conversion * w.conversion +
@@ -117,7 +133,7 @@ function recommendedScore(a: Activity, f: SearchFilters): number {
 }
 
 /** 1 for a listing that shows "Price on request" (no adult price), else 0. */
-const onRequest = (a: Activity): number => (priceDisplayFor(a).kind === "on_request" ? 1 : 0);
+const onRequest = (a: PublicActivity): number => (priceDisplayFor(a).kind === "on_request" ? 1 : 0);
 
 /**
  * Listings with no price ("Price on request") sort after priced ones under
@@ -128,7 +144,7 @@ const onRequest = (a: Activity): number => (priceDisplayFor(a).kind === "on_requ
  * "rating" and "popularity" sort as "Recommended": live listings carry no
  * ratings or booking counts, and the sort menu no longer offers them (FR-4).
  */
-export function sortActivities(list: Activity[], sort: SortKey, f: SearchFilters): Activity[] {
+export function sortActivities<T extends RankableActivity>(list: T[], sort: SortKey, f: SearchFilters): T[] {
   const copy = [...list];
   switch (sort) {
     case "price_asc":

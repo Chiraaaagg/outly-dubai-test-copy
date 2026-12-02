@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import { activities as fixtureActivities } from "@/lib/data/activities";
 import { categories as fixtureCategories } from "@/lib/data/categories";
-import type { Activity, Category } from "@/lib/types";
+import type { Category } from "@/lib/types";
+import type { PublicActivity } from "./public-activity";
 import { toSlim, type SlimCatalog } from "./slim";
 
 /**
@@ -28,7 +29,12 @@ export function clientFixturesAllowed(): boolean {
 }
 
 export interface ClientCatalog {
-  activities: Activity[];
+  /**
+   * `/api/catalog` strips the server-only `supplier` block (security audit
+   * M3b), so the browser only ever has the public shape. The bundled fixtures
+   * still carry it, but nothing on the client may rely on that.
+   */
+  activities: PublicActivity[];
   categories: Category[];
   live: boolean;
   /** True once the live fetch has finished, either way; until then the fixtures are only a first paint. */
@@ -52,7 +58,7 @@ async function fetchCatalog(): Promise<ClientCatalog> {
   inflight = fetch("/api/catalog", { credentials: "omit" })
     .then(async (r) => {
       if (!r.ok) throw new Error(`catalog ${r.status}`);
-      const data = (await r.json()) as { activities?: Activity[]; categories?: Category[] };
+      const data = (await r.json()) as { activities?: PublicActivity[]; categories?: Category[] };
       const fixtures = clientFixturesAllowed();
       const live: ClientCatalog = {
         // A successful response is authoritative even when empty (everything retired).
@@ -151,7 +157,7 @@ export function resetClientCatalog(): void {
   slimInflight = null;
 }
 
-export function useActivityBySlug(slug: string | undefined): Activity | undefined {
+export function useActivityBySlug(slug: string | undefined): PublicActivity | undefined {
   const { activities } = useCatalog();
   return slug ? activities.find((a) => a.slug === slug) : undefined;
 }
