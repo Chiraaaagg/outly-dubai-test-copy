@@ -179,9 +179,11 @@ test.describe("product page start-time picker", () => {
     await expect(group(page)).toHaveCount(0);
     await expect(page.locator("#book").getByRole("status").filter({ hasText: /start times/ })).toHaveText("No start times can be booked on this date");
     await expect(page.locator("#book").getByRole("link", { name: /WhatsApp/ }).or(page.locator("#book").getByRole("button", { name: /WhatsApp/ })).first()).toBeVisible();
-    await bookNow(page).focus();
-    await page.keyboard.press("Enter");
-    await expect(page.locator("#book").getByText("Choose a start time first.")).toBeVisible();
+    // Preview P12: Book now is disabled on a sold-out date, with the reason beside it (review S6).
+    await expect(bookNow(page)).toBeDisabled();
+    const reasonId = await bookNow(page).getAttribute("aria-describedby");
+    expect(reasonId, "the disabled button points at its reason").toBeTruthy();
+    await expect(page.locator(`[id="${reasonId}"]`)).toHaveText(/No start times can be booked on/);
     expect(await readCart(page)).toEqual([]);
     await expectAxeClean(page);
   });
