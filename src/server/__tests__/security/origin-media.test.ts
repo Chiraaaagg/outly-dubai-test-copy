@@ -44,6 +44,28 @@ const IP = `198.19.${runOctet}.9`;
 
 type Handler = (req: NextRequest, ctx: { params: Promise<Record<string, string>> }) => Promise<Response>;
 
+/** RFC 6238 code for `at`, as an authenticator app would show it (as in n2-approvals.db.test.ts). */
+function totpAt(secretB32: string, at: Date): string {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of secretB32.replace(/=+$/, "")) {
+    value = (value << 5) | alphabet.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(at.getTime() / 30_000)));
+  const h = createHmac("sha1", Buffer.from(bytes)).update(counter).digest();
+  const o = h[h.length - 1] & 0x0f;
+  const n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+  return String(n % 1_000_000).padStart(6, "0");
+}
+
 let admin: StaffFixture;
 let target: StaffFixture;
 let customer: CustomerFixture;
@@ -76,6 +98,11 @@ describe.skipIf(!dbEnabled)("H04 origin and media type on mutation routes", () =
     if (savedTrust === undefined) delete process.env.TRUST_PROXY_IP_HEADERS;
     else process.env.TRUST_PROXY_IP_HEADERS = savedTrust;
     if (prisma) {
+      // L1 re-auth: the replay-guard row and rate-limit bucket for the acting admin.
+      if (admin) {
+        await prisma.idempotencyKey.deleteMany({ where: { scope: "admin_reauth", key: { startsWith: `reauth:${admin.id}:` } } });
+        await prisma.rateLimitBucket.deleteMany({ where: { key: `admin_reauth:${admin.id}` } }).catch(() => {});
+      }
       await prisma.guestCapabilityGrant.deleteMany({ where: { order: { leadName: { startsWith: `zz-sec-${run}` } } } });
       await cleanupBusinessRows(run);
       await cleanupPeople(run);
@@ -166,7 +193,14 @@ describe.skipIf(!dbEnabled)("H04 origin and media type on mutation routes", () =
     });
 
     it("same-origin JSON staff-user creation succeeds", async () => {
-      const res = await call(usersRoute, { body: { email: `zz-sec-${run}-created@outlyy.test`, fullName: "Fixture Created", roles: ["readonly"] } });
+      // Audit L1: creating a staff user needs a fresh authenticator code from the
+      // acting admin. Enrol the fixture admin with a secret for this run only and
+      // send one current code (the replay guard allows each code once).
+      const { encryptSecret, generateTotpSecret } = await import("@/server/lib/crypto");
+      const secret = generateTotpSecret();
+      await prisma.adminUser.update({ where: { id: admin.id }, data: { totpSecretEncrypted: encryptSecret(secret) } });
+      const body = { email: `zz-sec-${run}-created@outlyy.test`, fullName: "Fixture Created", roles: ["readonly"], totpCode: totpAt(secret, new Date()) };
+      const res = await call(usersRoute, { body });
       expect(res.status).toBe(201);
       expect(await prisma.adminUser.count({ where: { email: `zz-sec-${run}-created@outlyy.test` } })).toBe(1);
     });

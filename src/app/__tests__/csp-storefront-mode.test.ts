@@ -170,8 +170,10 @@ describe("proxy() applies the flag to real responses", () => {
     process.env.STOREFRONT_CSP_MODE = "enforce";
     const res = await proxy(new NextRequest("http://localhost:3000/terms"));
     const reqCsp = reqHeader(res, "content-security-policy")!;
-    expect(reqCsp.split("; ").find((d) => d.startsWith("script-src "))!).toMatch(/'nonce-[^']+' 'strict-dynamic'/);
-    expect(reqCsp).not.toContain("'unsafe-inline'");
+    const reqScriptSrc = reqCsp.split("; ").find((d) => d.startsWith("script-src "))!;
+    expect(reqScriptSrc).toMatch(/'nonce-[^']+' 'strict-dynamic'/);
+    // only script-src drops 'unsafe-inline'; style-src legitimately keeps it
+    expect(reqScriptSrc).not.toContain("'unsafe-inline'");
     // the request policy is the exact enforcing response policy (same nonce)
     expect(reqCsp).toBe(res.headers.get("content-security-policy"));
     // enforce never sets a report-only header on the request

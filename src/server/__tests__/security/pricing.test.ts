@@ -21,10 +21,11 @@ import { cleanupBusinessRows, db, forbidNetwork, inquirySnapshot, leadTag, makeI
  *     minor units; client unit/total are recorded only as a mismatch signal;
  *     currency, pax and item count are bounded at the edge; draft or deleted
  *     products are refused; display snapshots come from the catalogue.
- *   - POST /api/agent/inquiries/:id/convert needs `inquiries.convert` plus
- *     update ownership, creates exactly one order and one payment per
- *     inquiry, also when a second request read the inquiry before the first
- *     committed.
+ *   - POST /api/agent/inquiries/:id/convert needs `inquiries.convert`,
+ *     `payments.mark_paid` (audit L3: a plain agent, even the inquiry's owner,
+ *     cannot convert; a lead, ops or admin carries the conversion) and update
+ *     rights, creates exactly one order and one payment per inquiry, also when
+ *     a second request read the inquiry before the first committed.
  *   - orderService money inputs refuse negative amounts.
  */
 
@@ -243,10 +244,18 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
       ["finance (payments.record, no inquiries.convert)", "finance"],
       ["readonly", "readonly"],
       ["content", "content"],
-      ["agent A on agent B's inquiry", "agentA"],
+      ["agent A on agent B's inquiry (not the owner, no payments.mark_paid)", "agentA"],
     ] as const)("%s is refused (403) and no money row is written", async (_label, who) => {
       const before = await inquirySnapshot(inv.id);
       const res = await convert(staff[who], inv.id, { amountPaidInr: 10_200 });
+      expect(res.status).toBe(403);
+      expect(await moneyRows(inv.id)).toMatchObject({ orders: 0, payments: 0 });
+      expect(await inquirySnapshot(inv.id)).toBe(before);
+    });
+
+    it("audit L3: the owning plain agent (inquiries.convert, no payments.mark_paid) is refused (403) and no money row is written", async () => {
+      const before = await inquirySnapshot(inv.id);
+      const res = await convert(staff.agentB, inv.id, { amountPaidInr: 10_200, method: "upi" });
       expect(res.status).toBe(403);
       expect(await moneyRows(inv.id)).toMatchObject({ orders: 0, payments: 0 });
       expect(await inquirySnapshot(inv.id)).toBe(before);
@@ -260,13 +269,13 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
       ["bad paidAt", { paidAt: "yesterday" }],
     ])("refuses a %s (422) without writing", async (_label, body) => {
       const before = await inquirySnapshot(inv.id);
-      expect((await convert(staff.agentB, inv.id, body)).status).toBe(422);
+      expect((await convert(staff.lead, inv.id, body)).status).toBe(422);
       expect(await moneyRows(inv.id)).toMatchObject({ orders: 0, payments: 0 });
       expect(await inquirySnapshot(inv.id)).toBe(before);
     });
 
-    it("the owner converts: one order at the confirmed totals, one payment at the entered amount in paise", async () => {
-      const res = await convert(staff.agentB, inv.id, { amountPaidInr: 10_200.5, method: "upi", paymentLinkId: "plink_test" });
+    it("a lead converts the agent's inquiry: one order at the confirmed totals, one payment at the entered amount in paise", async () => {
+      const res = await convert(staff.lead, inv.id, { amountPaidInr: 10_200.5, method: "upi", paymentLinkId: "plink_test" });
       expect(res.status).toBe(201);
       const rows = await moneyRows(inv.id);
       expect(rows).toMatchObject({ orders: 1, payments: 1 });
@@ -276,14 +285,15 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
       expect(order.totalAed).toBe(40_800n);
       expect(order.items.map((i) => i.totalInr)).toEqual([510_000n, 510_000n]);
       expect(order.payments[0].amountMinor).toBe(1_020_050n);
-      expect(order.payments[0].recordedBy).toBe(staff.agentB.id);
+      expect(order.payments[0].recordedBy).toBe(staff.lead.id);
       const prisma = await db();
       expect((await prisma.inquiry.findUnique({ where: { id: inv.id } }))?.convertedOrderId).toBe(order.id);
     });
 
     it("a repeated convert is refused (409) and still leaves one order and one payment", async () => {
-      expect((await convert(staff.agentB, inv.id, { amountPaidInr: 10_200 })).status).toBe(409);
       expect((await convert(staff.lead, inv.id, { amountPaidInr: 10_200 })).status).toBe(409);
+      // the owning plain agent is refused before the inquiry is read (L3)
+      expect((await convert(staff.agentB, inv.id, { amountPaidInr: 10_200 })).status).toBe(403);
       expect(await moneyRows(inv.id)).toMatchObject({ orders: 1, payments: 1 });
     });
 
@@ -295,10 +305,10 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
       // Request 2's read happens here, before request 1 commits …
       const staleRead = await inquiryRepo.findById(race.id);
       // … request 1 runs to completion …
-      expect((await convert(staff.agentB, race.id, { amountPaidInr: 10_200 })).status).toBe(201);
+      expect((await convert(staff.lead, race.id, { amountPaidInr: 10_200 })).status).toBe(201);
       // … then request 2 continues with what it read.
       const spy = vi.spyOn(inquiryRepo, "findById").mockResolvedValueOnce(staleRead);
-      const second = await convert(staff.agentB, race.id, { amountPaidInr: 10_200 });
+      const second = await convert(staff.lead, race.id, { amountPaidInr: 10_200 });
       spy.mockRestore();
       const rows = await moneyRows(race.id);
       expect({ status: second.status, ...rows, orderRows: undefined }).toEqual({ status: 409, orders: 1, payments: 1, orderRows: undefined });
@@ -322,7 +332,7 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
 
     it("AED inquiry, no amount entered: one AED order and one payment of the AED total, no variance", async () => {
       const aed = await aedInquiry("aed-exact");
-      expect((await convert(staff.agentB, aed.id, { method: "upi" })).status).toBe(201);
+      expect((await convert(staff.lead, aed.id, { method: "upi" })).status).toBe(201);
       const rows = await moneyRows(aed.id);
       expect(rows).toMatchObject({ orders: 1, payments: 1 });
       const order = rows.orderRows[0];
@@ -337,7 +347,7 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
 
     it("AED inquiry with an INR amount and no note: recorded as INR with a generated variance reason", async () => {
       const aed = await aedInquiry("aed-inr");
-      expect((await convert(staff.agentB, aed.id, { amountPaidInr: 10_200 })).status).toBe(201);
+      expect((await convert(staff.lead, aed.id, { amountPaidInr: 10_200 })).status).toBe(201);
       const rows = await moneyRows(aed.id);
       expect(rows).toMatchObject({ orders: 1, payments: 1 });
       const order = rows.orderRows[0];
@@ -351,7 +361,7 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
     it("AED inquiry with an INR amount and a note: the note is the variance reason", async () => {
       const aed = await aedInquiry("aed-note");
       const note = "test: customer paid the INR equivalent by UPI";
-      expect((await convert(staff.agentB, aed.id, { amountPaidInr: 10_200, note })).status).toBe(201);
+      expect((await convert(staff.lead, aed.id, { amountPaidInr: 10_200, note })).status).toBe(201);
       const order = (await moneyRows(aed.id)).orderRows[0];
       expect(order.currency).toBe("AED");
       expect(order.payments[0]).toMatchObject({ amountMinor: 1_020_000n, currency: "INR" });
@@ -369,7 +379,7 @@ describe.skipIf(!dbEnabled)("pricing and money (H12, G05, family H)", () => {
       const phone = nextPhone();
       usedPhones.push(phone);
       const inv = await makeInquiry(run, { leadPhone: phone, assignedAgentId: staff.agentB.id, status: "payment_pending", confirmed: true, product, label: "manual-pay" });
-      expect((await convert(staff.agentB, inv.id, { amountPaidInr: 100 })).status).toBe(201);
+      expect((await convert(staff.lead, inv.id, { amountPaidInr: 100 })).status).toBe(201);
       const order = await prisma.order.findFirstOrThrow({ where: { sourceInquiryId: inv.id } });
       const finance = (await authService.requireRequest(apiRequest("/x", { cookie: staff.finance.cookie }))).actor;
       const readonly = (await authService.requireRequest(apiRequest("/x", { cookie: staff.readonly.cookie }))).actor;

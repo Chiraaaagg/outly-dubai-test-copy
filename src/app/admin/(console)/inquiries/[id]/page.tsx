@@ -16,6 +16,7 @@ import { SlaCountdown, RelativeTime } from "@/app/admin/_components/inquiry/sla-
 import { ItemEditor } from "@/app/admin/_components/inquiry/item-editor";
 import { AssignPicker, type RoutableAgent } from "@/app/admin/_components/inquiry/assign-picker";
 import { ClaimButton, ConvertForm, LogContactButton, StatusActions } from "@/app/admin/_components/inquiry/status-actions";
+import { convertAccess, ConvertNeedsLeadNote, showsNeedsLeadNote } from "@/app/admin/_components/inquiry/convert-access";
 import { NotesComposer } from "@/app/admin/_components/inquiry/notes";
 import { Timeline } from "@/app/admin/_components/inquiry/timeline";
 import { NotificationsList } from "@/app/admin/_components/inquiry/notifications";
@@ -69,13 +70,15 @@ export default async function InquiryDetailPage({ params }: { params: Promise<{ 
   const has = (p: Parameters<typeof hasPermission>[1]) => hasPermission(actor, p);
   const mine = inquiry.assignedAgent?.id === actor.id;
   const terminal = TERMINAL.has(inquiry.status);
+  // Same rule as inquiryService.convertToOrder, including payments.mark_paid (audit L3).
+  const convert = convertAccess(has, mine);
   const can = {
     update: has("inquiries.update") && (has("inquiries.assign") || mine),
     claim: has("inquiries.claim") && !inquiry.assignedAgent && !terminal,
     assign: has("inquiries.assign") && !terminal,
     reopen: has("inquiries.assign") && has("inquiries.update"),
     spam: has("inquiries.mark_spam") && inquiry.status !== "won",
-    convert: has("inquiries.convert") && has("inquiries.update") && (has("inquiries.assign") || mine),
+    convert: convert === "allowed",
     // Notes are collaborative (owner decision 2026-10-25): anyone who can see
     // the inquiry and holds inquiries.update may add one, not only the assignee.
     note: has("inquiries.update"),
@@ -115,8 +118,8 @@ export default async function InquiryDetailPage({ params }: { params: Promise<{ 
   if (noDate.length) blockers.push(`Needs a service date: ${noDate.map((i) => i.title).join(", ")}`);
   const noPrice = inquiry.items.filter((i) => !i.confirmedTotal);
   if (noPrice.length) blockers.push(`Confirm the price on: ${noPrice.map((i) => i.title).join(", ")}`);
-  if (!can.convert && has("inquiries.convert")) blockers.push("Only the assigned agent or a lead can convert");
-  if (!has("inquiries.convert")) blockers.push("You do not have permission to convert inquiries");
+  if (convert === "not_owner") blockers.push("Only the assigned agent or a lead can convert");
+  if (convert === "no_permission") blockers.push("You do not have permission to convert inquiries");
 
   const agentFirst = (user.whatsappDisplayName ?? user.fullName).split(/\s+/)[0];
   const leadFirst = inquiry.leadName.split(/\s+/)[0];
@@ -297,14 +300,18 @@ export default async function InquiryDetailPage({ params }: { params: Promise<{ 
 
           {(has("inquiries.convert") || inquiry.status === "won") && (
             <Panel title="Convert to order">
-              <ConvertForm
-                inquiryId={inquiry.id}
-                status={inquiry.status}
-                currency={inquiry.currency}
-                defaultAmount={inquiry.currency === "AED" ? confirmedSumAed : confirmedSumInr}
-                blockers={blockers}
-                existingOrderReference={inquiry.convertedOrderReference}
-              />
+              {showsNeedsLeadNote(convert, inquiry.status) ? (
+                <ConvertNeedsLeadNote />
+              ) : (
+                <ConvertForm
+                  inquiryId={inquiry.id}
+                  status={inquiry.status}
+                  currency={inquiry.currency}
+                  defaultAmount={inquiry.currency === "AED" ? confirmedSumAed : confirmedSumInr}
+                  blockers={blockers}
+                  existingOrderReference={inquiry.convertedOrderReference}
+                />
+              )}
             </Panel>
           )}
 
