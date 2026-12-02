@@ -130,7 +130,10 @@ describe("Create and Reset forms keep what was typed after a failed save", () =>
     const form = html.match(/<form[^>]*>/)?.[0] ?? "";
     expect(form).toContain('method="post"');
     expect(form).not.toContain("action=");
-    expect(html).toMatch(/<input type="checkbox" name="resetTotp"/);
+    // React's server renderer writes `name` after other input attributes, so match the tag in any order.
+    const resetBox = html.match(/<input[^>]*\bname="resetTotp"[^>]*>/)?.[0] ?? "";
+    expect(resetBox).toContain('type="checkbox"');
+    expect(resetBox).not.toContain("checked");
     expect(tagWithId(html, "r-totp")).toContain('aria-describedby="r-totp-hint"');
   });
 });
