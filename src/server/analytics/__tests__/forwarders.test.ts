@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * claim semantics (a conditional flip of `forwarded_<x>`), `fetch` stubbed
  * and the environment stubbed. Proves: kill switches default off; nothing
  * outside production; browser rows and unlisted names never leave; consent
- * false never leaves; one send per row under concurrent callers; a failed
- * send releases the claim and the sweep retries it; the API secret is never
- * logged. Synthetic values only; network egress is blocked in this project.
+ * false never leaves; one send per row under concurrent callers; only a send
+ * that certainly did not deliver releases the claim (a timeout keeps it);
+ * the sweep stops at its time budget; PostHog events carry a deterministic
+ * uuid; only EU PostHog hosts; the API secret is never logged. Synthetic
+ * values only; network egress is blocked in this project.
  */
 
 type Row = { eventId: string; forwardedGa4: boolean; forwardedPosthog: boolean };
@@ -44,8 +46,8 @@ vi.mock("@/server/repositories/analytics-forward.repo", () => ({
       const row = store.rows.get(eventId);
       if (row) row[column] = false;
     },
-    async pending(column: "forwardedGa4" | "forwardedPosthog") {
-      return (store.pending as { eventId: string }[]).filter((e) => store.rows.get(e.eventId)?.[column] === false);
+    async pending(column: "forwardedGa4" | "forwardedPosthog", _names: string[], _since: Date, _env: string, limit: number) {
+      return (store.pending as { eventId: string }[]).filter((e) => store.rows.get(e.eventId)?.[column] === false).slice(0, limit);
     },
   },
 }));
@@ -54,7 +56,7 @@ vi.mock("@/server/lib/env", async (importOriginal) => {
   return { ...real, env: () => ({ ...real.env(), ...store.env }) };
 });
 
-const { forwarders, posthogCaptureUrl } = await import("../forwarders");
+const { forwarders, posthogCaptureUrl, posthogEventUuid, __forwardersForTest } = await import("../forwarders");
 const { log } = await import("@/server/lib/logger");
 
 const ORDER_ID = "0190a000-0000-7000-8000-0000000000d1";
@@ -112,7 +114,12 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  __forwardersForTest.setTimeoutMs();
 });
+
+const EMPTY = { sent: 0, failed: 0, unknown: 0, deferred: 0 };
+const warned = (key: string) => vi.mocked(log.warn).mock.calls.filter((c) => c[0] === key);
+const flags = (eventId = `booking_confirmed:${ORDER_ID}`) => store.rows.get(eventId);
 
 describe("kill switches (ANALYTICS_FORWARD_GA4, ANALYTICS_FORWARD_POSTHOG)", () => {
   it("default off in the real environment parser; only the exact string true turns one on", async () => {
@@ -200,7 +207,7 @@ describe("what may leave", () => {
     await forwarders.forward(event({ environment: "staging" }));
     store.env.APP_ENV = "staging";
     await forwarders.forward(event());
-    expect(await forwarders.retryPending()).toEqual({ sent: 0, failed: 0 });
+    expect(await forwarders.retryPending()).toEqual(EMPTY);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -237,22 +244,56 @@ describe("delivery: claim, send, release (at most once)", () => {
     expect(posthogCalls()).toHaveLength(1);
   });
 
-  it("a failed send (non-2xx or a thrown error) releases the claim; the sweep then sends it", async () => {
+  it("a send that certainly failed (non-2xx, or connection refused) releases the claim; the sweep then sends it", async () => {
     fetchMock.mockImplementation(async (url: string) => {
       if (String(url).includes("mp/collect")) return new Response(null, { status: 500 });
-      throw new TypeError("network down (test)");
+      throw new TypeError("fetch failed (test)", { cause: Object.assign(new Error("connect (test)"), { code: "ECONNREFUSED" }) });
     });
     await forwarders.forward(event());
-    expect(store.rows.get(`booking_confirmed:${ORDER_ID}`)).toMatchObject({ forwardedGa4: false, forwardedPosthog: false });
+    expect(flags()).toMatchObject({ forwardedGa4: false, forwardedPosthog: false });
+    expect(warned("analytics.forward_rejected")).toHaveLength(1);
+    expect(warned("analytics.forward_not_sent")).toHaveLength(1);
 
     fetchMock.mockImplementation(async () => new Response(null, { status: 204 }));
     store.pending = [event()];
-    expect(await forwarders.retryPending()).toEqual({ sent: 2, failed: 0 });
+    expect(await forwarders.retryPending()).toEqual({ ...EMPTY, sent: 2 });
     expect(store.rows.get(`booking_confirmed:${ORDER_ID}`)).toMatchObject({ forwardedGa4: true, forwardedPosthog: true });
     // A second sweep finds nothing left to send.
     fetchMock.mockClear();
-    expect(await forwarders.retryPending()).toEqual({ sent: 0, failed: 0 });
+    expect(await forwarders.retryPending()).toEqual(EMPTY);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a hung request is aborted by the timeout and the claim is kept: it may have landed, so it is never repeated", async () => {
+    __forwardersForTest.setTimeoutMs(20);
+    const signals: AbortSignal[] = [];
+    fetchMock.mockImplementation(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init!.signal!;
+          signals.push(signal);
+          signal.addEventListener("abort", () => reject(signal.reason));
+        }),
+    );
+    await forwarders.forward(event());
+    expect(signals).toHaveLength(2);
+    expect(signals.every((sig) => sig.aborted)).toBe(true);
+    expect(flags()).toMatchObject({ forwardedGa4: true, forwardedPosthog: true });
+    expect(warned("analytics.forward_unknown").map((c) => (c[1] as { error: string }).error)).toEqual(["TimeoutError", "TimeoutError"]);
+
+    // The sweep does not pick them up again.
+    store.pending = [event()];
+    fetchMock.mockClear();
+    expect(await forwarders.retryPending()).toEqual(EMPTY);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a reset after connecting keeps the claim too (outcome unknown)", async () => {
+    fetchMock.mockImplementation(async () => {
+      throw new TypeError("fetch failed (test)", { cause: Object.assign(new Error("socket (test)"), { code: "ECONNRESET" }) });
+    });
+    await forwarders.forward(event());
+    expect(flags()).toMatchObject({ forwardedGa4: true, forwardedPosthog: true });
   });
 
   it("never throws, and never logs the API secret or the request URL", async () => {
@@ -266,12 +307,75 @@ describe("delivery: claim, send, release (at most once)", () => {
   });
 });
 
-describe("PostHog host", () => {
-  it("uses the configured https origin, else the EU host", () => {
+describe("sweep time budget", () => {
+  it("stops claiming once the budget is spent and reports the rest as deferred", async () => {
+    store.env.ANALYTICS_FORWARD_POSTHOG = false;
+    const rows = [1, 2, 3, 4, 5].map((n) => event({ eventId: `booking_confirmed:row-${n}` }));
+    for (const r of rows) seed(r.eventId);
+    store.pending = rows;
+    // Each send takes 4 seconds; with a 10-second budget a fourth row is never claimed.
+    let t = 0;
+    fetchMock.mockImplementation(async () => {
+      t += 4_000;
+      return new Response(null, { status: 204 });
+    });
+    const result = await forwarders.retryPending(new Date(), { budgetMs: 10_000, clock: () => t });
+    expect(result).toEqual({ ...EMPTY, sent: 3, deferred: 2 });
+    expect(ga4Calls()).toHaveLength(3);
+    expect(rows.slice(3).every((r) => flags(r.eventId)!.forwardedGa4 === false)).toBe(true);
+  });
+
+  it("splits the budget between destinations, so a slow first one cannot starve the second", async () => {
+    const rows = [1, 2, 3].map((n) => event({ eventId: `booking_confirmed:row-${n}` }));
+    for (const r of rows) seed(r.eventId);
+    store.pending = rows;
+    // Each send takes 4 s; budget 10 s. PostHog (first) may use 5 s plus one send in flight, then GA4 gets the rest.
+    // Without the split PostHog would take all three rows and GA4 none.
+    let t = 0;
+    fetchMock.mockImplementation(async () => {
+      t += 4_000;
+      return new Response(null, { status: 204 });
+    });
+    const result = await forwarders.retryPending(new Date(), { budgetMs: 10_000, clock: () => t });
+    expect(posthogCalls()).toHaveLength(2);
+    expect(ga4Calls()).toHaveLength(1);
+    expect(result).toEqual({ ...EMPTY, sent: 3, deferred: 3 });
+  });
+
+  it("the defaults keep a run well inside the sweep's 60-second maxDuration", async () => {
+    const { FORWARD_RETRY_BUDGET_MS, FORWARD_TIMEOUT_MS, FORWARD_RETRY_LIMIT } = await import("../forwarders");
+    expect(FORWARD_RETRY_BUDGET_MS + FORWARD_TIMEOUT_MS).toBeLessThanOrEqual(20_000);
+    expect(FORWARD_RETRY_LIMIT).toBeLessThanOrEqual(20);
+  });
+});
+
+describe("PostHog", () => {
+  it("only EU hosts; anything else falls back to the EU host with a warning", () => {
     expect(posthogCaptureUrl("https://eu.i.posthog.com")).toBe("https://eu.i.posthog.com/i/v0/e/");
     expect(posthogCaptureUrl("https://eu.i.posthog.com/")).toBe("https://eu.i.posthog.com/i/v0/e/");
+    expect(posthogCaptureUrl("https://eu.posthog.com")).toBe("https://eu.posthog.com/i/v0/e/");
     expect(posthogCaptureUrl(undefined)).toBe("https://eu.i.posthog.com/i/v0/e/");
-    expect(posthogCaptureUrl("http://eu.i.posthog.com")).toBe("https://eu.i.posthog.com/i/v0/e/");
-    expect(posthogCaptureUrl("not a url")).toBe("https://eu.i.posthog.com/i/v0/e/");
+    expect(warned("analytics.posthog_host_refused")).toHaveLength(0);
+    for (const bad of ["http://eu.i.posthog.com", "not a url", "https://us.i.posthog.com", "https://eu.i.posthog.com.attacker.test", "https://proxy.example.test", "https://eu.i.posthog.com:8443"]) {
+      expect(posthogCaptureUrl(bad), bad).toBe("https://eu.i.posthog.com/i/v0/e/");
+    }
+    expect(warned("analytics.posthog_host_refused")).toHaveLength(6);
+  });
+
+  it("uuidv5 matches the RFC 4122 reference value", async () => {
+    const { uuidv5 } = await import("@/server/lib/ids");
+    expect(uuidv5("www.example.com", "6ba7b810-9dad-11d1-80b4-00c04fd430c8")).toBe("2ed6657d-e927-568b-95e1-2665a8aea6a2");
+  });
+
+  it("each event carries a deterministic uuid (UUID v5 of our event id), the same on every send", async () => {
+    await forwarders.forward(event());
+    store.rows.get(`booking_confirmed:${ORDER_ID}`)!.forwardedPosthog = false;
+    await forwarders.forward(event());
+    const bodies = fetchMock.mock.calls.filter((c) => String(c[0]).includes("posthog")).map((c) => JSON.parse(String((c[1] as RequestInit).body)));
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].uuid).toBe(posthogEventUuid(`booking_confirmed:${ORDER_ID}`));
+    expect(bodies[1].uuid).toBe(bodies[0].uuid);
+    expect(bodies[0].uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(posthogEventUuid("booking_confirmed:other")).not.toBe(bodies[0].uuid);
   });
 });

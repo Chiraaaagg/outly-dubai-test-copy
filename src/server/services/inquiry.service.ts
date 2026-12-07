@@ -1178,15 +1178,19 @@ export const inquiryService = {
     const retry = await notificationService.retryFailed();
     summary.notificationRetries = retry.retried;
 
-    // 5. Retry analytics forwarding (GA4, PostHog) for server rows younger than 72 hours (analytics plan O2).
-    //    Never throws; does nothing outside production or while both kill switches are off.
-    const forwards = await analyticsService.retryForwards(now);
-    summary.analyticsForwarded = forwards.sent;
-
     // Record the heartbeat so the console can say when the sweep last ran.
     // A cron that silently never fires makes every SLA feature inert; this is
-    // what turns that into something visible on the dashboard.
-    await settingsRepo.set(SWEEP_HEARTBEAT_KEY, { ranAt: now.toISOString(), ...summary }).catch((error) => log.error("sweep.heartbeat_failed", { error }));
+    // what turns that into something visible on the dashboard. Written before
+    // the analytics step below, so a slow analytics destination can never
+    // cost the heartbeat; the forward count is in the `inquiry.sweep` log line.
+    const { analyticsForwarded: _forwardedLater, ...beforeForwarding } = summary;
+    await settingsRepo.set(SWEEP_HEARTBEAT_KEY, { ranAt: now.toISOString(), ...beforeForwarding }).catch((error) => log.error("sweep.heartbeat_failed", { error }));
+
+    // 5. Retry analytics forwarding (GA4, PostHog) for released server rows younger than 71 hours
+    //    (analytics plan O2), inside a 15-second budget. Never throws; does nothing outside
+    //    production or while both kill switches are off.
+    const forwards = await analyticsService.retryForwards(now);
+    summary.analyticsForwarded = forwards.sent;
 
     log.info("inquiry.sweep", summary);
     return summary;

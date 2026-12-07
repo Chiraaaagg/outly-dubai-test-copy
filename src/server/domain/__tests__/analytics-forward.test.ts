@@ -24,6 +24,7 @@ import {
 const ORDER_ID = "0190a000-0000-7000-8000-0000000000d1";
 const INQUIRY_ID = "0190a000-0000-7000-8000-0000000000e1";
 const AID = "0190a000-0000-7000-8000-0000000000aa";
+const PH_UUID = "0190a000-0000-5000-8000-0000000000f1";
 const AT = new Date("2026-12-08T10:00:00.000Z");
 const VERIFIED = ["payment_authorized", "payment_captured", "supplier_confirmed", "ticket_ready", "order_partially_fulfilled"];
 
@@ -62,8 +63,8 @@ describe("allow-lists", () => {
     expect(GA4_SERVER_EVENT).toEqual({ booking_confirmed: "purchase", inquiry_won: "close_convert_lead", inquiry_lost: "close_unconvert_lead" });
   });
 
-  it("the retry window is 72 hours (GA4's Measurement Protocol limit)", () => {
-    expect(FORWARD_MAX_AGE_MS).toBe(72 * 3600 * 1000);
+  it("the retry window is 71 hours, an hour inside GA4's 72-hour Measurement Protocol limit", () => {
+    expect(FORWARD_MAX_AGE_MS).toBe(71 * 3600 * 1000);
   });
 });
 
@@ -185,8 +186,9 @@ describe("GA4 Measurement Protocol payloads", () => {
 
 describe("PostHog capture payloads", () => {
   it("booking_confirmed with the aid as distinct_id and property, no person profile", () => {
-    expect(buildPosthogPayload(ev(), consented, "unit-posthog-key")).toEqual({
+    expect(buildPosthogPayload(ev(), consented, "unit-posthog-key", PH_UUID)).toEqual({
       api_key: "unit-posthog-key",
+      uuid: PH_UUID,
       event: "booking_confirmed",
       distinct_id: AID,
       timestamp: AT.toISOString(),
@@ -205,12 +207,13 @@ describe("PostHog capture payloads", () => {
   });
 
   it("every property is on the field list; nothing without a key, consent or aid", () => {
-    const p = buildPosthogPayload(ev(), consented, "unit-posthog-key")!;
+    const p = buildPosthogPayload(ev(), consented, "unit-posthog-key", PH_UUID)!;
     for (const k of Object.keys(p.properties)) expect(POSTHOG_PROPERTY_FIELDS).toContain(k);
-    expect(buildPosthogPayload(ev(), consented, "")).toBeNull();
-    expect(buildPosthogPayload(ev(), { ...consented, analyticsConsent: false }, "unit-posthog-key")).toBeNull();
-    expect(buildPosthogPayload(ev(), { ...consented, analyticsAid: null }, "unit-posthog-key")).toBeNull();
-    expect(buildPosthogPayload(ev({ name: "inquiry_won" }), consented, "unit-posthog-key")).toBeNull();
+    expect(buildPosthogPayload(ev(), consented, "", PH_UUID)).toBeNull();
+    expect(buildPosthogPayload(ev(), { ...consented, analyticsConsent: false }, "unit-posthog-key", PH_UUID)).toBeNull();
+    expect(buildPosthogPayload(ev(), { ...consented, analyticsAid: null }, "unit-posthog-key", PH_UUID)).toBeNull();
+    expect(buildPosthogPayload(ev({ name: "inquiry_won" }), consented, "unit-posthog-key", PH_UUID)).toBeNull();
+    expect(buildPosthogPayload(ev(), consented, "unit-posthog-key", "not-a-uuid")).toBeNull();
   });
 });
 
@@ -233,7 +236,7 @@ describe("no references, agent ids, contact details or net rates", () => {
   } as unknown as ForwardEvent;
 
   it("none of them reach either payload", () => {
-    const bodies = [JSON.stringify(buildGa4Payload(leaky, consented)), JSON.stringify(buildPosthogPayload(leaky, consented, "unit-posthog-key"))];
+    const bodies = [JSON.stringify(buildGa4Payload(leaky, consented)), JSON.stringify(buildPosthogPayload(leaky, consented, "unit-posthog-key", PH_UUID))];
     for (const body of bodies) {
       expect(body).not.toBe("null");
       for (const needle of ["OUT-482913", "INQ-104821", "0190a000-0000-7000-8000-0000000000ab", "Synthetic Person", "person@example.test", "+15555550123", "77700", "free text", "zz-synthetic-activity", "reference", "agent", "net_cost"]) {

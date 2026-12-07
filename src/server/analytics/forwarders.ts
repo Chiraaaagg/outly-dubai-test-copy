@@ -13,6 +13,7 @@ import {
   type ForwarderName,
 } from "../domain/analytics-forward";
 import { analyticsForwardRepo, type ForwardColumn } from "../repositories/analytics-forward.repo";
+import { uuidv5 } from "../lib/ids";
 
 /**
  * Downstream analytics destinations (§11.5; analytics plan batch O2) — a port
@@ -32,15 +33,23 @@ import { analyticsForwardRepo, type ForwardColumn } from "../repositories/analyt
  *  - Payloads are built from explicit field lists in the domain module; event
  *    `props` (references, agent ids, contact fields) never reach a request.
  *  - Delivery is at most once: the row is claimed for the destination with a
- *    conditional UPDATE (`forwarded_<x>` false to true) before the request,
- *    and the claim is released when the request fails. The request path
- *    calls `forward` fire-and-forget; `retryPending` (inquiry sweep, every
- *    5 minutes) retries unsent rows younger than 72 hours. A crash between
- *    the claim and the request loses that send, which is accepted:
+ *    conditional UPDATE (`forwarded_<x>` false to true) before the request.
+ *    The claim is released only when the request certainly did not deliver:
+ *    a non-2xx answer, or a connection that was never made (DNS failure,
+ *    connection refused). A timeout, an abort or a reset after connecting
+ *    may have delivered, so the claim is kept and the outcome is logged as
+ *    `analytics.forward_unknown`; that row is not retried. A crash between
+ *    the claim and the request also loses that send. Both are accepted:
  *    `close_*_lead` has no dedupe key on GA4's side, so a double send would
- *    double count, and the warehouse keeps the truth either way.
+ *    double count, and the warehouse keeps the truth either way. PostHog
+ *    events carry a deterministic `uuid` (UUID v5 of our event id).
+ *  - The request path hands `forward` to `defer()` (Next `after()`), so the
+ *    runtime keeps the function alive for it. `retryPending` (inquiry sweep,
+ *    every 5 minutes) retries released rows younger than 71 hours, inside a
+ *    time budget, never-tried and longest-untried rows first.
  *  - Kill switches `ANALYTICS_FORWARD_GA4` and `ANALYTICS_FORWARD_POSTHOG`,
- *    default off. Off means nothing is claimed or sent; rows keep recording.
+ *    default off. Off means nothing is claimed or sent; rows keep recording,
+ *    and switching on later sends the backlog still inside the window.
  *
  * Secrets: the GA4 API secret is only placed in the request URL and is never
  * logged; log lines carry the destination, the event name and the status.
@@ -94,41 +103,97 @@ export interface Forwarder {
   enabled(): boolean;
   /** The request body, or null when this event must not be sent. */
   payload(event: ForwardEvent, ctx: ForwardContext | null): unknown | null;
-  /** Posts the body; true on a 2xx answer. May throw. */
-  send(body: unknown): Promise<boolean>;
+  /** Posts the body. Never throws. */
+  send(body: unknown): Promise<SendResult>;
 }
 
-/** Each request gives up after this long; the sweep retries. */
+/**
+ * What one request did. `delivered`: a 2xx answer. `rejected`: a non-2xx
+ * answer, so the destination did not take it. `not_sent`: no request left
+ * this process (missing settings, DNS failure, connection refused).
+ * `unknown`: the request may have reached the destination (timeout, abort,
+ * a reset after connecting), so it must not be repeated.
+ */
+export type SendResult = "delivered" | "rejected" | "not_sent" | "unknown";
+
+/** Each request gives up after this long. A timed-out send is not repeated (it may have landed). */
 export const FORWARD_TIMEOUT_MS = 5_000;
-/** Rows retried per destination per sweep run. */
-export const FORWARD_RETRY_LIMIT = 50;
+/** Rows read per destination per sweep run. */
+export const FORWARD_RETRY_LIMIT = 20;
+/**
+ * The sweep stops claiming rows once this much time is spent, so one run
+ * (budget plus one request timeout) stays well inside the sweep route's
+ * `maxDuration` of 60 seconds and the work before it.
+ */
+export const FORWARD_RETRY_BUDGET_MS = 15_000;
 
 const GA4_COLLECT_URL = "https://www.google-analytics.com/mp/collect";
 export const POSTHOG_DEFAULT_HOST = "https://eu.i.posthog.com";
+/** PostHog EU cloud hosts only (analytics plan section 3): data stays in the EU. */
+const POSTHOG_ALLOWED_HOSTS: ReadonlySet<string> = new Set(["eu.i.posthog.com", "eu.posthog.com"]);
+/** Namespace for PostHog event uuids (UUID v5 of our event id). Fixed: changing it breaks dedupe of repeats. */
+const POSTHOG_UUID_NAMESPACE = "ced15b42-b430-45f3-b966-70ccfd359340";
 
-/** `<host>/i/v0/e/` on an https host; the EU host when the setting is missing or not https. */
+/** Network errors raised before any byte of the request left: a retry cannot double count. */
+const NOT_CONNECTED_CODES: ReadonlySet<string> = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
+
+const timing = { timeoutMs: FORWARD_TIMEOUT_MS };
+
+/**
+ * `https://<host>/i/v0/e/` for an EU PostHog host. Any other setting (another
+ * region, a proxy, http, junk) falls back to the EU host with a warning, so a
+ * wrong setting can never send events outside the EU.
+ */
 export function posthogCaptureUrl(host: string | undefined): string {
   let base = POSTHOG_DEFAULT_HOST;
   if (host) {
+    let ok = false;
     try {
       const u = new URL(host);
-      if (u.protocol === "https:" && !u.username && !u.password) base = u.origin;
+      ok = u.protocol === "https:" && !u.username && !u.password && !u.port && POSTHOG_ALLOWED_HOSTS.has(u.hostname);
+      if (ok) base = u.origin;
     } catch {
-      /* not a URL: keep the EU host */
+      /* not a URL */
     }
+    if (!ok) log.warn("analytics.posthog_host_refused", { fallback: POSTHOG_DEFAULT_HOST });
   }
   return `${base}/i/v0/e/`;
 }
 
-async function postJson(url: string, body: unknown): Promise<number> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
-    cache: "no-store",
-  });
-  return res.status;
+/** The PostHog event uuid for one of our rows: the same row always gets the same uuid. */
+export function posthogEventUuid(eventId: string): string {
+  return uuidv5(eventId, POSTHOG_UUID_NAMESPACE);
+}
+
+function errorCode(error: unknown): string | undefined {
+  const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
+  const code = cause && typeof cause.code === "string" ? cause.code : (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+/** Posts JSON and classifies the outcome. Never throws; never logs the URL (it may hold a secret). */
+async function postJson(forwarder: ForwarderName, url: string, body: unknown): Promise<SendResult> {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timing.timeoutMs),
+      cache: "no-store",
+    });
+    if (res.status >= 200 && res.status < 300) return "delivered";
+    log.warn("analytics.forward_rejected", { forwarder, status: res.status });
+    return "rejected";
+  } catch (error) {
+    const code = errorCode(error);
+    const name = error instanceof Error ? error.name : "unknown";
+    if (code && NOT_CONNECTED_CODES.has(code)) {
+      log.warn("analytics.forward_not_sent", { forwarder, code });
+      return "not_sent";
+    }
+    log.warn("analytics.forward_unknown", { forwarder, error: name, code: code ?? null });
+    return "unknown";
+  }
 }
 
 /**
@@ -164,7 +229,7 @@ const metaCapi: Forwarder = {
   enabled: () => false,
   payload: () => null,
   async send() {
-    return false;
+    return "not_sent" as const;
   },
 };
 
@@ -176,11 +241,9 @@ const posthog: Forwarder = {
     const e = env();
     return e.ANALYTICS_FORWARD_POSTHOG === true && Boolean(e.NEXT_PUBLIC_POSTHOG_KEY);
   },
-  payload: (event, ctx) => buildPosthogPayload(event, ctx, env().NEXT_PUBLIC_POSTHOG_KEY ?? ""),
+  payload: (event, ctx) => buildPosthogPayload(event, ctx, env().NEXT_PUBLIC_POSTHOG_KEY ?? "", posthogEventUuid(event.eventId)),
   async send(body) {
-    const status = await postJson(posthogCaptureUrl(env().NEXT_PUBLIC_POSTHOG_HOST), body);
-    if (status < 200 || status >= 300) log.warn("analytics.forward_rejected", { forwarder: "posthog", status });
-    return status >= 200 && status < 300;
+    return postJson("posthog", posthogCaptureUrl(env().NEXT_PUBLIC_POSTHOG_HOST), body);
   },
 };
 
@@ -196,17 +259,21 @@ const ga4: Forwarder = {
   async send(body) {
     const id = gaMeasurementId();
     const secret = env().GA4_API_SECRET;
-    if (!id || !secret) return false;
+    if (!id || !secret) return "not_sent";
     const url = `${GA4_COLLECT_URL}?measurement_id=${encodeURIComponent(id)}&api_secret=${encodeURIComponent(secret)}`;
-    const status = await postJson(url, body);
-    if (status < 200 || status >= 300) log.warn("analytics.forward_rejected", { forwarder: "ga4", status });
-    return status >= 200 && status < 300;
+    return postJson("ga4", url, body);
   },
 };
 
 const ALL: Forwarder[] = [metaCapi, posthog, ga4];
 
-export type DeliveryOutcome = "sent" | "failed" | "skipped" | "claimed_elsewhere";
+/**
+ * `sent`: delivered. `failed`: certainly not delivered, claim released (the
+ * sweep retries). `unknown`: may have been delivered, claim kept (never
+ * retried). `skipped`: not for this destination. `claimed_elsewhere`:
+ * another caller holds the row.
+ */
+export type DeliveryOutcome = "sent" | "failed" | "unknown" | "skipped" | "claimed_elsewhere";
 
 function toForwardEvent(e: ForwardableEvent | ForwardEvent): ForwardEvent {
   return {
@@ -229,26 +296,35 @@ function productionProcess(): boolean {
 }
 
 /**
- * One row to one destination: gate, build, claim, send, release on failure.
- * Never throws.
+ * One row to one destination: gate, build, claim, send, and release the
+ * claim only when the send certainly did not deliver. Never throws.
  */
 async function deliver(f: Forwarder, event: ForwardEvent): Promise<DeliveryOutcome> {
   const column = f.column;
   if (!column || !f.implemented || !FORWARD_EVENTS[f.name].has(event.name)) return "skipped";
   if (event.environment !== "production" || event.source !== "server") return "skipped";
-  let claimed = false;
+  let body: unknown;
   try {
     const ctx = await analyticsForwardRepo.context(event);
     if (skipReason(f.name, event, ctx) !== null) return "skipped";
-    const body = f.payload(event, ctx);
+    body = f.payload(event, ctx);
     if (!body) return "skipped";
-    claimed = await analyticsForwardRepo.claim(event.eventId, column);
-    if (!claimed) return "claimed_elsewhere";
-    if (await f.send(body)) return "sent";
+    if (!(await analyticsForwardRepo.claim(event.eventId, column))) return "claimed_elsewhere";
   } catch (error) {
+    // Nothing was claimed (or the claim's outcome is unknown and the row stays as the database has it).
     log.warn("analytics.forwarder_error", { forwarder: f.name, name: event.name, error: error instanceof Error ? error.name : "unknown" });
+    return "failed";
   }
-  if (!claimed) return "failed";
+  let result: SendResult;
+  try {
+    result = await f.send(body);
+  } catch {
+    // send() never throws; if it ever does, the request may have gone out.
+    result = "unknown";
+  }
+  if (result === "delivered") return "sent";
+  // Keep the claim: the request may have landed, and a repeat would double count.
+  if (result === "unknown") return "unknown";
   try {
     await analyticsForwardRepo.release(event.eventId, column);
   } catch {
@@ -261,8 +337,9 @@ async function deliver(f: Forwarder, event: ForwardEvent): Promise<DeliveryOutco
 export const forwarders = {
   /**
    * Fan out one freshly written row to every enabled destination whose list
-   * names it. Never throws; never awaited by the request path (callers
-   * `void` it). Non-production events and processes never forward (§11.8).
+   * names it. Never throws; the request path runs it through `defer()`
+   * after the response. Non-production events and processes never forward
+   * (§11.8).
    */
   async forward(event: ForwardableEvent): Promise<void> {
     if (event.environment !== "production" || event.source !== "server") return;
@@ -275,30 +352,50 @@ export const forwarders = {
   },
 
   /**
-   * Retries rows not yet sent, younger than 72 hours (GA4's limit for
-   * Measurement Protocol timestamps). Called by the inquiry sweep. Each row
-   * is claimed first, so a send still in flight from the request path is
-   * never repeated. Never throws.
+   * Retries released rows, younger than 71 hours (inside GA4's 72-hour
+   * Measurement Protocol limit). Called by the inquiry sweep. Each row is
+   * claimed first, so a send still in flight from the request path is never
+   * repeated. Stops claiming once `budgetMs` is spent (measured with
+   * `clock`), so a slow destination cannot push the sweep past its
+   * `maxDuration`; what is left waits for the next run. Each enabled
+   * destination gets an equal share of the budget, plus whatever the ones
+   * before it left unused, so one slow destination cannot starve the other.
+   * Never throws.
    */
-  async retryPending(now: Date = new Date(), limit: number = FORWARD_RETRY_LIMIT): Promise<{ sent: number; failed: number }> {
-    const summary = { sent: 0, failed: 0 };
+  async retryPending(
+    now: Date = new Date(),
+    opts: { limit?: number; budgetMs?: number; clock?: () => number } = {},
+  ): Promise<{ sent: number; failed: number; unknown: number; deferred: number }> {
+    const summary = { sent: 0, failed: 0, unknown: 0, deferred: 0 };
     if (!productionProcess()) return summary;
+    const clock = opts.clock ?? Date.now;
+    const budget = opts.budgetMs ?? FORWARD_RETRY_BUDGET_MS;
+    const start = clock();
     const since = new Date(now.getTime() - FORWARD_MAX_AGE_MS);
-    for (const f of ALL) {
-      if (!f.column || !f.enabled()) continue;
+    const active = ALL.filter((f) => f.column && f.enabled());
+    for (const [k, f] of active.entries()) {
+      if (!f.column) continue;
+      const deadline = start + (budget * (k + 1)) / active.length;
+      if (clock() >= deadline) continue;
       let rows: ForwardEvent[];
       try {
-        rows = await analyticsForwardRepo.pending(f.column, [...FORWARD_EVENTS[f.name]], since, "production", limit);
+        rows = await analyticsForwardRepo.pending(f.column, [...FORWARD_EVENTS[f.name]], since, "production", opts.limit ?? FORWARD_RETRY_LIMIT);
       } catch {
         log.warn("analytics.forward_retry_read_failed", { forwarder: f.name });
         continue;
       }
-      for (const row of rows) {
+      for (const [i, row] of rows.entries()) {
+        if (clock() >= deadline) {
+          summary.deferred += rows.length - i;
+          break;
+        }
         const outcome = await deliver(f, row);
         if (outcome === "sent") summary.sent++;
         else if (outcome === "failed") summary.failed++;
+        else if (outcome === "unknown") summary.unknown++;
       }
     }
+    if (summary.deferred) log.info("analytics.forward_retry_budget_spent", { deferred: summary.deferred });
     return summary;
   },
 
@@ -306,4 +403,12 @@ export const forwarders = {
 };
 
 /** Test seam: the adapters, so a unit test can build payloads with the real wiring. */
-export const __forwardersForTest = { ALL, deliver, toForwardEvent };
+export const __forwardersForTest = {
+  ALL,
+  deliver,
+  toForwardEvent,
+  /** Shortens the request timeout so a hung request can be tested in milliseconds. */
+  setTimeoutMs(ms: number = FORWARD_TIMEOUT_MS) {
+    timing.timeoutMs = ms;
+  },
+};

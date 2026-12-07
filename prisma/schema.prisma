@@ -2423,6 +2423,10 @@ model AnalyticsEvent {
   forwardedMeta    Boolean         @default(false) @map("forwarded_meta")
   forwardedPosthog Boolean         @default(false) @map("forwarded_posthog")
   forwardedGa4     Boolean         @default(false) @map("forwarded_ga4")
+  /// When the server forwarder last claimed this row for GA4 / PostHog (analytics plan O2). The retry
+  /// sweep takes never-tried rows first, then the longest-untried, so failing rows cannot starve the rest.
+  ga4AttemptedAt     DateTime? @map("ga4_attempted_at") @db.Timestamptz(6)
+  posthogAttemptedAt DateTime? @map("posthog_attempted_at") @db.Timestamptz(6)
   inquiry          Inquiry?        @relation(fields: [inquiryId], references: [id], onDelete: SetNull)
   order            Order?          @relation(fields: [orderId], references: [id], onDelete: SetNull)
 

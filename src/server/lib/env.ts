@@ -276,8 +276,11 @@ const schema = z.object({
   /**
    * Kill switches for the server forwarders (analytics plan batch O2). Only
    * the exact string "true" turns one on; unset, empty or anything else is
-   * off. Off stops every send at once with no code deploy; rows keep being
-   * recorded in `analytics_events` either way.
+   * off. Changing one is an environment change, not a code change, but on
+   * Vercel it takes effect only after a redeploy (env values are read at
+   * build and boot). Off stops every send; rows keep being recorded in
+   * `analytics_events` either way. Switching one on also sends the rows
+   * recorded while it was off, if they are still inside the 71-hour window.
    */
   ANALYTICS_FORWARD_GA4: strictBool("ANALYTICS_FORWARD_GA4"),
   ANALYTICS_FORWARD_POSTHOG: strictBool("ANALYTICS_FORWARD_POSTHOG"),

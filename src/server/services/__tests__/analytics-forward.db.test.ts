@@ -3,6 +3,9 @@ import { assertDisposableDb, dbEnabled, runId, syntheticPhone } from "@/server/_
 import { assertDisposableDbLive } from "@/server/__tests__/helpers/target-guard";
 import { checkedOut, deliver, harness, quoteFixture, sagaState, startInput, type Harness } from "@/server/payments/__tests__/_b3-harness";
 import { formatReference, uuidv7 } from "@/server/lib/ids";
+import { createStaff } from "@/server/__tests__/helpers/fixtures";
+import { cleanupBusinessRows, forbidNetwork, makeInquiry, publishedProduct } from "@/server/__tests__/security/_mercury-fixtures";
+import { ROLE_PERMISSIONS } from "@/server/lib/permissions";
 import type { AnalyticsSnapshot } from "@/server/domain/analytics-forward";
 
 /**
@@ -16,11 +19,14 @@ import type { AnalyticsSnapshot } from "@/server/domain/analytics-forward";
  *  - the delivery claim is a real conditional UPDATE: concurrent claimers win
  *    once, a release lets the row be claimed again;
  *  - the retry read returns only server production rows of the listed names,
- *    younger than 72 hours, not yet sent, with consent and the join key;
+ *    inside the window, not yet sent, with consent and the join key, and
+ *    never-tried rows before rows that already failed;
+ *  - `convertToOrder` copies the inquiry's snapshot onto the assisted order;
  *  - end to end with `fetch` stubbed: one send per destination, a failed send
  *    released and retried by the sweep, nothing for a non-consented order.
  *
- * Synthetic rows only (`zz-b3-<run>` products, `zz-o2-<run>` event ids).
+ * Synthetic rows only (`zz-b3-<run>` products, `zz-o2-<run>` event ids,
+ * `zz-sec-<run>` inquiries and orders).
  */
 
 const run = runId();
@@ -104,6 +110,7 @@ describe.skipIf(!dbEnabled)("analytics plan O2: server-side purchase forwarding"
   afterAll(async () => {
     if (!prisma) return;
     await prisma.analyticsEvent.deleteMany({ where: { eventId: { startsWith: `zz-o2-${run}-` } } });
+    await cleanupBusinessRows(run);
     await prisma.$executeRawUnsafe(`UPDATE products SET deleted_at = now() WHERE slug LIKE $1 AND deleted_at IS NULL`, `zz-b3-${run}-%`);
   });
 
@@ -187,6 +194,35 @@ describe.skipIf(!dbEnabled)("analytics plan O2: server-side purchase forwarding"
       expect(row).toMatchObject({ forwardedGa4: true, forwardedPosthog: true, forwardedMeta: false });
     });
 
+    it("a claim stamps the attempt time per destination, and a release keeps it", async () => {
+      const id = await serverRow({ tag: "stamp" });
+      const at = new Date(Date.UTC(2026, 11, 8, 9, 0, 0));
+      expect(await forwardRepo.claim(id, "forwardedGa4", at)).toBe(true);
+      await forwardRepo.release(id, "forwardedGa4");
+      expect(await prisma.analyticsEvent.findFirstOrThrow({ where: { eventId: id } })).toMatchObject({ forwardedGa4: false, ga4AttemptedAt: at, posthogAttemptedAt: null });
+    });
+
+    it("pending: never-tried rows first, then the longest-untried, so rows that keep failing cannot block the queue", async () => {
+      const h = await harness(prisma);
+      const yes = await orderWith(h, CONSENTED);
+      const now = Date.now();
+      // Oldest first by occurrence: failA, failB, fresh. failA and failB were tried (and released) before.
+      const failA = await serverRow({ orderId: yes, occurredAt: new Date(now - 3 * 3600_000), tag: "order-fail-a" });
+      const failB = await serverRow({ orderId: yes, occurredAt: new Date(now - 2 * 3600_000), tag: "order-fail-b" });
+      const fresh = await serverRow({ orderId: yes, occurredAt: new Date(now - 3600_000), tag: "order-fresh" });
+      await forwardRepo.claim(failB, "forwardedGa4", new Date(now - 10 * 60_000));
+      await forwardRepo.claim(failA, "forwardedGa4", new Date(now - 5 * 60_000));
+      await forwardRepo.release(failA, "forwardedGa4");
+      await forwardRepo.release(failB, "forwardedGa4");
+
+      const rows = await forwardRepo.pending("forwardedGa4", ["booking_confirmed"], new Date(now - 71 * 3600_000), "production", 500);
+      const order = rows.map((r) => r.eventId).filter((e) => [failA, failB, fresh].includes(e));
+      expect(order).toEqual([fresh, failB, failA]);
+      // PostHog has its own attempt time: none tried, so plain oldest first.
+      const ph = await forwardRepo.pending("forwardedPosthog", ["booking_confirmed"], new Date(now - 71 * 3600_000), "production", 500);
+      expect(ph.map((r) => r.eventId).filter((e) => [failA, failB, fresh].includes(e))).toEqual([failA, failB, fresh]);
+    });
+
     it("context: the order's snapshot and item count; an inquiry's when there is no order", async () => {
       const h = await harness(prisma);
       const orderId = await orderWith(h, CONSENTED);
@@ -221,6 +257,28 @@ describe.skipIf(!dbEnabled)("analytics plan O2: server-side purchase forwarding"
       expect(mine(ga)).toEqual([gaOnly, want, wantLost].sort());
       const ph = await forwardRepo.pending("forwardedPosthog", ["booking_confirmed"], since, "production", 500);
       expect(mine(ph)).toEqual([want]);
+    });
+  });
+
+  describe("convertToOrder copies the inquiry's snapshot onto the assisted order", () => {
+    it("consent true and false are copied; an inquiry from before O2 (null) leaves the order null", async () => {
+      forbidNetwork();
+      const product = await publishedProduct();
+      const staff = await createStaff(run, "o2-convert", ["admin"]);
+      const admin = { type: "admin" as const, id: staff.id, roles: ["admin"], permissions: new Set(ROLE_PERMISSIONS.admin) };
+      const { inquiryService } = await import("@/server/services/inquiry.service");
+      const snapshotOf = { analyticsConsent: true, gaClientId: true, gaSessionId: true, analyticsAid: true } as const;
+      const cases: [string, { analyticsConsent: boolean | null; gaClientId: string | null; gaSessionId: string | null; analyticsAid: string | null }][] = [
+        ["yes", CONSENTED],
+        ["no", { analyticsConsent: false, gaClientId: null, gaSessionId: null, analyticsAid: null }],
+        ["legacy", { analyticsConsent: null, gaClientId: null, gaSessionId: null, analyticsAid: null }],
+      ];
+      for (const [label, snapshot] of cases) {
+        const inq = await makeInquiry(run, { leadPhone: syntheticPhone(run, 40 + cases.findIndex(([l]) => l === label)), product, label: `o2-${label}`, status: "payment_pending", confirmed: true });
+        await prisma.inquiry.update({ where: { id: inq.id }, data: snapshot });
+        const { order } = await inquiryService.convertToOrder(admin, inq.id, {});
+        expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id }, select: snapshotOf }), label).toEqual(snapshot);
+      }
     });
   });
 
