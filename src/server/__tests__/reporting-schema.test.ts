@@ -7,7 +7,7 @@ import { assertDisposableDb, assertDisposableDbLive } from "./helpers/target-gua
 
 /**
  * Analytics warehouse W1 (analytics plan sections 2.6, 4.3 and 8, "Warehouse"):
- * migration 20261208120000_w1_reporting_schema.
+ * migration 20261208130000_w1_reporting_schema.
  *
  *  - The `reporting` schema holds exactly the five views, and each view
  *    exposes exactly the columns listed below. A new column (for example a

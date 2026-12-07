@@ -69,7 +69,7 @@
 --   DROP SCHEMA reporting CASCADE;
 --   DROP ROLE warehouse_reader;    -- after the warehouse workflows are disabled
 --   To apply this migration again later, also mark it rolled back:
---   npx prisma migrate resolve --rolled-back 20261208120000_w1_reporting_schema
+--   npx prisma migrate resolve --rolled-back 20261208130000_w1_reporting_schema
 -- Quicker stop without dropping anything: ALTER ROLE warehouse_reader NOLOGIN.
 
 SET LOCAL lock_timeout = '5s';

@@ -68,7 +68,7 @@ under its own approval:
 
 ## The `reporting` schema (analytics warehouse)
 
-`20261208120000_w1_reporting_schema` creates the schema `reporting`: plain
+`20261208130000_w1_reporting_schema` creates the schema `reporting`: plain
 views over `public` that select only PII-free columns (analytics plan
 section 2.6), read by the role `warehouse_reader` and nobody else. The
 nightly sync in the private `analytics-warehouse` repository logs in as that
@@ -92,5 +92,5 @@ role through the Supabase session pooler and loads BigQuery.
   in the Supabase SQL editor (read-only; it prints `W1 reporting check: OK`
   or lists every problem). It covers what the scratch-database test cannot:
   Supabase's own roles, extension grants and default privileges.
-- `20261208120100_analytics_events_occurred_idx` adds the index the sync's
+- `20261208130100_analytics_events_occurred_idx` adds the index the sync's
   day-range reads use.

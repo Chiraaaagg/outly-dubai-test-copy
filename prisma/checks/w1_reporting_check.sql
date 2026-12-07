@@ -1,4 +1,4 @@
--- Read-only check for prisma/migrations/20261208120000_w1_reporting_schema
+-- Read-only check for prisma/migrations/20261208130000_w1_reporting_schema
 -- (analytics plan W1), for the hosted Supabase database. The DB test
 -- src/server/__tests__/reporting-schema.test.ts covers the same ground on a
 -- scratch Postgres 17; this file checks what only the hosted project has
