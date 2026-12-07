@@ -106,7 +106,8 @@ const NULLABLE_COLUMNS_ONLY = [
   "20261124140000_b6_supplier_booking_external_route",
   // products.vat_category (Group C, doc 93 §1.2, A6).
   "20261130150000_c3_product_vat_category",
-  // orders and inquiries: ga_client_id, ga_session_id, analytics_aid, analytics_consent (analytics plan batch O2).
+  // orders and inquiries: ga_client_id, ga_session_id, analytics_aid, analytics_consent; analytics_events:
+  // ga4_attempted_at, posthog_attempted_at (analytics plan batch O2).
   "20261208120000_o2_analytics_ids",
 ];
 /**

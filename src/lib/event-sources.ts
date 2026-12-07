@@ -19,7 +19,8 @@
  *  forwarded to Meta, GA4 or PostHog (owner decision pending).
  *  - `booking_confirmed`: the business conversion, meaning "order paid".
  *    Assisted orders: `inquiryService.convertToOrder`. Instant orders:
- *    planned for the payment saga after capture, not emitted yet. The only
+ *    `analyticsService.emitBookingConfirmed`, called by the payment saga
+ *    with `payment_captured` (analytics plan O2), once per order. The only
  *    browser sender was the mocked instant checkout, so no client copy is
  *    legitimate.
  *  - `inquiry_acknowledged` … `inquiry_sla_breached`: inquiry state

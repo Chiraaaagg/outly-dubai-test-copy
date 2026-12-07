@@ -28,10 +28,11 @@ export const FORWARD_EVENTS: Readonly<Record<ForwarderName, ReadonlySet<string>>
 });
 
 /**
- * GA4 accepts Measurement Protocol events up to 72 hours old; the retry
- * sweep stops at the same age for both destinations.
+ * GA4 accepts Measurement Protocol events up to 72 hours old. The retry
+ * sweep stops at 71 hours for both destinations, so a row picked at the edge
+ * of the window is still inside GA4's limit when the request lands.
  */
-export const FORWARD_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+export const FORWARD_MAX_AGE_MS = 71 * 60 * 60 * 1000;
 
 /** GA4 event names for ours (plan section 2.2). */
 export const GA4_SERVER_EVENT: Readonly<Record<string, string>> = Object.freeze({
@@ -91,6 +92,8 @@ export interface Ga4MpPayload {
 
 export interface PosthogCapturePayload {
   api_key: string;
+  /** Deterministic per row (UUID v5 of our event id): PostHog keeps one copy of a repeated send. */
+  uuid: string;
   event: string;
   distinct_id: string;
   timestamp: string;
@@ -225,14 +228,17 @@ export function buildGa4Payload(event: ForwardEvent, ctx: ForwardContext | null)
  * `distinct_id` is the visitor's `outlyy_aid`, the id the browser SDK is
  * bootstrapped with, and `aid` is also set as a property (the join key of
  * record, plan section 2.5). No person profile is created from the server.
+ * `uuid` is computed by the caller from our event id (UUID v5), so the same
+ * row always carries the same PostHog event uuid.
  */
-export function buildPosthogPayload(event: ForwardEvent, ctx: ForwardContext | null, apiKey: string): PosthogCapturePayload | null {
+export function buildPosthogPayload(event: ForwardEvent, ctx: ForwardContext | null, apiKey: string, uuid: string): PosthogCapturePayload | null {
   if (skipReason("posthog", event, ctx) !== null || !ctx) return null;
   const aid = cleanAid(ctx.analyticsAid);
   const order = orderId(event);
-  if (!aid || !order || !apiKey) return null;
+  if (!aid || !order || !apiKey || !UUID.test(uuid)) return null;
   return {
     api_key: apiKey,
+    uuid,
     event: event.name,
     distinct_id: aid,
     timestamp: event.occurredAt.toISOString(),

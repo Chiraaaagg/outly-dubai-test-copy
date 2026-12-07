@@ -7,6 +7,7 @@ import { Errors } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
 import { requirePermission, type Actor, requireAnyPermission } from "../lib/actor";
 import { forwarders } from "../analytics/forwarders";
+import { defer } from "../lib/defer";
 import { analyticsRepo, type DateRange, type FunnelReport, type ReconciliationRow, type SourceRow, type TierRateRow } from "../repositories/analytics.repo";
 
 /**
@@ -19,9 +20,10 @@ import { analyticsRepo, type DateRange, type FunnelReport, type ReconciliationRo
  *    come from services, never from the browser.
  *  - Forwarding to GA4 / PostHog (Meta CAPI stays a stub) is a port
  *    (`analytics/forwarders`). Server rows only, each destination with its
- *    own event allow-list, behind kill switches that default off. It is
- *    fire-and-forget after the row is written; the request never waits on
- *    it, and the inquiry sweep retries unsent rows (`retryForwards`).
+ *    own event allow-list, behind kill switches that default off. It runs
+ *    through `defer()` (Next `after()`) once the row is written; the request
+ *    never waits on it, and the inquiry sweep retries released rows
+ *    (`retryForwards`).
  *    Client rows are never forwarded: the browser sends its own copies.
  *  - `report()` / `funnel()` expose the owned-SQL reports (§11.6) behind
  *    `reports.view`.
@@ -206,9 +208,9 @@ export const analyticsService = {
     }
     // Verified instant-order events stay in our table only (see UNFORWARDED_SERVER_EVENTS).
     if (UNFORWARDED_SERVER_EVENTS.has(input.name)) return;
-    void forwarders
-      .forward({ ...input, occurredAt, props, eventId, source: "server", environment: e.APP_ENV })
-      .catch((error) => log.warn("analytics.forward_failed", { name: input.name, error }));
+    // After the response, kept alive by Next `after()`; never awaited by the caller.
+    const forwardable = { ...input, occurredAt, props, eventId, source: "server" as const, environment: e.APP_ENV };
+    defer("analytics.forward", () => forwarders.forward(forwardable));
   },
 
   /**
@@ -253,9 +255,8 @@ export const analyticsService = {
         skipDuplicates: true,
       });
       if (written.count === 0) return "duplicate";
-      void forwarders
-        .forward({ name: "booking_confirmed", eventId, source: "server", environment: e.APP_ENV, occurredAt, orderId, rail: "self_serve", valueMinor, currency: order.currency })
-        .catch(() => log.warn("analytics.forward_failed", { name: "booking_confirmed" }));
+      const forwardable = { name: "booking_confirmed", eventId, source: "server" as const, environment: e.APP_ENV, occurredAt, orderId, rail: "self_serve", valueMinor, currency: order.currency };
+      defer("analytics.forward", () => forwarders.forward(forwardable));
       return "recorded";
     } catch {
       log.warn("analytics.emit_failed", { name: "booking_confirmed" });
@@ -264,15 +265,16 @@ export const analyticsService = {
   },
 
   /**
-   * Retries forwarding of server rows not yet sent, younger than 72 hours.
-   * Called by the inquiry sweep (every 5 minutes). Never throws.
+   * Retries forwarding of released server rows younger than 71 hours, inside
+   * the forwarders' time budget. Called by the inquiry sweep (every 5
+   * minutes). Never throws.
    */
-  async retryForwards(now: Date = new Date()): Promise<{ sent: number; failed: number }> {
+  async retryForwards(now: Date = new Date()): Promise<{ sent: number; failed: number; unknown: number; deferred: number }> {
     try {
       return await forwarders.retryPending(now);
     } catch {
       log.warn("analytics.forward_retry_failed", {});
-      return { sent: 0, failed: 0 };
+      return { sent: 0, failed: 0, unknown: 0, deferred: 0 };
     }
   },
 
