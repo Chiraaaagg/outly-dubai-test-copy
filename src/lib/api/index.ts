@@ -331,10 +331,18 @@ export async function startCheckout(input: {
   method: string;
   traveller: { fullName: string; phoneE164: string | null; email: string | null };
 }): Promise<{ orderReference: string; redirectUrl: string } | { refused: CheckoutRefusal }> {
-  // GA4 ids for the order row (analytics plan O2). Nulls without measurement consent or under an ad
-  // blocker; resolves within 300 ms whatever happens, so the payment never waits on GA.
+  // GA4 ids for the order row (analytics plan O2). Resolves within 300 ms whatever happens, so the
+  // payment never waits on GA; without measurement consent or under an ad blocker nothing is added.
+  return postJson("/api/checkout", { ...input, ...(await gaIdFields()) });
+}
+
+/** The GA client and session ids a request carries for O2, only those that are known. */
+async function gaIdFields(): Promise<{ gaClientId?: string; gaSessionId?: string }> {
   const ga = await getGaIds();
-  return postJson("/api/checkout", { ...input, gaClientId: ga.clientId, gaSessionId: ga.sessionId });
+  return {
+    ...(ga.clientId ? { gaClientId: ga.clientId } : {}),
+    ...(ga.sessionId ? { gaSessionId: ga.sessionId } : {}),
+  };
 }
 
 export interface PriceCheckResponse {
@@ -586,15 +594,14 @@ export interface InquiryResult {
 export async function submitInquiry(input: SubmitInquiryInput): Promise<InquiryResult> {
   if (currentScenario() === "ok") {
     const ctx = clientContext();
-    // GA4 ids for the inquiry row (analytics plan O2): nulls without consent or under an ad blocker, within 300 ms.
-    const ga = await getGaIds();
+    // GA4 ids for the inquiry row (analytics plan O2): none without consent or under an ad blocker, within 300 ms.
+    const ga = await gaIdFields();
     return postJson<InquiryResult>("/api/inquiries", {
       ...input,
       attribution: ctx.attribution,
       sessionId: ctx.sessionId,
       anonId: ctx.anonId,
-      gaClientId: ga.clientId,
-      gaSessionId: ga.sessionId,
+      ...ga,
     });
   }
   return mockCall(
