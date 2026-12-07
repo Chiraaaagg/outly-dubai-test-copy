@@ -287,7 +287,8 @@ describe.skipIf(!dbEnabled || excludedHere)("W1: reporting schema and warehouse_
     // No functions, types or sequences of its own either.
     const [{ n }] = await prisma.$queryRawUnsafe<Array<{ n: bigint }>>(
       `SELECT (SELECT count(*) FROM pg_proc WHERE pronamespace = 'reporting'::regnamespace)
-            + (SELECT count(*) FROM pg_type WHERE typnamespace = 'reporting'::regnamespace AND typtype <> 'c') AS n`,
+            -- Each view brings its own row type and that type's array type; any other type would be a stray object.
+            + (SELECT count(*) FROM pg_type WHERE typnamespace = 'reporting'::regnamespace AND typrelid = 0 AND typcategory <> 'A') AS n`,
     );
     expect(Number(n)).toBe(0);
   });
@@ -296,9 +297,9 @@ describe.skipIf(!dbEnabled || excludedHere)("W1: reporting schema and warehouse_
     const [r] = await prisma.$queryRawUnsafe<
       Array<{ login: boolean; sup: boolean; bypass: boolean; createrole: boolean; createdb: boolean; repl: boolean; conn: number; pw: boolean; config: string[] | null }>
     >(
-      `SELECT rolcanlogin AS login, rolsuper AS sup, rolbypassrls AS bypass, rolcreaterole AS createrole, rolcreatedb AS createdb,
-              rolreplication AS repl, rolconnlimit AS conn, (rolpassword IS NOT NULL) AS pw, rolconfig AS config
-       FROM pg_authid WHERE rolname = $1`,
+      `SELECT r.rolcanlogin AS login, r.rolsuper AS sup, r.rolbypassrls AS bypass, r.rolcreaterole AS createrole, r.rolcreatedb AS createdb,
+              r.rolreplication AS repl, r.rolconnlimit AS conn, (a.rolpassword IS NOT NULL) AS pw, r.rolconfig AS config
+       FROM pg_roles r JOIN pg_authid a ON a.oid = r.oid WHERE r.rolname = $1`,
       ROLE,
     );
     expect(r).toMatchObject({ login: false, sup: false, bypass: false, createrole: false, createdb: false, repl: false, conn: 2, pw: false });
