@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * All ids below are synthetic.
  */
 
-const posthogLib = vi.hoisted(() => ({ init: vi.fn(), register: vi.fn() }));
+const posthogLib = vi.hoisted(() => ({ init: vi.fn(), register: vi.fn(), get_property: vi.fn(), get_distinct_id: vi.fn() }));
 vi.mock("posthog-js", () => ({ default: posthogLib }));
 
 const consent = await import("@/lib/consent");
@@ -142,7 +142,8 @@ function fakePosthog() {
     opt_in_capturing: record("opt_in_capturing"),
     set_config: record("set_config"),
     has_opted_out_capturing: () => false,
-    get_property: () => undefined,
+    get_property: () => undefined as unknown,
+    get_distinct_id: () => "anonymous" as string,
   };
   return { fake, calls, of: (m: string) => calls.filter((c) => c.method === m).map((c) => c.args) };
 }
@@ -547,6 +548,19 @@ describe("account id for GA4 and PostHog (D4)", () => {
     await identity.syncAnalyticsIdentity(fetchReturning("someone@example.com"));
     expect(gtagCalls().filter((c) => c[0] === "set")).toEqual([]);
     expect(local.getItem("outlyy_uid")).toBeNull();
+  });
+
+  it("identify resets an earlier account still in PostHog's storage before switching to the new one", () => {
+    grant();
+    const { fake, calls } = fakePosthog();
+    const stored: Record<string, unknown> = { $user_state: "identified", aid: AID };
+    fake.get_property = (k: string) => stored[k];
+    fake.get_distinct_id = () => OTHER_ACCOUNT_ID;
+    ph.setPosthogForTests(fake as never);
+    ph.posthogIdentify(ACCOUNT_ID);
+    expect(calls.map((c) => c.method)).toEqual(["reset", "register", "identify"]);
+    expect(calls[0].args).toEqual([{ bootstrap: { distinctID: AID } }]);
+    expect(calls[2].args).toEqual([ACCOUNT_ID]);
   });
 
   it("an identify asked for before PostHog has loaded is applied right after init", async () => {

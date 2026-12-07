@@ -322,6 +322,13 @@ export function posthogIdentify(customerId: string): void {
   }
   if (identifiedAs === id) return;
   try {
+    // PostHog's storage may still hold an earlier account from this device (a reset asked for before the
+    // library loaded is a no-op). Reset to the anonymous id first, so the new account is never merged into it.
+    if (identifiedAs === null && instance.get_property("$user_state") === "identified" && instance.get_distinct_id() !== id) {
+      const aid = instance.get_property("aid");
+      instance.reset(typeof aid === "string" && aid ? { bootstrap: { distinctID: aid } } : undefined);
+      if (typeof aid === "string" && aid) instance.register({ aid });
+    }
     instance.identify(id);
     identifiedAs = id;
   } catch {
