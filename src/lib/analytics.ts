@@ -637,6 +637,8 @@ export function parseAuthEvent(raw: string | undefined): { name: "login" | "sign
 
 export function consumeAuthEvent(): void {
   if (typeof document === "undefined") return;
+  // On an unmeasured page nothing could be sent: leave the cookie for the next measured page (it expires in 2 minutes).
+  if (onUnmeasuredPage()) return;
   try {
     const raw = readCookie(AUTH_EVENT_COOKIE);
     if (raw === undefined) return;

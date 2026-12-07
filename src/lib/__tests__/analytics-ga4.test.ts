@@ -22,10 +22,10 @@ const ctx = { pagePath: "/activities/desert-safari" };
 
 describe("toGa4Event", () => {
   it("activity_viewed becomes view_item with an item, value and currency", () => {
-    const e = toGa4Event("activity_viewed", { activity_slug: "desert-safari", activity_category: "tours", tier: "premium", price: 250, currency: "INR", page_type: "adp" }, ctx);
+    const e = toGa4Event("activity_viewed", { activity_slug: "desert-safari", activity_category: "tours", tier: "A", price: 250, currency: "INR", page_type: "adp" }, ctx);
     expect(e).toEqual({
       name: "view_item",
-      params: { items: [{ item_id: "desert-safari", item_category: "tours", item_variant: "premium", price: 250 }], value: 250, currency: "INR", page_type: "adp" },
+      params: { items: [{ item_id: "desert-safari", item_category: "tours", item_variant: "A", price: 250 }], value: 250, currency: "INR", page_type: "adp" },
     });
   });
 
@@ -81,6 +81,16 @@ describe("toGa4Event", () => {
     expect(coded?.params).toEqual({ field: "phone", error_code: "invalid_phone" });
   });
 
+  it("error codes pass only in snake_case form", () => {
+    expect(toGa4Event("error_shown", { failure_reason: "OUT-12345674", page_type: "route_error" }, ctx)?.params).not.toHaveProperty("error_code");
+    expect(toGa4Event("payment_failed", { failure_reason: "card_declined" }, ctx)?.params).toMatchObject({ error_code: "card_declined" });
+  });
+
+  it("long digit runs (phone numbers, references) are dropped from search terms", () => {
+    expect(toGa4Event("search_submitted", { filters: "ref 1234567" }, ctx)?.params).not.toHaveProperty("search_term");
+    expect(toGa4Event("search_submitted", { filters: "2 day tour" }, ctx)?.params).toMatchObject({ search_term: "2 day tour" });
+  });
+
   it("e-mail-like strings are dropped even on allowed keys", () => {
     expect(toGa4Event("search_submitted", { filters: "me@example.com" }, ctx)?.params).not.toHaveProperty("search_term");
     expect(toGa4Event("search_submitted", { filters: "desert safari" }, ctx)?.params).toMatchObject({ search_term: "desert safari" });
@@ -101,6 +111,7 @@ describe("scrubUrl", () => {
     ["https://outlyy.com/t#Zk3n0bq8Xr2s9", "https://outlyy.com/t"],
     ["https://outlyy.com/search?q=desert&category=tours&sort=price", "https://outlyy.com/search?q=desert&category=tours&sort=price"],
     ["https://outlyy.com/?utm_content=jane%40example.com", "https://outlyy.com/"],
+    ["https://outlyy.com/search?q=1234567&category=tours", "https://outlyy.com/search?category=tours"],
   ])("%s", (input, expected) => {
     expect(scrubUrl(input)).toBe(expected);
   });
@@ -290,6 +301,14 @@ describe("track() GA4 bridge", () => {
     expect(cookies[analytics.AUTH_EVENT_COOKIE]).toBeUndefined();
     expect(gtag).toHaveBeenCalledTimes(1);
     expect(gtag).toHaveBeenCalledWith("event", "sign_up", expect.objectContaining({ method: "google" }));
+  });
+
+  it("on an unmeasured page the cookie is kept for the next measured page", () => {
+    at("/manage-booking");
+    cookies[analytics.AUTH_EVENT_COOKIE] = "login.google";
+    analytics.consumeAuthEvent();
+    expect(cookies[analytics.AUTH_EVENT_COOKIE]).toBe("login.google");
+    expect(gtag).not.toHaveBeenCalled();
   });
 
   it("an unknown cookie value is deleted and sends nothing", () => {

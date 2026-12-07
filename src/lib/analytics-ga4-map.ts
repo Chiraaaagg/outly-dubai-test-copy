@@ -39,12 +39,29 @@ const MAX_STRING = 100;
 const EMAIL_LIKE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 /** Error codes and other machine values: no spaces, short. Anything else is treated as free text. */
 const CODE_LIKE = /^[A-Za-z0-9_.:-]{1,60}$/;
+/**
+ * Error codes: snake_case words (`card_declined`, `PAYMENT_DECLINED`), no hyphens and no long digit runs, so a
+ * thrown message that is a reference (`OUT-12345674`) never passes.
+ */
+const ERROR_CODE = /^[A-Za-z][A-Za-z0-9_]{1,59}$/;
+/** Six or more digits in a row: a phone number, a reference or a card fragment typed into a free field. */
+const LONG_DIGITS = /\d{6,}/;
 
 function str(v: unknown): string | undefined {
   if (typeof v !== "string") return undefined;
   const t = v.trim();
   if (!t || EMAIL_LIKE.test(t)) return undefined;
   return t.slice(0, MAX_STRING);
+}
+
+/** What a visitor typed (search box): `str` plus no long digit runs. */
+function typed(v: unknown): string | undefined {
+  const t = str(v);
+  return t && !LONG_DIGITS.test(t) ? t : undefined;
+}
+
+function errorCode(v: unknown): string | undefined {
+  return typeof v === "string" && ERROR_CODE.test(v) && !LONG_DIGITS.test(v) ? v : undefined;
 }
 
 function code(v: unknown): string | undefined {
@@ -104,7 +121,7 @@ function genericParams(props: EventProps): Record<string, Ga4Value | Ga4Item[] |
     item_count: num(props.item_count),
     guest_count: num(props.guest_count),
     field: code(props.field),
-    error_code: code(props.failure_reason),
+    error_code: errorCode(props.failure_reason),
     payment_type: code(props.payment_method),
     inquiry_source: code(props.inquiry_source),
     ...money(props),
@@ -137,10 +154,10 @@ export function toGa4Event(name: AnalyticsEvent, props: EventProps, ctx: Ga4MapC
       };
 
     case "search_submitted":
-      return { name: "search", params: compact({ search_term: str(props.filters), result_count: num(props.result_count), page_type: str(props.page_type) }) };
+      return { name: "search", params: compact({ search_term: typed(props.filters), result_count: num(props.result_count), page_type: str(props.page_type) }) };
 
     case "search_suggestion_selected":
-      return { name: "search_suggestion_selected", params: compact({ search_term: str(props.filters), position: num(props.position) }) };
+      return { name: "search_suggestion_selected", params: compact({ search_term: typed(props.filters), position: num(props.position) }) };
 
     case "filter_applied":
       return { name: "filter_applied", params: compact({ filter_label: str(props.filters), page_type: str(props.page_type) }) };
@@ -164,7 +181,7 @@ export function toGa4Event(name: AnalyticsEvent, props: EventProps, ctx: Ga4MapC
       return { name: "add_payment_info", params: compact({ payment_type: code(props.payment_method), ...money(props) }) };
 
     case "payment_failed":
-      return { name: "payment_failed", params: compact({ payment_type: code(props.payment_method), error_code: code(props.failure_reason) }) };
+      return { name: "payment_failed", params: compact({ payment_type: code(props.payment_method), error_code: errorCode(props.failure_reason) }) };
 
     case "inquiry_submitted":
       return {

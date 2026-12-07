@@ -33,6 +33,8 @@ export const ALLOWED_QUERY_PARAMS: ReadonlySet<string> = new Set([
 
 const MAX_VALUE_LENGTH = 100;
 const EMAIL_LIKE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
+/** Six or more digits in a row (a phone number or reference typed into search). */
+const LONG_DIGITS = /\d{6,}/;
 
 /**
  * The URL with only allow-listed query parameters, no fragment, and no
@@ -54,6 +56,7 @@ export function scrubUrl(href: string | null | undefined): string | undefined {
   for (const [key, value] of url.searchParams) {
     if (!ALLOWED_QUERY_PARAMS.has(key)) continue;
     if (EMAIL_LIKE.test(value)) continue;
+    if (key === "q" && LONG_DIGITS.test(value)) continue;
     kept.append(key, value.slice(0, MAX_VALUE_LENGTH));
   }
   const query = kept.toString();
