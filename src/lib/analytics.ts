@@ -663,7 +663,8 @@ export function consumeAuthEvent(): void {
  * (`/admin`) and does nothing when the tag is not on the page.
  * ------------------------------------------------------------------------ */
 
-const GA_DEBUG_FLAG = "outlyy_ga_debug";
+/** localStorage flag (not a cookie): set to "1" in the browser console to see bridge events in GA4 DebugView. */
+const GA_DEBUG_FLAG = "outlyyGaDebug";
 
 function gaDebug(): boolean {
   try {
