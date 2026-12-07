@@ -2408,6 +2408,8 @@ model AnalyticsEvent {
   @@index([name, occurredAt(sort: Desc)], map: "analytics_events_name_idx")
   @@index([sessionId], map: "analytics_events_session_idx")
   @@index([inquiryId], map: "analytics_events_inquiry_idx")
+  // Nightly warehouse sync: day ranges paged by (occurred_at, id).
+  @@index([occurredAt, id], map: "analytics_events_occurred_idx")
   @@map("analytics_events")
 }
 

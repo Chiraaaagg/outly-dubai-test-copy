@@ -85,3 +85,12 @@ role through the Supabase session pooler and loads BigQuery.
   does not list) and the sync's column map in `analytics-warehouse`.
 - The migration creates the role `NOLOGIN` without a password. Enabling login
   is an owner action in the Supabase SQL editor, never a migration.
+- The role's read-only and timeout defaults are conveniences a session can
+  change with `SET`; the boundary is its privileges (USAGE on `reporting`,
+  SELECT on the views, no role memberships).
+- After deploying to the hosted project, run `prisma/checks/w1_reporting_check.sql`
+  in the Supabase SQL editor (read-only; it prints `W1 reporting check: OK`
+  or lists every problem). It covers what the scratch-database test cannot:
+  Supabase's own roles, extension grants and default privileges.
+- `20261208120100_analytics_events_occurred_idx` adds the index the sync's
+  day-range reads use.

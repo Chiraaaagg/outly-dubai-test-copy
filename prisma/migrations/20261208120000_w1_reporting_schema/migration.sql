@@ -5,7 +5,10 @@
 -- What this creates
 --   * Role `warehouse_reader`: NOLOGIN, no password, not a superuser, no
 --     BYPASSRLS, CREATEDB, CREATEROLE or REPLICATION, at most 2 connections,
---     and read-only sessions with a statement timeout once login is enabled.
+--     with read-only sessions and a statement timeout as role defaults once
+--     login is enabled. Those defaults are conveniences, not a control: a
+--     session can change them with SET. What limits the role is its
+--     privileges: USAGE on `reporting` and SELECT on its views, nothing else.
 --     The owner enables login and sets the password out of band (plan
 --     section 5.1 step 9), never in a migration:
 --       ALTER ROLE warehouse_reader LOGIN PASSWORD '<generated>';
@@ -22,7 +25,9 @@
 --
 -- What the views never select (plan section 2.6, owner decision D7):
 --   names, emails, phones, hotels, pickup zones, dietary notes, special
---   requests and any other free text; order and inquiry references; ip_hash
+--   requests and any other free text, including the order lines' title and
+--   variant snapshots (agent-editable on assisted quotes, review R14: the line
+--   title comes from the catalogue instead, as in the CRM sync); order and inquiry references; ip_hash
 --   and user_agent; supplier net rates and margins (net_cost_aed,
 --   indicative_net_cost_aed, confirmed_net_cost_aed, margin_snapshot);
 --   tokens, idempotency keys, agent ids, guest ids, WhatsApp conversation ids;
@@ -30,8 +35,9 @@
 --   not" as booleans). `analytics_events.props` and `inquiries.attribution`
 --   are exported through key allow-lists, never whole, and free-text values
 --   are dropped (a string value is kept only when it is code-shaped:
---   ^[A-Za-z0-9_.:/+-]{1,64}$, so an error message or typed search never
---   passes). src/server/__tests__/reporting-schema.test.ts pins every view's
+--   ^[A-Za-z0-9_.:/-]{1,64}$, so an error message, typed search or phone
+--   number with its + never passes; campaign keys of orders and inquiries go
+--   through the same check). src/server/__tests__/reporting-schema.test.ts pins every view's
 --   exact column list and fails on any other column.
 --
 -- Money columns keep the source tables' minor units (paise for INR, fils
@@ -62,6 +68,8 @@
 -- Rollback (owner action, only if asked):
 --   DROP SCHEMA reporting CASCADE;
 --   DROP ROLE warehouse_reader;    -- after the warehouse workflows are disabled
+--   To apply this migration again later, also mark it rolled back:
+--   npx prisma migrate resolve --rolled-back 20261208120000_w1_reporting_schema
 -- Quicker stop without dropping anything: ALTER ROLE warehouse_reader NOLOGIN.
 
 SET LOCAL lock_timeout = '5s';
@@ -117,13 +125,13 @@ SELECT
   o.cancelled_at,
   o.completed_at,
   o.updated_at,
-  a.first_source,
-  a.first_medium,
-  a.first_campaign,
+  CASE WHEN a.first_source ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN a.first_source END AS first_source,
+  CASE WHEN a.first_medium ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN a.first_medium END AS first_medium,
+  CASE WHEN a.first_campaign ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN a.first_campaign END AS first_campaign,
   a.first_touch_at,
-  a.last_source,
-  a.last_medium,
-  a.last_campaign,
+  CASE WHEN a.last_source ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN a.last_source END AS last_source,
+  CASE WHEN a.last_medium ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN a.last_medium END AS last_medium,
+  CASE WHEN a.last_campaign ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN a.last_campaign END AS last_campaign,
   a.last_touch_at,
   coalesce(a.gclid IS NOT NULL, false)  AS has_gclid,
   coalesce(a.fbclid IS NOT NULL, false) AS has_fbclid
@@ -136,18 +144,19 @@ SELECT
   i.order_id,
   i.product_id,
   i.combo_id,
-  i.variant_code,
-  i.title_snapshot                      AS title,
-  i.slug_snapshot                       AS slug,
+  CASE WHEN i.variant_code ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN i.variant_code END AS variant_code,
+  -- Line names from the catalogue, never the snapshot (review R14).
+  coalesce(p.title, c.name)             AS title,
+  coalesce(p.slug, c.slug)              AS slug,
   i.tier_snapshot::text                 AS tier,
-  i.kind_snapshot                       AS kind,
-  i.variant_name_snapshot               AS variant_name,
+  CASE WHEN i.kind_snapshot ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN i.kind_snapshot END AS kind,
   i.confirmation_snapshot::text         AS confirmation,
   i.fulfilment_mode_snapshot::text      AS fulfilment_mode,
-  i.fulfilment_origin,
+  CASE WHEN i.fulfilment_origin ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN i.fulfilment_origin END AS fulfilment_origin,
   i.duration_minutes_snapshot           AS duration_minutes,
   i.service_date,
-  i.timeslot,
+  -- Only a time or time range ("09:30", "9:00-11:00"); anything typed is dropped.
+  CASE WHEN i.timeslot ~ '^[0-9]{1,2}:[0-9]{2}( ?- ?[0-9]{1,2}:[0-9]{2})?$' THEN i.timeslot END AS timeslot,
   i.status::text                        AS status,
   i.unit_inr,
   i.unit_aed,
@@ -157,20 +166,22 @@ SELECT
   i.charged_amount_minor,
   i.discount_alloc_minor,
   i.tax_alloc_minor
-FROM public.order_items i;
+FROM public.order_items i
+LEFT JOIN public.products p ON p.id = i.product_id
+LEFT JOIN public.combos c ON c.id = i.combo_id;
 
 CREATE OR REPLACE VIEW reporting.inquiries AS
 SELECT
   q.id                                  AS inquiry_id,
   q.status::text                        AS status,
   q.source::text                        AS source,
-  CASE WHEN q.channel_preference ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.channel_preference END AS channel_preference,
+  CASE WHEN q.channel_preference ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.channel_preference END AS channel_preference,
   CASE WHEN q.country_code ~ '^[A-Za-z0-9+]{1,8}$' THEN q.country_code END AS country_code,
   q.whatsapp_consent,
   q.travel_date_from,
   q.travel_date_to,
   q.dates_flexible,
-  CASE WHEN q.budget_band ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.budget_band END AS budget_band,
+  CASE WHEN q.budget_band ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.budget_band END AS budget_band,
   q.currency::text                      AS currency,
   q.indicative_total_inr,
   q.indicative_total_aed,
@@ -184,7 +195,7 @@ SELECT
   q.followup_stage,
   q.ack_sent_at,
   q.converted_order_id,
-  CASE WHEN q.lost_reason ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.lost_reason END AS lost_reason,
+  CASE WHEN q.lost_reason ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.lost_reason END AS lost_reason,
   q.lost_at,
   q.session_id,
   q.anon_id,
@@ -192,12 +203,12 @@ SELECT
   q.created_at,
   q.updated_at,
   -- Campaign keys from the attribution snapshot (key allow-list, code-shaped values only).
-  CASE WHEN jsonb_typeof(q.attribution -> 'first_source') = 'string' AND q.attribution ->> 'first_source' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.attribution ->> 'first_source' END AS first_source,
-  CASE WHEN jsonb_typeof(q.attribution -> 'first_medium') = 'string' AND q.attribution ->> 'first_medium' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.attribution ->> 'first_medium' END AS first_medium,
-  CASE WHEN jsonb_typeof(q.attribution -> 'first_campaign') = 'string' AND q.attribution ->> 'first_campaign' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.attribution ->> 'first_campaign' END AS first_campaign,
-  CASE WHEN jsonb_typeof(q.attribution -> 'last_source') = 'string' AND q.attribution ->> 'last_source' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.attribution ->> 'last_source' END AS last_source,
-  CASE WHEN jsonb_typeof(q.attribution -> 'last_medium') = 'string' AND q.attribution ->> 'last_medium' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.attribution ->> 'last_medium' END AS last_medium,
-  CASE WHEN jsonb_typeof(q.attribution -> 'last_campaign') = 'string' AND q.attribution ->> 'last_campaign' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN q.attribution ->> 'last_campaign' END AS last_campaign,
+  CASE WHEN jsonb_typeof(q.attribution -> 'first_source') = 'string' AND q.attribution ->> 'first_source' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.attribution ->> 'first_source' END AS first_source,
+  CASE WHEN jsonb_typeof(q.attribution -> 'first_medium') = 'string' AND q.attribution ->> 'first_medium' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.attribution ->> 'first_medium' END AS first_medium,
+  CASE WHEN jsonb_typeof(q.attribution -> 'first_campaign') = 'string' AND q.attribution ->> 'first_campaign' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.attribution ->> 'first_campaign' END AS first_campaign,
+  CASE WHEN jsonb_typeof(q.attribution -> 'last_source') = 'string' AND q.attribution ->> 'last_source' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.attribution ->> 'last_source' END AS last_source,
+  CASE WHEN jsonb_typeof(q.attribution -> 'last_medium') = 'string' AND q.attribution ->> 'last_medium' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.attribution ->> 'last_medium' END AS last_medium,
+  CASE WHEN jsonb_typeof(q.attribution -> 'last_campaign') = 'string' AND q.attribution ->> 'last_campaign' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN q.attribution ->> 'last_campaign' END AS last_campaign,
   coalesce(jsonb_typeof(q.attribution -> 'gclid') = 'string', false)  AS has_gclid,
   coalesce(jsonb_typeof(q.attribution -> 'fbclid') = 'string', false) AS has_fbclid
 FROM public.inquiries q;
@@ -228,27 +239,27 @@ SELECT
   -- out on purpose: booking_reference, inquiry_reference, landing_page (a URL),
   -- filters (typed search text), pax_breakdown, selected_time, coupon.
   jsonb_strip_nulls(jsonb_build_object(
-    'activity_id',       CASE WHEN jsonb_typeof(e.props -> 'activity_id') = 'string' AND e.props ->> 'activity_id' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'activity_id' END,
-    'activity_slug',     CASE WHEN jsonb_typeof(e.props -> 'activity_slug') = 'string' AND e.props ->> 'activity_slug' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'activity_slug' END,
-    'activity_category', CASE WHEN jsonb_typeof(e.props -> 'activity_category') = 'string' AND e.props ->> 'activity_category' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'activity_category' END,
-    'tier',              CASE WHEN jsonb_typeof(e.props -> 'tier') = 'string' AND e.props ->> 'tier' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'tier' END,
-    'combo_slug',        CASE WHEN jsonb_typeof(e.props -> 'combo_slug') = 'string' AND e.props ->> 'combo_slug' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'combo_slug' END,
-    'page_type',         CASE WHEN jsonb_typeof(e.props -> 'page_type') = 'string' AND e.props ->> 'page_type' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'page_type' END,
-    'user_segment',      CASE WHEN jsonb_typeof(e.props -> 'user_segment') = 'string' AND e.props ->> 'user_segment' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'user_segment' END,
-    'device_type',       CASE WHEN jsonb_typeof(e.props -> 'device_type') = 'string' AND e.props ->> 'device_type' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'device_type' END,
-    'traffic_source',    CASE WHEN jsonb_typeof(e.props -> 'traffic_source') = 'string' AND e.props ->> 'traffic_source' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'traffic_source' END,
-    'selected_date',     CASE WHEN jsonb_typeof(e.props -> 'selected_date') = 'string' AND e.props ->> 'selected_date' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'selected_date' END,
-    'currency',          CASE WHEN jsonb_typeof(e.props -> 'currency') = 'string' AND e.props ->> 'currency' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'currency' END,
-    'payment_method',    CASE WHEN jsonb_typeof(e.props -> 'payment_method') = 'string' AND e.props ->> 'payment_method' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'payment_method' END,
-    'booking_status',    CASE WHEN jsonb_typeof(e.props -> 'booking_status') = 'string' AND e.props ->> 'booking_status' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'booking_status' END,
-    'inquiry_source',    CASE WHEN jsonb_typeof(e.props -> 'inquiry_source') = 'string' AND e.props ->> 'inquiry_source' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'inquiry_source' END,
-    'fulfilment_mode',   CASE WHEN jsonb_typeof(e.props -> 'fulfilment_mode') = 'string' AND e.props ->> 'fulfilment_mode' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'fulfilment_mode' END,
-    'rail',              CASE WHEN jsonb_typeof(e.props -> 'rail') = 'string' AND e.props ->> 'rail' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'rail' END,
-    'whatsapp_context',  CASE WHEN jsonb_typeof(e.props -> 'whatsapp_context') = 'string' AND e.props ->> 'whatsapp_context' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'whatsapp_context' END,
-    'sort',              CASE WHEN jsonb_typeof(e.props -> 'sort') = 'string' AND e.props ->> 'sort' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'sort' END,
-    'failure_reason',    CASE WHEN jsonb_typeof(e.props -> 'failure_reason') = 'string' AND e.props ->> 'failure_reason' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'failure_reason' END,
-    'field',             CASE WHEN jsonb_typeof(e.props -> 'field') = 'string' AND e.props ->> 'field' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'field' END,
-    'method',            CASE WHEN jsonb_typeof(e.props -> 'method') = 'string' AND e.props ->> 'method' ~ '^[A-Za-z0-9_.:/+-]{1,64}$' THEN e.props -> 'method' END,
+    'activity_id',       CASE WHEN jsonb_typeof(e.props -> 'activity_id') = 'string' AND e.props ->> 'activity_id' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'activity_id' END,
+    'activity_slug',     CASE WHEN jsonb_typeof(e.props -> 'activity_slug') = 'string' AND e.props ->> 'activity_slug' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'activity_slug' END,
+    'activity_category', CASE WHEN jsonb_typeof(e.props -> 'activity_category') = 'string' AND e.props ->> 'activity_category' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'activity_category' END,
+    'tier',              CASE WHEN jsonb_typeof(e.props -> 'tier') = 'string' AND e.props ->> 'tier' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'tier' END,
+    'combo_slug',        CASE WHEN jsonb_typeof(e.props -> 'combo_slug') = 'string' AND e.props ->> 'combo_slug' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'combo_slug' END,
+    'page_type',         CASE WHEN jsonb_typeof(e.props -> 'page_type') = 'string' AND e.props ->> 'page_type' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'page_type' END,
+    'user_segment',      CASE WHEN jsonb_typeof(e.props -> 'user_segment') = 'string' AND e.props ->> 'user_segment' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'user_segment' END,
+    'device_type',       CASE WHEN jsonb_typeof(e.props -> 'device_type') = 'string' AND e.props ->> 'device_type' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'device_type' END,
+    'traffic_source',    CASE WHEN jsonb_typeof(e.props -> 'traffic_source') = 'string' AND e.props ->> 'traffic_source' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'traffic_source' END,
+    'selected_date',     CASE WHEN jsonb_typeof(e.props -> 'selected_date') = 'string' AND e.props ->> 'selected_date' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'selected_date' END,
+    'currency',          CASE WHEN jsonb_typeof(e.props -> 'currency') = 'string' AND e.props ->> 'currency' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'currency' END,
+    'payment_method',    CASE WHEN jsonb_typeof(e.props -> 'payment_method') = 'string' AND e.props ->> 'payment_method' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'payment_method' END,
+    'booking_status',    CASE WHEN jsonb_typeof(e.props -> 'booking_status') = 'string' AND e.props ->> 'booking_status' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'booking_status' END,
+    'inquiry_source',    CASE WHEN jsonb_typeof(e.props -> 'inquiry_source') = 'string' AND e.props ->> 'inquiry_source' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'inquiry_source' END,
+    'fulfilment_mode',   CASE WHEN jsonb_typeof(e.props -> 'fulfilment_mode') = 'string' AND e.props ->> 'fulfilment_mode' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'fulfilment_mode' END,
+    'rail',              CASE WHEN jsonb_typeof(e.props -> 'rail') = 'string' AND e.props ->> 'rail' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'rail' END,
+    'whatsapp_context',  CASE WHEN jsonb_typeof(e.props -> 'whatsapp_context') = 'string' AND e.props ->> 'whatsapp_context' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'whatsapp_context' END,
+    'sort',              CASE WHEN jsonb_typeof(e.props -> 'sort') = 'string' AND e.props ->> 'sort' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'sort' END,
+    'failure_reason',    CASE WHEN jsonb_typeof(e.props -> 'failure_reason') = 'string' AND e.props ->> 'failure_reason' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'failure_reason' END,
+    'field',             CASE WHEN jsonb_typeof(e.props -> 'field') = 'string' AND e.props ->> 'field' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'field' END,
+    'method',            CASE WHEN jsonb_typeof(e.props -> 'method') = 'string' AND e.props ->> 'method' ~ '^[A-Za-z0-9_.:/-]{1,64}$' THEN e.props -> 'method' END,
     'guest_count',       CASE WHEN jsonb_typeof(e.props -> 'guest_count') = 'number' THEN e.props -> 'guest_count' END,
     'price',             CASE WHEN jsonb_typeof(e.props -> 'price') = 'number' THEN e.props -> 'price' END,
     'value',             CASE WHEN jsonb_typeof(e.props -> 'value') = 'number' THEN e.props -> 'value' END,

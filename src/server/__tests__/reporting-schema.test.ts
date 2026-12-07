@@ -132,7 +132,6 @@ const VIEWS: Record<string, string[]> = {
     "slug",
     "tier",
     "kind",
-    "variant_name",
     "confirmation",
     "fulfilment_mode",
     "fulfilment_origin",
@@ -191,8 +190,8 @@ const VIEWS: Record<string, string[]> = {
  * owner decision D7), as a second net under the exact lists above.
  */
 const FORBIDDEN = /(^|_)(name|email|phone|hotel|pickup_zone|dietary|special|note|notes|reference|ip|ip_hash|user_agent|net_cost|margin|token|secret|password|idempotency|guest_id|agent_id|fbc|fbp|gclid|fbclid|attribution|spam|pax|addons|wa_conversation)($|_)/;
-/** Allowed despite matching FORBIDDEN: booleans that only say whether a click id was present, and catalogue text. */
-const FORBIDDEN_EXCEPTIONS = new Set(["has_gclid", "has_fbclid", "variant_name", "name"]);
+/** Allowed despite matching FORBIDDEN: booleans that only say whether a click id was present, and the event name. */
+const FORBIDDEN_EXCEPTIONS = new Set(["has_gclid", "has_fbclid", "name"]);
 
 /** `props` keys the analytics_events view may pass (the migration's allow-list). */
 const PROPS_KEYS = [
@@ -291,6 +290,20 @@ describe.skipIf(!dbEnabled || excludedHere)("W1: reporting schema and warehouse_
             + (SELECT count(*) FROM pg_type WHERE typnamespace = 'reporting'::regnamespace AND typrelid = 0 AND typcategory <> 'A') AS n`,
     );
     expect(Number(n)).toBe(0);
+  });
+
+  it("order lines never read the agent-editable snapshots; free-text columns only pass code- or time-shaped values", async () => {
+    const [{ items, orders }] = await prisma.$queryRawUnsafe<Array<{ items: string; orders: string }>>(
+      `SELECT pg_get_viewdef('reporting.order_items'::regclass) AS items, pg_get_viewdef('reporting.orders'::regclass) AS orders`,
+    );
+    // Review R14: title_snapshot and variant_name_snapshot can hold text an agent typed (a customer's name).
+    expect(items).not.toMatch(/title_snapshot|variant_name_snapshot|slug_snapshot/);
+    expect(items).toMatch(/p\.title/);
+    expect(items).toMatch(/timeslot ~/);
+    // Campaign keys pass the code-shaped check, as on inquiries.
+    for (const k of ["first_source", "first_medium", "first_campaign", "last_source", "last_medium", "last_campaign"]) {
+      expect(orders, k).toMatch(new RegExp(`a\\.${k} ~ `));
+    }
   });
 
   it("warehouse_reader is NOLOGIN without a password or any elevated attribute, with read-only session settings", async () => {
