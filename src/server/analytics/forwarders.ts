@@ -165,10 +165,27 @@ export function posthogEventUuid(eventId: string): string {
   return uuidv5(eventId, POSTHOG_UUID_NAMESPACE);
 }
 
-function errorCode(error: unknown): string | undefined {
-  const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
-  const code = cause && typeof cause.code === "string" ? cause.code : (error as { code?: unknown } | null)?.code;
+function codeOf(e: unknown): string | undefined {
+  const code = (e as { code?: unknown } | null)?.code;
   return typeof code === "string" ? code : undefined;
+}
+
+/**
+ * The network error code behind a failed `fetch`: the cause's code, else the
+ * error's own. A cause that is an `AggregateError` (Node tries each address
+ * of a host in turn) counts as not connected only when every attempt failed
+ * with a not-connected code; then the first such code is returned.
+ */
+function errorCode(error: unknown): string | undefined {
+  const cause = (error as { cause?: unknown } | null)?.cause;
+  const attempts = (cause as { errors?: unknown } | null)?.errors;
+  if (Array.isArray(attempts) && attempts.length) {
+    const codes = attempts.map(codeOf);
+    if (codes.every((c) => c !== undefined && NOT_CONNECTED_CODES.has(c))) return codes[0];
+    // Some attempt may have connected: report a code that is not on the not-connected list.
+    return codes.find((c) => c !== undefined && !NOT_CONNECTED_CODES.has(c)) ?? "MIXED_ATTEMPTS";
+  }
+  return codeOf(cause) ?? codeOf(error);
 }
 
 /** Posts JSON and classifies the outcome. Never throws; never logs the URL (it may hold a secret). */

@@ -288,6 +288,28 @@ describe("delivery: claim, send, release (at most once)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("every address refused (an AggregateError cause): not sent, released; one attempt that got further: unknown, kept", async () => {
+    const refusedEverywhere = () =>
+      new TypeError("fetch failed (test)", {
+        cause: Object.assign(new AggregateError([Object.assign(new Error("v6 (test)"), { code: "ENETUNREACH" }), Object.assign(new Error("v4 (test)"), { code: "ECONNREFUSED" })], "all refused (test)"), { code: "ECONNREFUSED" }),
+      });
+    fetchMock.mockImplementation(async () => {
+      throw refusedEverywhere();
+    });
+    await forwarders.forward(event());
+    expect(flags()).toMatchObject({ forwardedGa4: false, forwardedPosthog: false });
+    expect(warned("analytics.forward_not_sent")).toHaveLength(2);
+
+    fetchMock.mockImplementation(async () => {
+      throw new TypeError("fetch failed (test)", {
+        cause: Object.assign(new AggregateError([Object.assign(new Error("v6 (test)"), { code: "ECONNREFUSED" }), Object.assign(new Error("v4 (test)"), { code: "ECONNRESET" })], "mixed (test)"), { code: "ECONNREFUSED" }),
+      });
+    });
+    await forwarders.forward(event());
+    expect(flags()).toMatchObject({ forwardedGa4: true, forwardedPosthog: true });
+    expect(warned("analytics.forward_unknown").map((c) => (c[1] as { code: string }).code)).toEqual(["ECONNRESET", "ECONNRESET"]);
+  });
+
   it("a reset after connecting keeps the claim too (outcome unknown)", async () => {
     fetchMock.mockImplementation(async () => {
       throw new TypeError("fetch failed (test)", { cause: Object.assign(new Error("socket (test)"), { code: "ECONNRESET" }) });

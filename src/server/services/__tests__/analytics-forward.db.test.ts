@@ -259,6 +259,8 @@ describe.skipIf(!dbEnabled)("analytics plan O2: server-side purchase forwarding"
       expect(mine(ga)).toEqual([gaOnly, want, wantLost].sort());
       const ph = await forwardRepo.pending("forwardedPosthog", ["booking_confirmed"], since, "production", 500);
       expect(mine(ph)).toEqual([want]);
+      // Leave nothing sendable behind for the blocks below.
+      await prisma.analyticsEvent.updateMany({ where: { eventId: { in: [want, wantLost, gaOnly] } }, data: { forwardedGa4: true, forwardedPosthog: true } });
     });
   });
 
@@ -339,13 +341,13 @@ describe.skipIf(!dbEnabled)("analytics plan O2: server-side purchase forwarding"
 
       failGa4 = false;
       fetchMock.mockClear();
-      await forwarders.retryPending();
+      await forwarders.retryPending(new Date(), { limit: 500 });
       expect(await row()).toMatchObject({ forwardedPosthog: true, forwardedGa4: true });
       // Rows other blocks of this suite left unsent may go too; ours exactly once, and only to GA4.
       const ours = fetchMock.mock.calls.filter((c) => String((c[1] as RequestInit).body).includes(yes));
       expect(ours.map((c) => String(c[0]).startsWith("https://www.google-analytics.com/mp/collect?"))).toEqual([true]);
       fetchMock.mockClear();
-      await forwarders.retryPending();
+      await forwarders.retryPending(new Date(), { limit: 500 });
       expect(fetchMock.mock.calls.filter((c) => String((c[1] as RequestInit).body).includes(yes))).toHaveLength(0);
     });
 
