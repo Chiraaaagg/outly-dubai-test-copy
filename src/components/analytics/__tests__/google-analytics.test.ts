@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  */
 
 const { gtagPush } = await import("@/components/analytics/google-analytics");
+const { googleTagBootstrap } = await import("@/lib/google-tag");
 
 const kind = (v: unknown) => Object.prototype.toString.call(v);
 
@@ -36,7 +37,8 @@ describe("gtagPush", () => {
     const win: { dataLayer: unknown[] } = { dataLayer: [] };
     vi.stubGlobal("window", win);
 
-    // The same function body googleTagBootstrap() writes into the head.
+    // The head snippet defines gtag() this way; keep the copy below in step with it.
+    expect(googleTagBootstrap("G-TEST")).toContain("function gtag(){dataLayer.push(arguments)}");
     const gtag = function () {
       win.dataLayer.push(arguments);
     };
