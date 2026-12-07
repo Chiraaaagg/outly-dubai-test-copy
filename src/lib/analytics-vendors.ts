@@ -44,9 +44,13 @@ export const POSTHOG_ASSETS_HOST = "https://eu-assets.i.posthog.com";
 /**
  * CSP sources (analytics plan, O3 and O4). Clarity's tag is served from
  * www.clarity.ms and loads its script from scripts.clarity.ms; recordings are
- * posted to a *.clarity.ms collector. `c.bing.com` is deliberately absent: it
- * sets Microsoft's `MUID` advertising cookie, and Clarity runs with
- * advertising consent denied. PostHog is bundled, so it needs no script
+ * posted to a *.clarity.ms collector. `c.bing.com` is deliberately not
+ * listed: it sets Microsoft's `MUID` advertising cookie, and Clarity runs with
+ * advertising consent denied. Not listing it does not block it: the
+ * storefront's img-src already allows any https: image, so an image beacon
+ * to c.bing.com would still load. The protection is Clarity honouring
+ * `ad_Storage: denied`; confirm in production that no c.bing.com request is
+ * made (analytics plan O3 verification step). PostHog is bundled, so it needs no script
  * source, only the ingestion host and the assets host that serves its remote
  * config.
  */

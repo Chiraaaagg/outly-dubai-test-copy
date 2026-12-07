@@ -94,7 +94,7 @@ export function EmptyCartView({
       {phase === "checking" ? (
         skeleton
       ) : shown ? (
-        <div ref={noticeRef} data-testid="paid-booking-notice">
+        <div ref={noticeRef} data-testid="paid-booking-notice" data-clarity-mask="true">
           <PaidBookingEmptyState notice={shown} headingAs={headingAs} />
         </div>
       ) : (

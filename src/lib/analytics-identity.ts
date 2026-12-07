@@ -12,10 +12,13 @@
  *  - Only while the signed-in hint (`outlyy_customer=1`) is present. When it
  *    is gone (signed out, session expired) the id is forgotten: stored copy
  *    deleted, GA4 `user_id` cleared, PostHog `reset()`.
- *  - The id is read once from `GET /api/auth/me` after a sign-in (or the first
- *    time a signed-in visitor grants consent) and kept in local storage
- *    (`outlyy_uid`), so later pages need no request. Withdrawing consent
- *    deletes it (`clearMeasurementStorage` in `src/lib/consent.ts`).
+ *  - The id is read from `GET /api/auth/me` once per page load (and again
+ *    after a sign-in event), never taken on trust from storage: on a shared
+ *    device the stored id may belong to the previous account, and the sign-in
+ *    event can fire before this module listens. It is kept in local storage
+ *    (`outlyy_uid`) so the previous account can be reset when it changes.
+ *    Withdrawing consent deletes it (`clearMeasurementStorage` in
+ *    `src/lib/consent.ts`).
  */
 
 import { ensureClientContext, isUnmeasuredPath } from "./analytics";
@@ -60,12 +63,15 @@ let applied: string | null = null;
 let lookup: Promise<string | null> | null = null;
 /** The lookup found no account (a stale hint): not asked again on this page load unless a sign-in happens. */
 let lookupFailed = false;
+/** The id has been checked against the server on this page load. */
+let verified = false;
 
 /** For tests. */
 export function resetIdentityForTests() {
   applied = null;
   lookup = null;
   lookupFailed = false;
+  verified = false;
 }
 
 /**
@@ -76,7 +82,10 @@ export function resetIdentityForTests() {
 export function clearAnalyticsIdentity(): void {
   if (typeof window === "undefined") return;
   storeId(null);
-  if (applied !== null) gtagPush("set", { user_id: null });
+  if (applied !== null) {
+    gtagPush("set", { user_id: null });
+    gtagPush("set", "user_properties", { customer_type: null });
+  }
   applied = null;
   posthogResetIdentity(hasConsent("measurement") ? ensureClientContext().anonId : undefined);
 }
@@ -96,7 +105,7 @@ export async function syncAnalyticsIdentity(fetchId: FetchAccountId, { refresh =
     if (applied !== null || storedId() !== null) clearAnalyticsIdentity();
     return;
   }
-  let id = refresh ? null : storedId();
+  let id = refresh || !verified ? null : (applied ?? storedId());
   if (!id) {
     if (lookupFailed && !refresh) return;
     lookup ??= fetchId()
@@ -110,7 +119,10 @@ export async function syncAnalyticsIdentity(fetchId: FetchAccountId, { refresh =
     if (!hasConsent("measurement")) return;
     lookupFailed = !id;
     if (!id) return;
-    if (applied !== null && applied !== id) clearAnalyticsIdentity();
+    verified = true;
+    // A different account than the one GA4 and PostHog last saw (this page or a stored earlier one): reset first.
+    const previous = applied ?? storedId();
+    if (previous !== null && previous !== id) clearAnalyticsIdentity();
     storeId(id);
   }
   if (applied === id) return;

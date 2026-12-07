@@ -25,9 +25,11 @@
  *    pages. URLs are scrubbed to the same allow-list as GA4.
  *  - Persistence in local storage only (no PostHog cookie).
  *
- * Every send passes `before_send`, which also re-checks measurement consent at
- * that moment, so nothing can leave after a withdrawal even if an event was
- * already queued.
+ * Every capture passes `before_send`, which re-checks measurement consent at
+ * that moment, so no event is created after a withdrawal. (`before_send` runs
+ * at capture time: an event captured, with consent, just before a withdrawal
+ * may still be in PostHog's send queue.) After a withdrawal the instance is
+ * also opted out and our own `posthogCapture` stops.
  */
 
 import type { CaptureResult, PostHog, PostHogConfig, Properties } from "posthog-js";
@@ -83,9 +85,55 @@ export function scrubAnalyticsUrl(href: unknown): string | undefined {
   }
 }
 
+/**
+ * A link target from an autocaptured element: a same-site path is cut to its
+ * measurable form (`/booking/OUT-…` becomes `/booking`, query and fragment
+ * dropped); an absolute URL goes through `scrubAnalyticsUrl`. Anything else
+ * (mailto:, tel:, javascript:, malformed) is dropped. Exported for tests.
+ */
+export function scrubHref(href: unknown): string | undefined {
+  if (typeof href !== "string") return undefined;
+  if (href.startsWith("/") && !href.startsWith("//")) return measurablePath(href.split(/[?#]/)[0]);
+  if (/^https?:\/\//i.test(href)) return scrubAnalyticsUrl(href);
+  return undefined;
+}
+
+/** Element properties that carry a link target (autocapture). */
+const HREF_PROPS = ["$elements_chain_href", "$external_click_url"];
+/** `href="…"` and `attr__href="…"` inside PostHog's serialised `$elements_chain`. */
+const CHAIN_HREF = /((?:attr__)?href)="((?:[^"\\]|\\.)*)"/g;
+
+function scrubElements(out: Properties): void {
+  for (const key of HREF_PROPS) {
+    if (key in out) {
+      const v = scrubHref(out[key]);
+      if (v === undefined) delete out[key];
+      else out[key] = v;
+    }
+  }
+  if (typeof out.$elements_chain === "string") {
+    out.$elements_chain = out.$elements_chain.replace(CHAIN_HREF, (_m, name: string, value: string) => `${name}="${scrubHref(value) ?? ""}"`);
+  }
+  if (Array.isArray(out.$elements)) {
+    out.$elements = out.$elements.map((el: unknown) => {
+      if (!el || typeof el !== "object") return el;
+      const copy = { ...(el as Record<string, unknown>) };
+      for (const k of ["attr__href", "href"]) {
+        if (k in copy) {
+          const v = scrubHref(copy[k]);
+          if (v === undefined) delete copy[k];
+          else copy[k] = v;
+        }
+      }
+      return copy;
+    });
+  }
+}
+
 function scrubProps(props: Properties | undefined): Properties | undefined {
   if (!props) return props;
   const out: Properties = { ...props };
+  scrubElements(out);
   for (const key of URL_PROPS) {
     if (key in out) {
       const v = scrubAnalyticsUrl(out[key]);

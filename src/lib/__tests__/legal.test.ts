@@ -25,8 +25,8 @@ describe("legal slugs and metadata source", () => {
       "cancellation-policy": ["Cancellation & refund policy", "22 September 2026"],
       "price-guarantee": ["How our prices work", "2 December 2026"],
       terms: ["Terms of service", "2 December 2026"],
-      privacy: ["Privacy policy", "3 December 2026"],
-      cookies: ["Cookie policy", "3 December 2026"],
+      privacy: ["Privacy policy", "8 December 2026"],
+      cookies: ["Cookie policy", "8 December 2026"],
       "data-rights": ["Your data rights & how to complain", "22 September 2026"],
       disclaimer: ["Disclaimer", "2 December 2026"],
     });
@@ -69,6 +69,9 @@ const NEW_PROCESSORS = [
   "Cloudflare, a bot check (Turnstile) on the sign-in page before we email you a code; Cloudflare sees your IP address and the browser running the check",
   // Reworded to match Consent Mode (src/lib/google-tag.ts): the tag loads denied and sends cookieless pings before consent.
   "Google, website analytics (Google Analytics 4): until you accept measurement cookies, Google gets only cookieless pings with no device identifier; after you accept, it may set its cookies",
+  // Analytics plan O3 and O4 (release O-R3): both load only after measurement consent.
+  "Microsoft, recordings and heatmaps of how our public pages are used (Microsoft Clarity), only if you accept measurement cookies; what you type and the personal details we show you are hidden from the recordings",
+  "PostHog, product analytics hosted in the EU, only if you accept measurement cookies",
 ];
 /** Processors that stay exactly as they were. */
 const KEPT_PROCESSORS = [
@@ -154,7 +157,7 @@ const ORIGINAL_MEASUREMENT_LINES = [
   "_ga, _ga_<id>, set by Google Analytics to count visits and distinguish one device from another; up to 2 years. These are Google's cookies, not ours.",
   "_clck, _clsk, set by Microsoft Clarity to recognise a returning browser and to group one visit's pages into a session; 1 year (_clck), 1 day (_clsk). These are Microsoft's cookies, not ours. Microsoft may also set a cookie called CLID on its own clarity.ms domain.",
   "ph_<project key>_posthog and other ph_ entries, kept by PostHog in your browser's storage, not as cookies: a random identifier and the current visit; until you turn measurement off or clear this site's data. This is PostHog's storage, not ours.",
-  "outlyy_uid, your account ID, kept in your browser's storage only while you are signed in, so Google Analytics and PostHog can tell your visits belong to one account; until you sign out",
+  "outlyy_uid, your account ID, kept in your browser's storage only while you are signed in, so Google Analytics and PostHog can tell your visits belong to one account; until you sign out or turn measurement off",
 ];
 
 /** Same words in the same order: separators (",", ";", ":", a full stop before the note) and spacing are all a split may drop. */

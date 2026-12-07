@@ -171,7 +171,7 @@ describe("errors are summarised and focus goes to the first invalid field", () =
   });
 
   it("contact relies on its own checks only (no browser bubbles)", () => {
-    expect(src.contact).toMatch(/<form onSubmit=\{submit\} className="mt-4 space-y-4" noValidate>/);
+    expect(src.contact).toMatch(/<form data-clarity-mask="true" onSubmit=\{submit\} className="mt-4 space-y-4" noValidate>/);
   });
 });
 
@@ -217,7 +217,7 @@ describe("inquiry form composition (B4-3)", () => {
   });
 
   it("the submit and create handlers are the ones Batch 2 pinned", () => {
-    expect(form).toContain("<form id=\"inquiry-form\" onSubmit={submit}");
+    expect(form).toContain("<form data-clarity-mask=\"true\" id=\"inquiry-form\" onSubmit={submit}");
     expect(form).toContain("await createInquiry();");
     expect(form).toContain('router.push(`/inquiry/confirmation?ref=${result.reference}`);');
     expect(form).toContain('"outlyy.lastInquiry"');

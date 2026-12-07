@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CONSENT_VERSION } from "@/lib/consent";
 
 /**
  * `POST /api/inquiries` with the inquiry service replaced (analytics plan
@@ -41,7 +42,7 @@ const goodBody = {
   anonId: AID,
 };
 
-const consent = (measurement: boolean) => `outlyy_consent=${encodeURIComponent(JSON.stringify({ v: 1, measurement, marketing: false, at: "2026-12-08T00:00:00.000Z" }))}`;
+const consent = (measurement: boolean) => `outlyy_consent=${encodeURIComponent(JSON.stringify({ v: CONSENT_VERSION, measurement, marketing: false, at: "2026-12-08T00:00:00.000Z" }))}`;
 
 async function call(body: Record<string, unknown>, cookie?: string) {
   const req = new NextRequest("http://localhost:3000/api/inquiries", {

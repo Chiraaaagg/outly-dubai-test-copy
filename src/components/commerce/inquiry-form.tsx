@@ -33,6 +33,7 @@ import type { BudgetBand, CartItem, Dietary, PaxCount } from "@/lib/types";
 import { cn, EMPTY_PAX, formatDateKey, paxLabel, paxTotal, priceIn, toDateKey } from "@/lib/utils";
 import { normalisePhone } from "@/lib/phone";
 import { transactionCurrency } from "@/lib/currency";
+import { stopClarity } from "@/lib/clarity";
 
 /**
  * INQUIRY FORM — the most important conversion surface in inquiry mode.
@@ -317,6 +318,9 @@ export function InquiryForm({
         }),
       );
       clearCart();
+      // Stop Clarity before the URL (which carries the inquiry reference) changes: its own
+      // effect would only run after the sensitive confirmation page has rendered.
+      stopClarity();
       router.push(`/inquiry/confirmation?ref=${result.reference}`);
     } catch (err) {
       const apiErr = err instanceof ApiError ? err : null;

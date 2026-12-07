@@ -115,7 +115,7 @@ function installBrowser(pathname = "/") {
     innerWidth: 1280,
     setTimeout,
     clearTimeout,
-  }) as typeof win;
+  }) as unknown as typeof win;
   vi.stubGlobal("document", doc);
   vi.stubGlobal("window", win);
 }
@@ -455,6 +455,26 @@ describe("PostHog (O4)", () => {
       expect(out.$set_once?.$initial_referrer).toBe("https://outlyy.test/search?q=desert&utm_source=google");
     });
 
+    it("cuts booking links out of autocaptured element data", () => {
+      const out = run(
+        ev("$autocapture", {
+          $elements_chain: 'a.btn:attr__href="/booking/OUT-ABCDEFGH?result=success"href="/booking/OUT-ABCDEFGH?result=success"nth-child="1";div:attr__href="https://outlyy.test/voucher/OUT-ABCDEFGH"',
+          $elements_chain_href: "/booking/OUT-ABCDEFGH",
+          $external_click_url: "mailto:someone@example.com",
+          $elements: [{ tag_name: "a", attr__href: "/booking/OUT-ABCDEFGH", href: "/booking/OUT-ABCDEFGH" }],
+        }),
+        "/cart",
+      )!;
+      const json = JSON.stringify(out);
+      for (const bad of ["OUT-ABCDEFGH", "someone", "result=success"]) expect(json).not.toContain(bad);
+      expect(out.properties.$elements_chain_href).toBe("/booking");
+      expect(out.properties.$external_click_url).toBeUndefined();
+      expect(out.properties.$elements_chain).toContain('attr__href="/booking"href="/booking"');
+      expect(out.properties.$elements_chain).toContain('attr__href="https://outlyy.test/voucher"');
+      expect(ph.scrubHref("/activities/desert-safari?date=x")).toBe("/activities/desert-safari");
+      expect(ph.scrubHref("tel:000")).toBeUndefined();
+    });
+
     it("cuts an unmeasured path in a URL or pathname property back to its bare prefix", () => {
       const out = run(ev("$pageview", { $prev_pageview_pathname: "/booking/OUT-ABCDEFGH", $referrer: "https://outlyy.test/voucher/OUT-ABCDEFGH?x=1", $pathname: "/" }), "/")!;
       expect(out.properties.$prev_pageview_pathname).toBe("/booking");
@@ -548,6 +568,7 @@ describe("account id for GA4 and PostHog (D4)", () => {
     jar.delete("outlyy_customer");
     await identity.syncAnalyticsIdentity(fetchReturning(ACCOUNT_ID));
     expect(gtagCalls()).toContainEqual(["set", { user_id: null }]);
+    expect(gtagCalls()).toContainEqual(["set", "user_properties", { customer_type: null }]);
     expect(local.getItem("outlyy_uid")).toBeNull();
     const aid = jar.get("outlyy_aid");
     expect(of("reset")).toEqual([[{ bootstrap: { distinctID: aid } }]]);
@@ -564,6 +585,22 @@ describe("account id for GA4 and PostHog (D4)", () => {
     expect(local.getItem("outlyy_uid")).toBe(OTHER_ACCOUNT_ID);
     expect(of("identify")).toEqual([[ACCOUNT_ID], [OTHER_ACCOUNT_ID]]);
     expect(gtagCalls()).toContainEqual(["set", { user_id: OTHER_ACCOUNT_ID }]);
+  });
+
+  it("a new page load never trusts the stored id: it asks the server, and resets an earlier account first", async () => {
+    grant();
+    signIn();
+    // Left by an earlier account on this device; the sign-in event fired before the listener existed.
+    local.setItem("outlyy_uid", OTHER_ACCOUNT_ID);
+    const { fake, of } = fakePosthog();
+    ph.setPosthogForTests(fake as never);
+    const fetchId = fetchReturning(ACCOUNT_ID);
+    await identity.syncAnalyticsIdentity(fetchId);
+    expect(fetchId).toHaveBeenCalledTimes(1);
+    expect(of("identify")).toEqual([[ACCOUNT_ID]]);
+    expect(gtagCalls()).not.toContainEqual(["set", { user_id: OTHER_ACCOUNT_ID }]);
+    expect(gtagCalls()).toContainEqual(["set", { user_id: ACCOUNT_ID }]);
+    expect(local.getItem("outlyy_uid")).toBe(ACCOUNT_ID);
   });
 
   it("does nothing on an unmeasured page", async () => {

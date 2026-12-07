@@ -531,7 +531,7 @@ export const legalPages: Record<string, LegalPage> = {
           {
             name: "outlyy_uid",
             purpose: "your account ID, kept in your browser's storage only while you are signed in, so Google Analytics and PostHog can tell your visits belong to one account",
-            lifetime: "until you sign out",
+            lifetime: "until you sign out or turn measurement off",
           },
         ],
         links: [{ text: "our privacy policy", href: "/privacy" }],
