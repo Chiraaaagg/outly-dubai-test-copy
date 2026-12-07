@@ -221,6 +221,8 @@ describe.skipIf(!dbEnabled)("analytics plan O2: server-side purchase forwarding"
       // PostHog has its own attempt time: none tried, so plain oldest first.
       const ph = await forwardRepo.pending("forwardedPosthog", ["booking_confirmed"], new Date(now - 71 * 3600_000), "production", 500);
       expect(ph.map((r) => r.eventId).filter((e) => [failA, failB, fresh].includes(e))).toEqual([failA, failB, fresh]);
+      // Leave nothing sendable behind for the blocks below.
+      await prisma.analyticsEvent.updateMany({ where: { eventId: { in: [failA, failB, fresh] } }, data: { forwardedGa4: true, forwardedPosthog: true } });
     });
 
     it("context: the order's snapshot and item count; an inquiry's when there is no order", async () => {
@@ -232,7 +234,7 @@ describe.skipIf(!dbEnabled)("analytics plan O2: server-side purchase forwarding"
       expect(await forwardRepo.context({ orderId: null, inquiryId: null })).toBeNull();
     });
 
-    it("pending: only sendable rows (server, production, listed, unsent, under 72 hours, consent and join key)", async () => {
+    it("pending: only sendable rows (server, production, listed, unsent, inside the window, consent and join key)", async () => {
       const h = await harness(prisma);
       const yes = await orderWith(h, CONSENTED);
       const no = await orderWith(h, { analyticsConsent: false, gaClientId: null, gaSessionId: null, analyticsAid: null });
