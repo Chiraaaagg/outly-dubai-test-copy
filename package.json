@@ -2,6 +2,9 @@
   "name": "outlyy",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "description": "OUTLYY - Dubai activities marketplace for Indian travellers",
   "scripts": {
     "dev": "next dev -p 3000",

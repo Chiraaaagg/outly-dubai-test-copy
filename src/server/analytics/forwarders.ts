@@ -38,10 +38,10 @@ import { uuidv5 } from "../lib/ids";
  *    The claim is released only when the request certainly did not deliver:
  *    a non-2xx answer, or a connection that was never made (DNS failure,
  *    connection refused, a connect or TLS handshake that failed or stalled
- *    past the 2-second connect timeout). Only that last kind, a failure
- *    inside the connect phase, is also retried at once, up to 3 attempts in
- *    all (see `postJson`): no byte of the HTTP request had been written, so a
- *    retry cannot double count. A timeout, an abort or a reset after
+ *    past the 2-second connect timeout). A failure that undici's connector
+ *    itself reported is also retried at once, up to 3 attempts in all (see
+ *    `postJson`): no byte of the HTTP request had been written, so a retry
+ *    cannot double count. A timeout, an abort or a reset after
  *    connecting may have delivered, so the claim is kept and the outcome is
  *    logged as `analytics.forward_unknown`; that row is not retried. A crash between
  *    the claim and the request also loses that send. Both are accepted:
@@ -187,19 +187,25 @@ let agent: Agent | null = null;
 /**
  * One keep-alive HTTP agent for both destinations: undici's connector with
  * the connect timeout, wrapped to remember its errors, and header and body
- * timeouts equal to the request timeout. undici never retries a POST by
- * itself; the only retry is the one in `postJson`.
+ * timeouts equal to the request timeout. HTTP/1.1 only (`allowH2: false`,
+ * on the connector and the agent): undici 8 would otherwise negotiate
+ * HTTP/2, whose stream handling the transport tests do not cover.
+ *
+ * No replay happens below `postJson`: undici's HTTP/1.1 client never retries
+ * a non-idempotent request (POST) on its own, and fetch hands it the body as
+ * a stream that cannot be replayed. The only retry is the one in `postJson`,
+ * and only for an error the connector reported.
  */
 function forwardAgent(): Agent {
   if (agent) return agent;
-  const connectBase = buildConnector({ timeout: timing.connectTimeoutMs });
+  const connectBase = buildConnector({ timeout: timing.connectTimeoutMs, allowH2: false });
   const connect: buildConnector.connector = (options, callback) =>
     connectBase(options, (...args) => {
       const [error] = args;
       if (error && typeof error === "object") connectPhaseErrors.add(error);
       callback(...args);
     });
-  agent = new Agent({ connect, headersTimeout: timing.timeoutMs, bodyTimeout: timing.timeoutMs });
+  agent = new Agent({ connect, allowH2: false, headersTimeout: timing.timeoutMs, bodyTimeout: timing.timeoutMs });
   return agent;
 }
 
@@ -272,11 +278,13 @@ function failedInConnectPhase(error: unknown): boolean {
  * Posts JSON and classifies the outcome. Never throws; never logs the URL (it
  * may hold a secret).
  *
- * Retries, at most `FORWARD_CONNECT_ATTEMPTS` attempts in all, only when an
- * attempt certainly never reached the destination: the connector reported
- * the error (DNS, TCP connect or TLS handshake failed, or the 2-second
- * connect timeout fired), or the error code says no connection was made.
- * Anything after the connection was handed over (a reset, a header or body
+ * Retries, at most `FORWARD_CONNECT_ATTEMPTS` attempts in all, only when
+ * the connector reported the error (DNS, TCP connect or TLS handshake
+ * failed, or the 2-second connect timeout fired): no byte of the request was
+ * written. An error that merely carries a not-connected code
+ * (`NOT_CONNECTED_CODES`) without passing through the connector is not
+ * retried here; it still counts as not sent, so the claim is released for
+ * the sweep. Anything after the connection was handed over (a reset, a header or body
  * timeout, the request timeout, any answer at all) ends the send at once, so
  * an event the destination may have accepted is never sent twice.
  */
@@ -299,12 +307,13 @@ async function postJson(forwarder: ForwarderName, url: string, body: unknown): P
     } catch (error) {
       const code = errorCode(error);
       const name = error instanceof Error ? error.name : "unknown";
-      const notConnected = failedInConnectPhase(error) || (code !== undefined && NOT_CONNECTED_CODES.has(code));
+      const connectPhase = failedInConnectPhase(error);
+      const notConnected = connectPhase || (code !== undefined && NOT_CONNECTED_CODES.has(code));
       if (!notConnected) {
         log.warn("analytics.forward_unknown", { forwarder, error: name, code: code ?? null });
         return "unknown";
       }
-      if (attempt >= FORWARD_CONNECT_ATTEMPTS) {
+      if (!connectPhase || attempt >= FORWARD_CONNECT_ATTEMPTS) {
         log.warn("analytics.forward_not_sent", { forwarder, code: code ?? name, attempts: attempt });
         return "not_sent";
       }
@@ -455,18 +464,18 @@ async function deliver(f: Forwarder, event: ForwardEvent): Promise<DeliveryOutco
 export const forwarders = {
   /**
    * Fan out one freshly written row to every enabled destination whose list
-   * names it. Never throws; the request path runs it through `defer()`
-   * after the response. Non-production events and processes never forward
-   * (§11.8).
+   * names it, all destinations at once: each keeps its own claim and its own
+   * at-most-once outcome, so one slow destination never delays the other and
+   * a call takes at most one send (`FORWARD_SEND_MAX_MS`). Never throws; the
+   * request path runs it through `defer()` after the response.
+   * Non-production events and processes never forward (§11.8).
    */
   async forward(event: ForwardableEvent): Promise<void> {
     if (event.environment !== "production" || event.source !== "server") return;
     if (!productionProcess()) return;
     const e = toForwardEvent(event);
-    for (const f of ALL) {
-      if (!f.enabled() || !FORWARD_EVENTS[f.name].has(e.name)) continue;
-      await deliver(f, e);
-    }
+    const targets = ALL.filter((f) => f.enabled() && FORWARD_EVENTS[f.name].has(e.name));
+    await Promise.all(targets.map((f) => deliver(f, e)));
   },
 
   /**
@@ -526,6 +535,11 @@ export const __forwardersForTest = {
   deliver,
   toForwardEvent,
   postJson,
+  /** Marks an error as reported by the connector, as the real agent does, so stubbed fetch errors can exercise the retry. */
+  markConnectPhase<E extends object>(error: E): E {
+    connectPhaseErrors.add(error);
+    return error;
+  },
   /** Shortens the request timeout so a hung request can be tested in milliseconds. */
   setTimeoutMs(ms: number = FORWARD_TIMEOUT_MS) {
     timing.timeoutMs = ms;

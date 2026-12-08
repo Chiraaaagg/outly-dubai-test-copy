@@ -11,7 +11,7 @@ import { POSTHOG_API_HOST, POSTHOG_ASSETS_HOST } from "../src/lib/analytics-vend
  * The app is built with a dummy, public PostHog project key (CI build env
  * only: `NEXT_PUBLIC_POSTHOG_KEY` in the e2e job, see .github/workflows/ci.yml),
  * so the loader, the CSP origins and `posthog-js` are all live. In the
- * browser:
+ * browser (which also resolves every PostHog host to loopback, see below):
  *  - every request to a PostHog host is intercepted, so nothing ever reaches
  *    the real PostHog: the assets host (remote config `/array/<key>/config`,
  *    scripts) and the `/flags` and `/decide` config endpoints are aborted;
@@ -44,6 +44,16 @@ const POSTHOG_HOST = /(^|\.)posthog\.com$/i;
 const CAPTURE_PATH = /^\/(e|i\/v0\/e|batch|capture|track)(\/|$)/;
 /** PostHog's config endpoints on the API host. */
 const CONFIG_PATH = /^\/(flags|decide)(\/|$)/;
+
+/**
+ * Belt and braces under the routes: this file's browser resolves every
+ * PostHog host to loopback (Chromium's `--host-resolver-rules`), where
+ * nothing listens on 443. A request the routes might miss (an unload beacon
+ * sent as the page closes) fails locally and can never reach the real
+ * PostHog. Routes are applied before name resolution, so their recording and
+ * local answers are unchanged. File level: it needs its own browser.
+ */
+test.use({ launchOptions: { args: ["--host-resolver-rules=MAP *.posthog.com 127.0.0.1, MAP posthog.com 127.0.0.1"] } });
 
 interface PosthogTraffic {
   captures: URL[];

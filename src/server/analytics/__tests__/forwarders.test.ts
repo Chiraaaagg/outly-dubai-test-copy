@@ -8,8 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * outside production; browser rows and unlisted names never leave; consent
  * false never leaves; one send per row under concurrent callers; only a send
  * that certainly did not deliver releases the claim (a timeout keeps it);
- * only a failure in the connect phase is retried at once, at most
+ * only a failure the connector reported is retried at once, at most
  * `FORWARD_CONNECT_ATTEMPTS` attempts, and nothing after a connection is;
+ * the destinations of one row are sent to in parallel;
  * the sweep stops at its time budget; PostHog events carry a deterministic
  * uuid; only EU PostHog hosts; the API secret is never logged. Synthetic
  * values only; network egress is blocked in this project. `undici`'s fetch
@@ -133,6 +134,8 @@ const EMPTY = { sent: 0, failed: 0, unknown: 0, deferred: 0 };
 const warned = (key: string) => vi.mocked(log.warn).mock.calls.filter((c) => c[0] === key);
 const informed = (key: string) => vi.mocked(log.info).mock.calls.filter((c) => c[0] === key);
 const netError = (code: string) => new TypeError("fetch failed (test)", { cause: Object.assign(new Error(`${code} (test)`), { code }) });
+/** A network error as the real agent reports it when its connector failed (no byte of the request written). */
+const connectError = (code: string) => __forwardersForTest.markConnectPhase(netError(code));
 const flags = (eventId = `booking_confirmed:${ORDER_ID}`) => store.rows.get(eventId);
 
 describe("kill switches (ANALYTICS_FORWARD_GA4, ANALYTICS_FORWARD_POSTHOG)", () => {
@@ -267,8 +270,8 @@ describe("delivery: claim, send, release (at most once)", () => {
     expect(flags()).toMatchObject({ forwardedGa4: false, forwardedPosthog: false });
     expect(warned("analytics.forward_rejected")).toHaveLength(1);
     expect(warned("analytics.forward_not_sent")).toHaveLength(1);
-    // Refused is retried at once (no byte left); a non-2xx answer is not (the sweep retries it later).
-    expect(posthogCalls()).toHaveLength(3);
+    // A refused code that did not come through the connector is released, not retried at once; a non-2xx answer neither.
+    expect(posthogCalls()).toHaveLength(1);
     expect(ga4Calls()).toHaveLength(1);
     fetchMock.mockClear();
 
@@ -341,7 +344,7 @@ describe("delivery: claim, send, release (at most once)", () => {
   it("a connect that stalls past the connect timeout is retried at once and delivered once", async () => {
     let posthogAttempts = 0;
     fetchMock.mockImplementation(async (url: string) => {
-      if (String(url).includes("posthog") && ++posthogAttempts < 3) throw netError("UND_ERR_CONNECT_TIMEOUT");
+      if (String(url).includes("posthog") && ++posthogAttempts < 3) throw connectError("UND_ERR_CONNECT_TIMEOUT");
       return new Response(null, { status: 204 });
     });
     await forwarders.forward(event());
@@ -359,17 +362,50 @@ describe("delivery: claim, send, release (at most once)", () => {
   it("the retries are bounded: still not connected after the last attempt is not sent, released for the sweep", async () => {
     const { FORWARD_CONNECT_ATTEMPTS } = await import("../forwarders");
     fetchMock.mockImplementation(async () => {
-      throw netError("UND_ERR_CONNECT_TIMEOUT");
+      throw connectError("UND_ERR_CONNECT_TIMEOUT");
     });
     await forwarders.forward(event());
     expect(FORWARD_CONNECT_ATTEMPTS).toBe(3);
     expect(posthogCalls()).toHaveLength(FORWARD_CONNECT_ATTEMPTS);
     expect(ga4Calls()).toHaveLength(FORWARD_CONNECT_ATTEMPTS);
     expect(flags()).toMatchObject({ forwardedGa4: false, forwardedPosthog: false });
-    expect(warned("analytics.forward_not_sent").map((c) => c[1])).toEqual([
-      { forwarder: "posthog", code: "UND_ERR_CONNECT_TIMEOUT", attempts: 3 },
-      { forwarder: "ga4", code: "UND_ERR_CONNECT_TIMEOUT", attempts: 3 },
-    ]);
+    // The two destinations run in parallel, so their log lines may interleave.
+    expect(warned("analytics.forward_not_sent").map((c) => c[1])).toEqual(
+      expect.arrayContaining([
+        { forwarder: "posthog", code: "UND_ERR_CONNECT_TIMEOUT", attempts: 3 },
+        { forwarder: "ga4", code: "UND_ERR_CONNECT_TIMEOUT", attempts: 3 },
+      ]),
+    );
+    expect(warned("analytics.forward_not_sent")).toHaveLength(2);
+  });
+
+  it("a not-connected code that did not come through the connector is released at once, without a retry", async () => {
+    fetchMock.mockImplementation(async () => {
+      throw netError("UND_ERR_CONNECT_TIMEOUT");
+    });
+    await forwarders.forward(event());
+    expect(posthogCalls()).toHaveLength(1);
+    expect(ga4Calls()).toHaveLength(1);
+    expect(flags()).toMatchObject({ forwardedGa4: false, forwardedPosthog: false });
+    expect(informed("analytics.forward_connect_retry")).toHaveLength(0);
+    expect(warned("analytics.forward_not_sent")).toHaveLength(2);
+  });
+
+  it("one row's destinations are sent to in parallel, so a slow one never delays the other", async () => {
+    let inFlight = 0;
+    let most = 0;
+    fetchMock.mockImplementation(async () => {
+      inFlight++;
+      most = Math.max(most, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inFlight--;
+      return new Response(null, { status: 204 });
+    });
+    await forwarders.forward(event());
+    expect(most).toBe(2);
+    expect(posthogCalls()).toHaveLength(1);
+    expect(ga4Calls()).toHaveLength(1);
+    expect(flags()).toMatchObject({ forwardedGa4: true, forwardedPosthog: true });
   });
 
   it("nothing after a connection is retried: header or body timeout, socket closed, abort", async () => {
@@ -389,7 +425,7 @@ describe("delivery: claim, send, release (at most once)", () => {
   it("a connect failure, then a refused answer: the claim is released after one answer, without a further attempt", async () => {
     let attempts = 0;
     fetchMock.mockImplementation(async () => {
-      if (++attempts === 1) throw netError("ECONNREFUSED");
+      if (++attempts === 1) throw connectError("ECONNREFUSED");
       return new Response(null, { status: 503 });
     });
     store.env.ANALYTICS_FORWARD_GA4 = false;
