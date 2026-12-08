@@ -43,6 +43,36 @@ async function listen(server: NetServer): Promise<number> {
   return (server.address() as AddressInfo).port;
 }
 
+/**
+ * The protocol names a TLS ClientHello offers in its ALPN extension (type 16),
+ * read from the first handshake record. Null when there is no ALPN extension.
+ */
+function clientHelloAlpn(bytes: Buffer): string[] | null {
+  if (bytes[0] !== 0x16 || bytes[5] !== 0x01) throw new Error("not a TLS ClientHello");
+  let i = 5 + 4 + 2 + 32; // record header, handshake header, client version, random
+  i += 1 + bytes[i]; // session id
+  i += 2 + bytes.readUInt16BE(i); // cipher suites
+  i += 1 + bytes[i]; // compression methods
+  const end = i + 2 + bytes.readUInt16BE(i);
+  i += 2;
+  while (i + 4 <= end) {
+    const type = bytes.readUInt16BE(i);
+    const len = bytes.readUInt16BE(i + 2);
+    if (type === 16) {
+      const names: string[] = [];
+      let j = i + 4 + 2; // skip the protocol list length
+      while (j < i + 4 + len) {
+        const n = bytes[j];
+        names.push(bytes.subarray(j + 1, j + 1 + n).toString("latin1"));
+        j += 1 + n;
+      }
+      return names;
+    }
+    i += 4 + len;
+  }
+  return null;
+}
+
 beforeEach(() => {
   vi.mocked(log.info).mockClear();
   vi.mocked(log.warn).mockClear();
@@ -59,12 +89,18 @@ describe("forwarder transport (real undici, loopback servers)", () => {
   it("a TLS handshake that stalls is cut at the connect timeout and retried; the HTTP request never reaches the server", async () => {
     __forwardersForTest.setConnectTiming(150, 10);
     const received: Buffer[] = [];
+    const perConnection: Buffer[][] = [];
     let connections = 0;
     // Accepts TCP, reads whatever arrives, never answers: the TLS handshake cannot complete.
     const port = await listen(
       createNetServer((socket) => {
         connections++;
-        socket.on("data", (d) => received.push(d));
+        const mine: Buffer[] = [];
+        perConnection.push(mine);
+        socket.on("data", (d) => {
+          received.push(d);
+          mine.push(d);
+        });
         socket.on("error", () => {});
       }),
     );
@@ -77,6 +113,8 @@ describe("forwarder transport (real undici, loopback servers)", () => {
     expect(bytes[0]).toBe(0x16);
     expect(bytes.includes("POST")).toBe(false);
     expect(bytes.includes("zz_transport_test")).toBe(false);
+    // HTTP/1.1 only (`allowH2: false`): every ClientHello offers http/1.1 and never h2.
+    expect(perConnection.map((chunks) => clientHelloAlpn(Buffer.concat(chunks)))).toEqual(Array(FORWARD_CONNECT_ATTEMPTS).fill(["http/1.1"]));
     expect(informed("analytics.forward_connect_retry").map((c) => (c[1] as { code: string }).code)).toEqual(["UND_ERR_CONNECT_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT"]);
     expect(warned("analytics.forward_not_sent")).toHaveLength(1);
   });

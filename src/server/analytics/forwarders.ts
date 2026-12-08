@@ -162,7 +162,12 @@ const POSTHOG_ALLOWED_HOSTS: ReadonlySet<string> = new Set(["eu.i.posthog.com", 
 /** Namespace for PostHog event uuids (UUID v5 of our event id). Fixed: changing it breaks dedupe of repeats. */
 const POSTHOG_UUID_NAMESPACE = "ced15b42-b430-45f3-b966-70ccfd359340";
 
-/** Network errors raised before any byte of the request left: a retry cannot double count. */
+/**
+ * Error codes that mean no connection was made. Used only to decide "not
+ * sent": the claim is released and the sweep tries the row later. They never
+ * trigger an immediate retry; only an error the connector itself reported
+ * does (`failedInConnectPhase`).
+ */
 const NOT_CONNECTED_CODES: ReadonlySet<string> = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 
 const timing = {
