@@ -17,7 +17,18 @@ import { POSTHOG_API_HOST, POSTHOG_ASSETS_HOST } from "../src/lib/analytics-vend
  *    scripts) and the `/flags` and `/decide` config endpoints are aborted;
  *    event captures to the EU ingestion host are answered locally with 200
  *    and recorded; anything else on a PostHog host is aborted and recorded;
- *  - every other off-site request is aborted.
+ *  - every other off-site request is aborted;
+ *  - `navigator.webdriver` reads false and `navigator.userAgentData` is
+ *    hidden, in this test only. posthog-js drops every event from a browser
+ *    it takes for a bot, and an automated Chromium always reports
+ *    `webdriver: true`; without this the test could not tell "capture still
+ *    attempted" from "dropped as a bot". The app's own setting (bot filter
+ *    on) is unchanged.
+ *
+ * With the app's settings (`advanced_disable_flags`,
+ * `disable_external_dependency_loading`) posthog-js 1.456 makes no remote
+ * config or flags request at all; the routes still abort them, so the test
+ * also fails safe if a later version starts depending on them.
  *
  * Proves: the page renders; before consent PostHog makes no request at all;
  * "Accept all" stores consent v2 and closes the banner; PostHog still
@@ -80,6 +91,10 @@ test.describe("PostHog with its remote config blocked", () => {
       if (u.protocol.startsWith("http") && !r.url().startsWith(new URL(test.info().project.use.baseURL ?? "http://localhost:3000").origin)) offSiteRequests.push(`${r.method()} ${r.resourceType()} ${u.hostname}${u.pathname.replace(/\/array\/[^/]+\//, "/array/<key>/")}`);
     });
     const traffic = await interceptOffSite(page);
+    await page.addInitScript(() => {
+      Object.defineProperty(Navigator.prototype, "webdriver", { configurable: true, get: () => false });
+      Object.defineProperty(Navigator.prototype, "userAgentData", { configurable: true, get: () => undefined });
+    });
 
     const res = await page.goto("/");
     expect(res?.status(), "home answers").toBeLessThan(400);
