@@ -142,7 +142,7 @@ function fakePosthog() {
     opt_in_capturing: record("opt_in_capturing"),
     set_config: record("set_config"),
     has_opted_out_capturing: () => false,
-    get_property: () => undefined as unknown,
+    get_property: (key: string): unknown => ({} as Record<string, unknown>)[key],
     get_distinct_id: () => "anonymous" as string,
   };
   return { fake, calls, of: (m: string) => calls.filter((c) => c.method === m).map((c) => c.args) };
