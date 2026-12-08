@@ -71,6 +71,14 @@ test.describe("PostHog with its remote config blocked", () => {
   test("the storefront renders, consent works, no uncaught error, and captures are still attempted to the EU host only", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(`${e.name}: ${e.message}`));
+    // For the failure message only: console lines and every off-site request the page made (beacons included).
+    const consoleLines: string[] = [];
+    page.on("console", (m) => consoleLines.push(`${m.type()}: ${m.text().slice(0, 200)}`));
+    const offSiteRequests: string[] = [];
+    page.on("request", (r) => {
+      const u = new URL(r.url());
+      if (u.protocol.startsWith("http") && !r.url().startsWith(new URL(test.info().project.use.baseURL ?? "http://localhost:3000").origin)) offSiteRequests.push(`${r.method()} ${r.resourceType()} ${u.hostname}${u.pathname.replace(/\/array\/[^/]+\//, "/array/<key>/")}`);
+    });
     const traffic = await interceptOffSite(page);
 
     const res = await page.goto("/");
@@ -97,7 +105,21 @@ test.describe("PostHog with its remote config blocked", () => {
     expect(JSON.parse(decodeURIComponent(cookie!.value))).toMatchObject({ v: CONSENT_VERSION, measurement: true, marketing: true });
 
     // PostHog loads after consent and still attempts its captures although its config is unreachable.
-    await expect.poll(() => traffic.captures.length, { message: "PostHog capture requests after consent", timeout: 30_000 }).toBeGreaterThan(0);
+    const deadline = Date.now() + 30_000;
+    while (traffic.captures.length === 0 && Date.now() < deadline) await page.waitForTimeout(250);
+    if (traffic.captures.length === 0) {
+      const storage = await page.evaluate(() => Object.keys(localStorage).map((k) => k.replace(/phc_[A-Za-z0-9]+/, "<key>")));
+      throw new Error(
+        `no PostHog capture request within 30 s of consent. ${JSON.stringify({
+          blockedConfig: traffic.blockedConfig.map((u) => `${u.hostname}${u.pathname.replace(/\/array\/[^/]+\//, "/array/<key>/")}`),
+          otherPosthog: traffic.otherPosthog.map((u) => `${u.hostname}${u.pathname}`),
+          offSite: traffic.offSite,
+          offSiteRequests,
+          localStorageKeys: storage,
+          console: consoleLines.slice(-30),
+        })}`,
+      );
+    }
     for (const u of traffic.captures) expect(u.origin).toBe(API.origin);
     expect(traffic.otherPosthog.map((u) => u.href), "PostHog requests other than captures and config").toEqual([]);
     test.info().annotations.push({ type: "posthog", description: `${traffic.captures.length} capture(s) answered locally; ${traffic.blockedConfig.length} config request(s) blocked: ${[...new Set(traffic.blockedConfig.map((u) => `${u.hostname}${u.pathname.replace(/\/array\/[^/]+\//, "/array/<key>/")}`))].join(", ") || "none made"}` });
