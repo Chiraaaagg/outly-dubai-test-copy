@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 // The site face (Clash Grotesk) may not be published in a public repository,
@@ -33,7 +33,10 @@ describe("siteFontModule", () => {
   it("keeps the licensed file out of src/, which the public test copy exports", () => {
     const licensed = readFileSync(join(process.cwd(), "src/app/site-font/licensed.ts"), "utf8");
     expect(licensed).toContain('src: "../../../fonts/ClashGrotesk-Variable.woff2"');
-    expect(existsSync(join(process.cwd(), "src/app/fonts"))).toBe(false);
+    const fontFiles = (readdirSync(join(process.cwd(), "src"), { recursive: true }) as string[]).filter(
+      (p) => /\.(woff2?|ttf|otf)$/i.test(p) || /clash[-_ ]?grotesk/i.test(p),
+    );
+    expect(fontFiles).toEqual([]);
   });
 
   it("type-checks @site-font against the licensed module", () => {

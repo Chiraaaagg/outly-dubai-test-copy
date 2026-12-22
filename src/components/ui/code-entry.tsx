@@ -23,7 +23,7 @@
  */
 "use client";
 
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
 import { CircleAlert } from "lucide-react";
 
 import { cn } from "@/lib/utils";
@@ -102,6 +102,10 @@ export function CodeEntry({
   const hasError = Boolean(error);
   const errorId = `${id}-error`;
   const inputRef = useRef<HTMLInputElement>(null);
+  const waitRef = useRef<HTMLSpanElement>(null);
+  const waitSizerRef = useRef<HTMLSpanElement>(null);
+  const waitBoxRef = useRef<HTMLSpanElement>(null);
+  const waitWidest = useRef(0);
 
   // On a new error, put the person back on the first digit. Keyed on the
   // message text (or on "there is an error" for a non-string message), so a
@@ -116,6 +120,27 @@ export function CodeEntry({
   }, [errorKey]);
 
   const waiting = typeof resendIn === "number" && resendIn > 0;
+
+  // The site face has no fixed-width figures, so a ticking countdown changes
+  // width and moves the button after it. Before each paint, copy whatever
+  // label is shown (callers word it themselves) into a hidden sizer with every
+  // digit set to "0", the face's widest, and keep the box at the widest width
+  // it has had during this wait (so "10s" to "9s" does not shrink it either).
+  // No dependency list: it must follow every tick.
+  useLayoutEffect(() => {
+    const box = waitBoxRef.current;
+    const sizer = waitSizerRef.current;
+    if (!box || !sizer) {
+      waitWidest.current = 0;
+      return;
+    }
+    sizer.textContent = waitRef.current?.textContent?.replace(/\d/g, "0") ?? "";
+    const width = box.getBoundingClientRect().width;
+    if (width > waitWidest.current) {
+      waitWidest.current = width;
+      box.style.minWidth = `${width}px`;
+    }
+  });
   const sentLine =
     description ??
     (sentTo ? (
@@ -159,14 +184,11 @@ export function CodeEntry({
       ) : null}
       <FieldDescription className="flex flex-wrap items-center gap-x-3 text-[13px]">
         {waiting ? (
-          // The site face has no fixed-width figures, so the box is sized by a
-          // hidden copy set in its widest digit ("0"). Without it, the button
-          // after the countdown moves sideways every second.
-          <span className="inline-grid min-h-11 items-center tabular-nums">
-            <span className="col-start-1 row-start-1">{resendWaitLabel(formatCountdown(resendIn ?? 0))}</span>
-            <span aria-hidden="true" className="invisible col-start-1 row-start-1">
-              {resendWaitLabel(formatCountdown(resendIn ?? 0).replace(/\d/g, "0"))}
+          <span ref={waitBoxRef} className="inline-grid min-h-11 items-center tabular-nums">
+            <span ref={waitRef} className="col-start-1 row-start-1">
+              {resendWaitLabel(formatCountdown(resendIn ?? 0))}
             </span>
+            <span ref={waitSizerRef} aria-hidden="true" className="invisible col-start-1 row-start-1" />
           </span>
         ) : (
           <button type="button" className={TEXT_BUTTON} disabled={resendDisabled ?? disabled} onClick={onResend}>

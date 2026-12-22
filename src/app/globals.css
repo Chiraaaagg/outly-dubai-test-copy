@@ -226,6 +226,14 @@
    BASE
    ============================================================================= */
 @layer base {
+  /* Bare <b> and <strong> follow the weight map instead of Tailwind's "bolder",
+     which would compute to 700 in the customer face (bold renders 600 there;
+     the consoles map it back to 700). */
+  b,
+  strong {
+    font-weight: var(--font-weight-bold);
+  }
+
   * { border-color: var(--color-ink-200); }
 
   html {

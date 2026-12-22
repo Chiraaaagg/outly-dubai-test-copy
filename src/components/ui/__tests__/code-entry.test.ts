@@ -41,6 +41,15 @@ describe("CodeEntry", () => {
     expect(html).toMatch(/<input[^>]*aria-describedby="code-error"/);
   });
 
+  it("keeps a hidden sizer beside a caller-worded countdown so the next button does not move", () => {
+    // Callers often word the label from their own state and ignore `time`;
+    // the sizer copies the shown text in the browser, so it is empty here.
+    const html = render({ resendIn: 24, resendWaitLabel: () => "Resend code in 24s", onChangeNumber: () => {} });
+    expect(html).toContain("Resend code in 24s");
+    expect(html).toMatch(/<span aria-hidden="true" class="invisible col-start-1 row-start-1"><\/span>/);
+    expect(html.match(/Resend code in/g)).toHaveLength(1);
+  });
+
   it("shows the countdown as text while waiting, then a 44px resend button", () => {
     const waiting = render({ resendIn: 24 });
     expect(waiting).toContain("Send a new code in 0:24");
