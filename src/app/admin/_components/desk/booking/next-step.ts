@@ -31,7 +31,7 @@ export function waysToPay(view: DeskFileView, phase: DeskPhase): NextStep[] {
   const linkLeads = view.linkFirst && view.can.sendLink;
   const pay: NextStep = {
     kind: "pay",
-    label: `${approveOwn ? "Approve and take payment" : "Take payment"}${linkLeads ? " here" : ""}`,
+    label: approveOwn ? "Approve and take payment by QR" : "Take payment by QR",
     busy: "Opening the payment page",
     approveOwn,
   };
@@ -41,6 +41,13 @@ export function waysToPay(view: DeskFileView, phase: DeskPhase): NextStep[] {
   if (view.can.takePayment) ways.push(pay);
   if (view.can.sendLink) ways.push(link);
   return linkLeads ? ways.reverse() : ways;
+}
+
+/** A new link in place of an open or ended one: the old one closes, the price is checked, and a manager approves in the same press. */
+export function replaceStep(view: DeskFileView): NextStep | null {
+  if (!view.can.sendLink) return null;
+  const approveOwn = view.needsApproval && view.can.approve;
+  return { kind: "replace", label: approveOwn ? "Approve and replace link" : "Replace link", busy: CHECKING, approveOwn };
 }
 
 /**
@@ -57,7 +64,8 @@ export function nextSteps(view: DeskFileView, phase: DeskPhase, { live, rechecke
     case "priced":
     case "approved": {
       if (!live) return only(view.can.edit ? check("Check price again") : null);
-      if (phase === "priced" && view.needsApproval && !view.can.approve) return only({ kind: "request", label: "Send for approval", busy: "Sending" });
+      // An approval counts for the person who asks for it, so nobody asks who could not sell on it.
+      if (phase === "priced" && view.needsApproval && !view.can.approve) return only(view.sellStop ? null : { kind: "request", label: "Send for approval", busy: "Sending" });
       const [main = null, second = null] = waysToPay(view, phase);
       return { main, second };
     }
@@ -69,12 +77,15 @@ export function nextSteps(view: DeskFileView, phase: DeskPhase, { live, rechecke
       // No page to scan although the payment is open: the same press again asks for the same payment (lead ruling G19).
       return only(canRetryPage(view) ? { kind: "pay", label: "Try again", busy: "Opening the payment page" } : null);
     case "link_ended": {
-      const approveOwn = view.needsApproval && view.can.approve;
-      return only(!view.can.sendLink ? null : { kind: "replace", label: approveOwn ? "Approve and replace link" : "Replace link", busy: CHECKING, approveOwn });
+      // A fresh check opens both ways to pay again, so nobody needs a new link just to pay by QR.
+      const again = view.can.edit ? check("Check price again") : null;
+      const replace = replaceStep(view);
+      return replace ? { main: replace, second: again } : only(again);
     }
     case "link_changed":
       // Never with an approval in the same press: nobody has read the new total yet.
-      return only(!view.can.sendLink ? null : { kind: "replace", label: "Check price for a new link", busy: CHECKING });
+      if (view.can.sendLink) return only({ kind: "replace", label: "Check price for a new link", busy: CHECKING });
+      return only(view.can.edit ? check("Check price again") : null);
     case "payment_ended":
     case "not_booked_released":
     case "not_booked_refunding":

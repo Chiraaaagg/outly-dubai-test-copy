@@ -11,7 +11,7 @@ import { Alert } from "@/components/ui/primitives";
 import type { DeskFileView, DeskPayment } from "@/server/staffdesk/contracts";
 import { fmtDayTime, fmtLeft, fmtMinor, fmtTime } from "../format";
 import { reach } from "../home/reach";
-import { canRetryPage } from "./next-step";
+import { canRetryPage, type NextStep } from "./next-step";
 import { messageWithLink, messageWithoutLink, termsOf, waChat } from "./text";
 
 type Qr = Extract<DeskPayment, { kind: "qr" }>;
@@ -76,7 +76,24 @@ export function QrPayment({ view, payment, now, qr, busy, mainButton, onCancel, 
 }
 
 /** An open payment link: copy the message, paste it in the client's chat. Render it with the link's id as `key`. */
-export function LinkPayment({ view, payment, now, busy, onCancel }: { view: DeskFileView; payment: Link; now: number; busy: string | null; onCancel: () => void }) {
+export function LinkPayment({
+  view,
+  payment,
+  now,
+  busy,
+  onCancel,
+  replace,
+  onReplace,
+}: {
+  view: DeskFileView;
+  payment: Link;
+  now: number;
+  busy: string | null;
+  onCancel: () => void;
+  /** Null when this person can send no link. */
+  replace: NextStep | null;
+  onReplace: (step: NextStep) => void;
+}) {
   // Only this screen knows these two; nobody can see whether the message was sent or read.
   const [copied, setCopied] = useState(false);
   const [chatAt, setChatAt] = useState<number | null>(null);
@@ -126,10 +143,22 @@ export function LinkPayment({ view, payment, now, busy, onCancel }: { view: Desk
             ? "Message copied. Open the chat, paste it and press send."
             : "Copy the message, then paste it in the company chat."}
       </p>
-      {view.can.cancelPayment ? (
-        <Button variant="ghost" size="sm" className="-ml-3 min-h-11" disabled={busy !== null} loading={busy === "cancel-link"} loadingLabel="Cancelling" onClick={onCancel}>
-          Cancel link
-        </Button>
+      {view.can.cancelPayment || replace ? (
+        <div>
+          <div className="flex flex-wrap gap-x-3">
+            {view.can.cancelPayment ? (
+              <Button variant="ghost" size="sm" className="-ml-3 min-h-11" disabled={busy !== null} loading={busy === "cancel-link"} loadingLabel="Cancelling" onClick={onCancel}>
+                Cancel link
+              </Button>
+            ) : null}
+            {replace ? (
+              <Button variant="ghost" size="sm" className="-ml-3 min-h-11" disabled={busy !== null} loading={busy === "replace"} loadingLabel={replace.busy} onClick={() => onReplace(replace)}>
+                {replace.label}
+              </Button>
+            ) : null}
+          </div>
+          {replace && view.needsApproval && !replace.approveOwn ? <p className="text-sm text-ink-600">Replacing closes this link. The new one needs an approval first.</p> : null}
+        </div>
       ) : null}
     </>
   );

@@ -54,7 +54,7 @@ export function ClientForm({ client, onSave, onDone }: { client: DeskFileView["c
     >
       <Field label="Name" required autoComplete="off" value={name} onValueChange={setName} error={errors.name} />
       <ClientPhone value={phone} onChange={setPhone} error={errors.phone} />
-      <Field label="Email" type="email" autoComplete="off" value={email} onValueChange={setEmail} error={errors.email} />
+      <Field label="Email" hint="Needed to email the ticket" type="email" autoComplete="off" value={email} onValueChange={setEmail} error={errors.email} />
       {refused ? (
         <p role="alert" className="text-sm font-semibold text-[var(--color-danger)]">
           {refused}

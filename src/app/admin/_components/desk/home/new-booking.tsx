@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createBooking, leadForPhone } from "@/app/admin/_actions/desk";
@@ -23,6 +24,7 @@ export type ClientErrors = Partial<Record<keyof ClientInput, string>>;
 
 const FIELDS = ["name", "phone", "email"] as const;
 const PHONE_LOOKUP_MS = 400;
+const FORM_ID = "new-booking";
 
 function nameProblem(name: string): string | null {
   if (name.trim().length < 2) return "Type the client's name.";
@@ -104,7 +106,7 @@ export function NewBooking() {
 
   return (
     <Panel title="New booking" actions={<LeadSearch />}>
-      <form noValidate method="post" onSubmit={submit} className="grid items-start gap-4 md:grid-cols-2 xl:grid-cols-[1fr_1.15fr_1fr_auto]">
+      <form id={FORM_ID} noValidate method="post" onSubmit={submit} className="grid items-start gap-4 md:grid-cols-2 xl:grid-cols-[1fr_1.15fr_1fr_auto]">
         <Field
           ref={nameField}
           id="client-name"
@@ -121,12 +123,22 @@ export function NewBooking() {
           error={errors.name}
         />
         <ClientPhone id="client-phone" value={client.phone} onChange={set("phone")} error={errors.phone} />
-        <Field id="client-email" label="Email" type="email" autoComplete="off" maxLength={254} value={client.email} onValueChange={set("email")} error={errors.email} />
-        <Button type="submit" loading={starting} loadingLabel="Starting" className="min-h-12 md:mt-[1.7rem]">
+        <div>
+          <Field id="client-email" label="Email" type="email" autoComplete="off" maxLength={254} value={client.email} onValueChange={set("email")} error={errors.email} aria-describedby="client-email-use" />
+          {/* Under the field, so that the three fields stay on one line. */}
+          <p id="client-email-use" className="mt-1 text-[13px] leading-snug text-ink-600">
+            Needed to email the ticket
+          </p>
+        </div>
+        <Button type="submit" loading={starting} loadingLabel="Starting" className="min-h-12 md:mt-[1.7rem]" aria-describedby="client-privacy">
           Start booking
         </Button>
+        {/* Placeholder until the adviser answers (plan 2.19, question 10). New words need a new DESK_PRIVACY_TEXT_VERSION. */}
+        <p id="client-privacy" className="text-sm text-ink-600 md:col-span-full">
+          By starting, you confirm the client has been told how we use their details.
+        </p>
       </form>
-      <PhoneMatch phone={client.phone} />
+      <PhoneMatch phone={client.phone} starting={starting} />
       {failure ? (
         <Alert tone="danger" className="mt-4">
           {failure}
@@ -136,8 +148,25 @@ export function NewBooking() {
   );
 }
 
-/** The quiet offer for a phone that already has an open lead. The form works the same whether it is used or not. */
-export function LeadOffer({ lead, opening, onOpen }: { lead: DeskLead; opening: boolean; onOpen: () => void }) {
+/**
+ * The quiet offer for a phone we know. The form works the same whether it is used or not. A finished sale never sells
+ * again: there the way on is a new booking from the typed details, sent by this form's own second button.
+ */
+export function LeadOffer({ lead, opening, starting, onOpen }: { lead: DeskLead; opening: boolean; starting: boolean; onOpen: () => void }) {
+  if (lead.sold)
+    return (
+      <span className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-ink-700">
+        <span>
+          This phone already has a finished booking: <strong className="text-ink-900">{lead.name}</strong>, {lead.reference}.
+        </span>
+        <Button type="submit" form={FORM_ID} variant="outline" size="sm" loading={starting} loadingLabel="Starting">
+          Start another booking for this client
+        </Button>
+        <Link href={`/admin/desk/${lead.id}`} className="inline-flex min-h-11 items-center underline decoration-ink-300 underline-offset-4 hover:decoration-ink-900">
+          Open the old one
+        </Link>
+      </span>
+    );
   return (
     <span className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-ink-700">
       <span>
@@ -150,7 +179,7 @@ export function LeadOffer({ lead, opening, onOpen }: { lead: DeskLead; opening: 
   );
 }
 
-function PhoneMatch({ phone }: { phone: string }) {
+function PhoneMatch({ phone, starting }: { phone: string; starting: boolean }) {
   const { open, opening, error } = useOpenLead();
   const [match, setMatch] = useState<{ phone: string; lead: DeskLead } | null>(null);
 
@@ -171,7 +200,7 @@ function PhoneMatch({ phone }: { phone: string }) {
   const lead = match?.phone === phone ? match.lead : null;
   return (
     <>
-      <div role="status">{lead ? <LeadOffer lead={lead} opening={opening} onOpen={() => void open(lead.id)} /> : null}</div>
+      <div role="status">{lead ? <LeadOffer lead={lead} opening={opening} starting={starting} onOpen={() => void open(lead.id)} /> : null}</div>
       <p role="alert" className="text-sm font-semibold text-danger not-empty:mt-1.5">
         {error}
       </p>

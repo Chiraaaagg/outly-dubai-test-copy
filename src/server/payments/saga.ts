@@ -1,5 +1,7 @@
 import "server-only";
 import { Prisma, type Payment, type PaymentSaga, type PaymentStatus } from "@prisma/client";
+import { SYSTEM_ACTOR, type Actor } from "../lib/actor";
+import { audit } from "../lib/audit";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
 import { isAppError } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
@@ -25,7 +27,7 @@ import {
 import { appendOnce, lockPayment } from "./ledger";
 import { closeRelease, closeWaitingRemedies, createRefundDriver, isDisputeType, openPendingRefund, openRefund, openRelease, refundableMinor, refundedOutsideOutlyMinor, RefundRefused, type RefundDriver } from "./refunds";
 import { paymentGateways, type GatewayRegistry } from "./registry";
-import { cancelRequested, payLinkIdFor } from "./staff-authorisation";
+import { cancelRequested, payLinkIdFor, PAYMENT_CANCELLED } from "./staff-authorisation";
 import { enqueueCrmSyncForOrders } from "../crm/crm.outbox";
 import { DUPLICATE_SCAN_PAGE, duplicatePage, duplicateProviders } from "./duplicate-scan";
 
@@ -390,6 +392,18 @@ export function bindingMismatch(p: Pick<Payment, "provider" | "providerAccountId
   return null;
 }
 
+/**
+ * A payment that staff cancelled is closed for good now: said once on the booking file, in the name of the person who
+ * cancelled (doc 31 §2.13). The Desk writes the same row when its own press sees the end first (`recordPaymentCancelled`).
+ */
+async function noteDeskPaymentCancelled(tx: Tx, orderId: string): Promise<void> {
+  const cancelled = await tx.staffBookingAuthorisation.findFirst({ where: { orderId, revokeReason: PAYMENT_CANCELLED }, select: { revokedBy: true, order: { select: { sourceInquiryId: true } } } });
+  const fileId = cancelled?.order.sourceInquiryId;
+  if (!fileId) return;
+  const by: Actor = cancelled.revokedBy ? { ...SYSTEM_ACTOR, type: "agent", id: cancelled.revokedBy } : SYSTEM_ACTOR;
+  await audit(by, "desk.payment_cancelled", { type: "desk_file", id: fileId }, { after: { orderId } }, tx);
+}
+
 export function createPaymentSaga(deps: SagaDeps) {
   const db = prisma;
   const refunds = deps.refunds ?? createRefundDriver({ gateways: deps.gateways, now: deps.now });
@@ -423,7 +437,10 @@ export function createPaymentSaga(deps: SagaDeps) {
         // Batch 3 review: a fully refunded order ends its checkout download grant (emailed links and recovery stay).
         await capabilityService.revokeAllForOrders(tx, [saga.orderId], "order_cancelled", now, { issuedFor: ["checkout"] });
       }
-      if (to === "released" || to === "failed") await orderService.applyPaymentOutcome(tx, saga.orderId, "payment_failed", now);
+      if (to === "released" || to === "failed") {
+        await orderService.applyPaymentOutcome(tx, saga.orderId, "payment_failed", now);
+        await noteDeskPaymentCancelled(tx, saga.orderId);
+      }
       // CRM outbox (doc 29 §6.2), last in the move: authorisation, capture, fulfilment, release and refund.
       await enqueueCrmSyncForOrders(tx, [saga.orderId]);
     }, TX_OPTIONS);

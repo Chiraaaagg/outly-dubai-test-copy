@@ -211,12 +211,13 @@ export const inquiryRepo = {
    * The phone match is limited to unlinked rows for the same reason
    * `customerRepo.linkByPhone` never moves a linked row: a number can be
    * re-issued, and the earlier owner's history must not surface in the new
-   * owner's account.
+   * owner's account. A lead on the staff Desk never matches by phone either:
+   * staff typed that number.
    */
   async listForCustomer(customerId: string, leadPhoneE164: string | null): Promise<InquiryDetail[]> {
     const rows = await prisma.inquiry.findMany({
       // An account without a phone (Group B) sees its own inquiries only.
-      where: { ...(leadPhoneE164 ? { OR: [{ customerId }, { leadPhone: leadPhoneE164, customerId: null }] } : { customerId }), status: { not: "spam" } },
+      where: { ...(leadPhoneE164 ? { OR: [{ customerId }, { leadPhone: leadPhoneE164, customerId: null, deskFile: { is: null } }] } : { customerId }), status: { not: "spam" } },
       include: detailInclude,
       orderBy: { createdAt: "desc" },
       take: 100,

@@ -127,7 +127,7 @@ export const DESK_REFUSALS = {
   over_daily_limit: "Over today's limit for one person. A colleague or a manager can take the payment.",
   below_floor: "Not within policy. The Desk cannot sell this.",
   wallet_low: "Cannot book right now. Ask operations.",
-  needs_approval: "AED 2,500 or more. A manager approves first.",
+  needs_approval: "This sale needs a manager's approval first.",
   approval_ended: "The approval has ended. Send it again.",
   approval_changed: "The price changed after approval. It needs approval again.",
   approval_request_open: "This booking is waiting for approval. Approve it first.",
@@ -138,8 +138,9 @@ export const DESK_REFUSALS = {
   payment_open: "A payment is already open for this booking. Cancel it first.",
   payment_unsettled: "We are still closing the last payment page. Do not take other money yet.",
   link_open: "A payment link is open. Cancel it first.",
-  link_too_late: "Starts too soon for a link. Take the payment here.",
+  link_too_late: "Starts too soon for a link. Take payment by QR, or use the manual form.",
   cancel_too_late: "Too late. The client has paid and the booking is in progress.",
+  already_sold: "This booking is sold. Start a new booking for another activity.",
   payment_page_unavailable: "Could not open the payment page. Try again.",
   currency_off: "This currency is not available.",
   fx_missing: "No current exchange rate. Offer AED.",
@@ -147,6 +148,9 @@ export const DESK_REFUSALS = {
   ticket_not_ready: "The ticket is not ready yet.",
 } as const;
 export type DeskRefusalCode = keyof typeof DESK_REFUSALS;
+
+/** Why this person can take no payment and send no link at all, whatever the booking is. */
+export type DeskSellStop = Extract<DeskRefusalCode, "limits_missing" | "not_pilot_user">;
 
 /* ------------------------------------------------------------------ status */
 
@@ -281,6 +285,10 @@ export interface DeskFileView {
   steps: { paidAt: string | null; confirmedAt: string | null; ticketReadyAt: string | null };
   /** Net-free history for the screen, newest last. */
   log: { at: string; who: string; text: string }[];
+  /** Null when this person may sell. Otherwise the screen says why, once, and offers no way to pay. */
+  sellStop: DeskSellStop | null;
+  /** The operations page of a stopped booking, for a manager who can open it. Null otherwise. */
+  bookingHref: string | null;
   /** What this person may do now. The services check again. */
   can: {
     edit: boolean;
@@ -290,6 +298,8 @@ export interface DeskFileView {
     cancelPayment: boolean;
     handOver: boolean;
     moveToManual: boolean;
+    /** Add or correct the client's address once the money is in. Before that it is part of the client's details. */
+    changeEmail: boolean;
     seeCosts: boolean;
   };
   /** The hotel the client typed on the website, as text only: a hint beside the pickup search. */
@@ -365,6 +375,8 @@ export interface DeskLead {
   note: string;
   /** Already a Desk file: open it instead of starting one. */
   deskFile: boolean;
+  /** Set for the phone match only. The sale of that file is finished: another activity is a new booking. */
+  sold?: boolean;
 }
 
 /* ------------------------------------------------------------------- sales */
@@ -506,6 +518,10 @@ export interface DeskStatusService {
   list(actor: DeskActor): Promise<DeskListRow[]>;
   view(actor: DeskActor, fileId: string): Promise<DeskFileView>;
   status(actor: DeskActor, fileId: string): Promise<DeskStatus>;
+  /** Why this person can sell nothing, or null. The Desk home says it before they start a booking. */
+  sellStop(actor: DeskActor): Promise<DeskSellStop | null>;
+  /** True when the newest sale of the file is booked. Only that: the file may be a colleague's. */
+  sold(actor: DeskActor, fileId: string): Promise<boolean>;
   /** Files that wait for this person: requests for a manager, approvals and ready tickets for an agent. */
   unread(actor: DeskActor): Promise<number>;
   /** Called by the booking tick: payment unsettled for over an hour, ticket ready and unopened for 15 minutes. Answers how many alerts it raised. */

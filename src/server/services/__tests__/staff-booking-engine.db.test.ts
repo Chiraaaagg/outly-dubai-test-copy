@@ -583,6 +583,24 @@ describe.skipIf(!dbEnabled)("staff bookings in the engine (disposable database, 
     expect((await booking(b.id)).state).toBe("cancelled");
   });
 
+  it("a reservation for another time is held in the same way, whatever the kind of offer", async () => {
+    const td = new (class extends ScriptedTravelDesk {
+      async reserve(body: Record<string, unknown>) {
+        const b = await super.reserve(body);
+        const other = { ...b, timeSlotId: (b.timeSlotId ?? 0) + 1 };
+        this.store.set(b.supplierBookingId, other);
+        return other;
+      }
+    })(now);
+    const b = await book(await sale({ paid: true }));
+    await drain(td);
+    const held = await booking(b.id);
+    expect(held).toMatchObject({ state: "awaiting_payment", errorCode: "reservation_slot_mismatch" });
+    expect(held.attentionRequiredAt).not.toBeNull();
+    expect(await confirmIfPaid(b.id)).toBe("attention_required");
+    expect(td.calls).not.toContain("confirm");
+  });
+
   /* --------------------------------------------------------- read budget */
 
   it("staff reads stop at their own cap inside the browse share, and browse counts them", async () => {

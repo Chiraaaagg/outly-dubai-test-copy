@@ -7,10 +7,11 @@ const state = vi.hoisted(() => ({ on: true, permissions: ["desk.use"] }));
 const requirePage = vi.hoisted(() => vi.fn());
 const deskList = vi.hoisted(() => vi.fn());
 const deskSales = vi.hoisted(() => vi.fn());
+const deskSellStop = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: () => {}, refresh: () => {} }), usePathname: () => "/admin/desk" }));
 vi.mock("@/app/admin/_lib/guard", () => ({ requirePage }));
 vi.mock("@/server/lib/env", () => ({ env: () => ({ STAFF_DESK_ENABLED: state.on }) }));
-vi.mock("@/app/admin/_actions/desk", () => ({ deskList, deskSales, createBooking: vi.fn(), openLead: vi.fn(), leadForPhone: vi.fn(), searchLeads: vi.fn(), markReviewed: vi.fn() }));
+vi.mock("@/app/admin/_actions/desk", () => ({ deskList, deskSales, deskSellStop, createBooking: vi.fn(), openLead: vi.fn(), leadForPhone: vi.fn(), searchLeads: vi.fn(), markReviewed: vi.fn() }));
 
 const { default: DeskPage } = await import("../page");
 const { default: DeskSalesPage } = await import("../sales/page");
@@ -22,6 +23,7 @@ beforeEach(() => {
   requirePage.mockImplementation(async () => ({ actor: { type: "agent", id: "me", roles: [], permissions: new Set(state.permissions) } }));
   deskList.mockResolvedValue({ ok: true, data: [] });
   deskSales.mockResolvedValue({ ok: true, data: [] });
+  deskSellStop.mockResolvedValue({ ok: true, data: null });
 });
 
 describe("/admin/desk", () => {
@@ -32,6 +34,15 @@ describe("/admin/desk", () => {
     expect(agent).not.toContain("Sales to review");
     state.permissions = ["desk.use", "desk.approve"];
     expect(renderToStaticMarkup(await DeskPage())).toContain("Sales to review");
+  });
+
+  it("says at once when this person may not take payments, and a failed read of that changes nothing", async () => {
+    deskSellStop.mockResolvedValue({ ok: true, data: "not_pilot_user" });
+    expect(renderToStaticMarkup(await DeskPage())).toContain("You are not on the list of people who may take payments yet.");
+    deskSellStop.mockResolvedValue({ ok: false, code: "error", message: "Something went wrong" });
+    const html = renderToStaticMarkup(await DeskPage());
+    expect(html).toContain("Start booking");
+    expect(html).not.toMatch(/take payments yet|Something went wrong/);
   });
 
   it("reads nothing and draws no form for someone the guard sends away", async () => {
@@ -54,8 +65,13 @@ describe("/admin/desk/sales", () => {
 });
 
 describe("with STAFF_DESK_ENABLED off", () => {
-  it("both pages say so, offer a way on and read nothing", async () => {
+  it("both pages say so, offer a way on this person can open, and read nothing", async () => {
     state.on = false;
+    for (const html of [renderToStaticMarkup(await DeskPage()), await sales()]) {
+      expect(html).not.toMatch(/inquiries/i);
+      expect(html).toContain('href="/admin"');
+    }
+    state.permissions = ["desk.use", "inquiries.view_own"];
     for (const html of [renderToStaticMarkup(await DeskPage()), await sales()]) {
       expect(html).toMatch(/<h1[^>]*>The Desk is switched off<\/h1>/);
       expect(html).toContain('href="/admin/inquiries"');
@@ -63,5 +79,6 @@ describe("with STAFF_DESK_ENABLED off", () => {
     }
     expect(deskList).not.toHaveBeenCalled();
     expect(deskSales).not.toHaveBeenCalled();
+    expect(deskSellStop).not.toHaveBeenCalled();
   });
 });

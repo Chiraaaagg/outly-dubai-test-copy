@@ -36,7 +36,7 @@ async function closable(db: Tx | typeof prisma, orderId: string) {
           paymentCollection: true,
           sourceInquiryId: true,
           paymentSaga: { select: { id: true, state: true, attentionRequiredAt: true } },
-          payments: { select: { amountMinor: true, refundedMinor: true, saga: { select: { id: true } } } },
+          payments: { select: { amountMinor: true, capturedMinor: true, refundedMinor: true, saga: { select: { id: true } } } },
           supplierBookings: { select: { state: true } },
         },
       })
@@ -50,6 +50,8 @@ async function closable(db: Tx | typeof prisma, orderId: string) {
     throw Errors.conflict("The supplier booking is still open or unclear. Settle it first.");
   }
   const payment = order.payments.find((p) => p.saga);
+  // Closing frees the file for another payment, so the client's money goes back first. A refund made at the provider counts too.
+  if (payment && payment.capturedMinor > payment.refundedMinor) throw Errors.conflict("The client's money has not gone back yet. Refund it first, then close the order.");
   return {
     fileId: order.sourceInquiryId,
     sagaId: order.paymentSaga.id,

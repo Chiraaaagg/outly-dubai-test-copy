@@ -230,7 +230,7 @@ const SERIALIZATION_FAILURE = /(?<![\w-])(?:40001|40P01)(?![\w-])|could not seri
  * path can raise an unknown-request error carrying the raw SQLSTATE; both are
  * the same retryable race and must not become a 500.
  */
-function isSerializationFailure(error: unknown): boolean {
+export function isSerializationFailure(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
     if (error.code === "P2034") return true;
     const metaCode = (error.meta as { code?: unknown } | undefined)?.code;

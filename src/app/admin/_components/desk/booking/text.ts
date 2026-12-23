@@ -1,3 +1,4 @@
+import type { ActionResult } from "@/app/admin/_actions/result";
 import type { DeskCheck, DeskChangedField, DeskDraft, DeskFileView, DeskLineDraft, DeskOfferDetail, DeskPhase } from "@/server/staffdesk/contracts";
 import { fmtDayTime } from "../format";
 
@@ -25,6 +26,14 @@ export function messageWithLink(message: string, url: string): string {
 
 /** The message as shown: the address itself is long and says nothing to the agent. */
 export const messageWithoutLink = (message: string, url: string | null): string => (url ? message.replace(url, "").trim() : message);
+
+/** A refused approval in words for the manager: these two limits are the seller's, not theirs. */
+export function approvalRefused<T>(r: ActionResult<T>): ActionResult<T> {
+  if (r.ok) return r;
+  if (r.code === "over_daily_limit") return { ...r, message: "This agent is over today's limit.", recovery: "Hand the booking over to a colleague, who sends it for approval again." };
+  if (r.code === "not_pilot_user") return { ...r, message: "This agent is not on the list of people who may take payments yet.", recovery: "Hand the booking over to a colleague who is." };
+  return r;
+}
 
 export const waChat = (phoneE164: string): string => `https://wa.me/${phoneE164.replace(/\D/g, "")}`;
 

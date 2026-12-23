@@ -11,6 +11,7 @@ import type { DeskActor, DeskFileView } from "@/server/staffdesk/contracts";
 import { deskActorFrom } from "@/server/staffdesk/desk-actor";
 import { deskRefusalCode } from "@/server/staffdesk/desk-refusal";
 import { deskStatusService } from "@/server/staffdesk/desk-status.service";
+import { mayOpenInquiries } from "../access";
 
 export const metadata: Metadata = { title: { absolute: "Desk booking · OUTLYY Admin" } };
 
@@ -24,7 +25,7 @@ export const dynamic = "force-dynamic";
 
 export default async function DeskBookingPage({ params }: { params: Promise<{ inquiryId: string }> }) {
   const session = await requirePage("desk.use");
-  if (!env().STAFF_DESK_ENABLED) return <DeskOff />;
+  if (!env().STAFF_DESK_ENABLED) return <DeskOff inquiries={mayOpenInquiries(session.actor)} />;
   const { inquiryId } = await params;
 
   const view = await readBooking(deskActorFrom(session), inquiryId);

@@ -8,6 +8,7 @@ import { env } from "../lib/env";
 import { Errors } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
 import { enqueueCrmSync } from "../crm/crm.outbox";
+import { isSerializationFailure } from "../services/auth.service";
 import { capabilityService } from "../services/capability.service";
 import { normaliseContact } from "../services/contact-verification.service";
 import { documentService } from "../services/document.service";
@@ -250,7 +251,7 @@ export const deskDeliveryService: DeskDeliveryService = {
    * Called by the contact service, which has already decided who may ask.
    */
   async onEmailChecked(fileId: string): Promise<void> {
-    const done = await prisma.$transaction(async (tx) => {
+    const apply = () => prisma.$transaction(async (tx) => {
       await lockDeskFile(tx, fileId);
       const [file, lead, order] = await Promise.all([
         tx.deskFile.findUnique({ where: { inquiryId: fileId } }),
@@ -287,6 +288,11 @@ export const deskDeliveryService: DeskDeliveryService = {
       await enqueueCrmSync(tx, [{ type: "inquiry", id: fileId }]);
       return { orderId: order.id, again };
     }, TX_OPTIONS);
+    // The supplier's confirmation takes the order before the lead (`markDeskLeadWon`), this takes the lead first.
+    const done = await apply().catch((error: unknown) => {
+      if (!isSerializationFailure(error)) throw error;
+      return apply();
+    });
     if (done) await notificationService.onDeskAddressChecked(done);
   },
 };

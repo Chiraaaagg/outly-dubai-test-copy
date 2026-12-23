@@ -543,15 +543,24 @@ export async function eraseSubjectRows(tx: Tx, plan: ErasurePlan): Promise<Erasu
   if (looseQuoteIds.length) quoteOr.push({ usedByOrderId: null, id: { in: looseQuoteIds } });
   // A staff quote names its Desk file in the request, not a customer (doc 31).
   for (const inquiryId of records.inquiryIds) quoteOr.push({ usedByOrderId: null, ownerKind: "staff", request: { path: ["deskFileId"], equals: inquiryId } });
-  const quoteRows = quoteOr.length ? await tx.quote.findMany({ where: { OR: quoteOr }, select: { id: true, lines: true } }) : [];
+  const quoteRows = quoteOr.length ? await tx.quote.findMany({ where: { OR: quoteOr }, select: { id: true, lines: true, request: true } }) : [];
   let quotesScrubbed = 0;
+  let requestsScrubbed = 0;
   for (const q of quoteRows) {
     const lines = clearPickupHotelNames(q.lines);
-    if (!lines) continue;
-    await tx.quote.update({ where: { id: q.id }, data: { lines } });
-    quotesScrubbed += 1;
+    // A staff quote's request repeats the Desk draft, hotel name included; the website's keeps the hotel id only.
+    const asked = q.request as Record<string, unknown> | null;
+    const requestLines = clearPickupHotelNames(asked?.lines);
+    if (!lines && !requestLines) continue;
+    await tx.quote.update({
+      where: { id: q.id },
+      data: { ...(lines ? { lines } : {}), ...(requestLines ? { request: { ...asked, lines: requestLines } as Prisma.InputJsonValue } : {}) },
+    });
+    if (lines) quotesScrubbed += 1;
+    if (requestLines) requestsScrubbed += 1;
   }
   if (quotesScrubbed) note("quotes", "lines.pickup.hotelName");
+  if (requestsScrubbed) note("quotes", "request.lines.pickup.hotelName");
 
   // Supplier attempts of erased orders: the guest name, and any contact an adapter put in the request.
   // Personal columns only, never `state` (SUP-20), and only on settled, unflagged attempts: an open one is an

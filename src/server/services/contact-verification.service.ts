@@ -440,6 +440,10 @@ const DESK_SUBJECT_PREFIX = "dsk:v1:";
 const DESK_PER_STAFF_LIMIT = 20;
 const DESK_PER_FILE_LIMIT = 5;
 const DESK_GLOBAL_LIMIT = 60;
+/** Codes and tickets share the day's email allowance, so one account or one file cannot use it up. */
+const DESK_PER_STAFF_DAY_LIMIT = 40;
+const DESK_PER_FILE_DAY_LIMIT = 10;
+const DAY_SECONDS = 86_400;
 const DESK_VERIFY_PER_FILE_LIMIT = 15;
 /** Codes one payment link may send: codes and tickets share the day's email allowance. */
 export const DESK_CODES_PER_LINK = 3;
@@ -468,8 +472,10 @@ export const deskEmailCodes = {
       if (!perLink.allowed) throw Errors.rateLimited(perLink.retryAfterSeconds);
     } else {
       await enforceRateLimit({ key: `desk_code:staff:${input.sender.staffId}`, limit: DESK_PER_STAFF_LIMIT, windowSeconds: WINDOW_SECONDS });
+      await enforceRateLimit({ key: `desk_code:staff_day:${input.sender.staffId}`, limit: DESK_PER_STAFF_DAY_LIMIT, windowSeconds: DAY_SECONDS });
     }
     await enforceRateLimit({ key: `desk_code:file:${input.fileId.toLowerCase()}`, limit: DESK_PER_FILE_LIMIT, windowSeconds: WINDOW_SECONDS });
+    await enforceRateLimit({ key: `desk_code:file_day:${input.fileId.toLowerCase()}`, limit: DESK_PER_FILE_DAY_LIMIT, windowSeconds: DAY_SECONDS });
     await enforceRateLimit({ key: `desk_code:contact:${hash.slice(0, 16)}`, limit: e.OTP_RATE_LIMIT_PER_PHONE_PER_15MIN, windowSeconds: WINDOW_SECONDS });
     await enforceRateLimit({ key: "desk_code:global", limit: DESK_GLOBAL_LIMIT, windowSeconds: WINDOW_SECONDS });
 

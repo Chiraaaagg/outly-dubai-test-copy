@@ -23,7 +23,7 @@ vi.mock("next/link", async () => {
 });
 vi.mock("@/app/admin/_actions/desk", () => {
   const names = [
-    "approve", "cancelLink", "cancelPayment", "changeTicketEmail", "checkEmailCode", "checkPrice", "colleagues", "deskStatus", "getOffer", "giveTicketMyself", "handOver", "linkCopied", "moveToManual",
+    "approve", "cancelLink", "cancelPayment", "changeTicketEmail", "checkEmailCode", "checkPrice", "colleagues", "createBooking", "deskStatus", "getOffer", "giveTicketMyself", "handOver", "linkCopied", "moveToManual",
     "pickupHotels", "refreshForApproval", "replaceLink", "requestApproval", "resendTicket", "reviewChange", "searchOffers", "sendEmailCode", "sendPaymentLink", "startTimes", "takePayment", "ticketChatOpened",
     "updateClient", "updateDraft", "useEmail", "withdrawApproval",
   ];
@@ -88,7 +88,8 @@ describe("before payment", () => {
 
   it("priced: total, terms, seats and both ways to pay", () => {
     const out = text(viewOf("priced"));
-    for (const words of ["AED 625.00", "Price held 8:00", "Checked 13:58. 14 seats left. VAT included.", "Free cancellation until", "Within policy", "Take payment", "Send payment link", "Client's email code", "Give the ticket myself"]) expect(out).toContain(words);
+    expect(text(viewOf("priced", { can: { moveToManual: false } }))).not.toContain("Client cannot pay by card");
+    for (const words of ["AED 625.00", "Price held 8:00", "Checked 13:58. 14 seats left. VAT included.", "Free cancellation until", "Within policy", "Take payment by QR", "Send payment link", "Client's email code", "Give the ticket myself", "Client cannot pay by card"]) expect(out).toContain(words);
   });
 
   it("priced: the old and the new total when the price moved", () => {
@@ -107,11 +108,21 @@ describe("before payment", () => {
 
   it("delivery: nothing asked without an email, and by staff after one press", () => {
     const client = { ...viewOf("priced").client, email: null };
-    expect(text(viewOf("priced", { client }))).toContain("No email, so the ticket goes on paper or by WhatsApp.");
+    expect(text(viewOf("priced", { client }))).toContain("No email, so you give the ticket: print it or send it in the chat. Add an email under Client to send it there.");
     const mine = text(viewOf("priced", { delivery: { choice: "by_staff", emailChecked: false, codeSentAt: null } }));
     expect(mine).toContain("You give the ticket yourself.");
     expect(mine).not.toContain("Client's email code");
     expect(text(viewOf("priced", { delivery: { choice: "email", emailChecked: true, codeSentAt: null } }))).toContain("Address checked.");
+  });
+
+  it("someone who may not sell reads why once, and gets no way to pay and no code to ask for", () => {
+    const none = { takePayment: false, sendLink: false };
+    const out = text(viewOf("priced", { sellStop: "not_pilot_user", needsApproval: true, can: none }));
+    expect(out.match(/You are not on the list of people who may take payments yet\./g)).toHaveLength(1);
+    expect(out).toContain("hand it over to a colleague who is");
+    expect(out).not.toMatch(/Take payment|Send payment link|Send for approval|manager's approval|Client's email code/);
+    expect(text(viewOf("approved", { sellStop: "limits_missing", can: none }))).toMatch(/The approval ends at 14:59\..*The Desk limits are not set\. Tell an admin\./);
+    expect(text(viewOf("priced"))).not.toContain("may take payments yet");
   });
 
   it("costs show only to people who may see them", () => {
@@ -145,7 +156,15 @@ describe("approval", () => {
   });
 
   it("approved: who, when and until when", () => {
-    expect(text(viewOf("approved", { needsApproval: true }))).toContain("Approved by Test Manager, 13:59. Take the payment before 14:59.");
+    expect(text(viewOf("approved", { needsApproval: true }))).toContain("Approved by Test Manager, 13:59. Take payment or send the link before 14:59.");
+    expect(text(viewOf("approved", { needsApproval: true, can: { sendLink: false } }))).toContain("13:59. Take payment before 14:59.");
+  });
+
+  it("a manager's own sale: approved by either way to pay, and no amount is named", () => {
+    const own = (sendLink: boolean) => text(viewOf("priced", { needsApproval: true, can: { approve: true, sendLink } }));
+    expect(own(true)).toContain("You approve it by taking the payment or sending the link.");
+    expect(own(false)).toContain("You approve it by taking the payment.");
+    expect(own(true)).not.toMatch(/2,500/);
   });
 });
 
@@ -175,14 +194,17 @@ describe("payment", () => {
     expect(out).not.toContain("Read this to the client");
   });
 
-  it("a link: copy, chat and only Cancel link while it is live", () => {
-    const out = text(viewOf("awaiting", { payment: linkPayment(), linkFirst: true, linkMessage: "Hi Test, here's the payment link." }));
-    for (const words of ["Hi Test, here's the payment link.", "Copy message", "WhatsApp chat", "Cancel link", "Total, paid in AED"]) expect(out).toContain(words);
-    expect(out).not.toMatch(/Cancel this payment|Replace link|Take payment/);
+  it("a link: copy, chat, and two quiet ways to end it while it is live", () => {
+    const live = { payment: linkPayment(), linkFirst: true, linkMessage: "Hi Test, here's the payment link." };
+    const out = text(viewOf("awaiting", { ...live, can: { sendLink: true } }));
+    for (const words of ["Hi Test, here's the payment link.", "Copy message", "WhatsApp chat", "Cancel link", "Replace link", "Total, paid in AED"]) expect(out).toContain(words);
+    expect(out).not.toMatch(/Cancel this payment|Take payment|needs an approval/);
+    expect(text(viewOf("awaiting", live))).not.toContain("Replace link");
+    expect(text(viewOf("awaiting", { ...live, needsApproval: true, can: { sendLink: true } }))).toContain("Replacing closes this link. The new one needs an approval first.");
   });
 
   it("ended and changed links", () => {
-    expect(text(viewOf("link_ended"))).toMatch(/The link has ended.*Replace link/);
+    expect(text(viewOf("link_ended"))).toMatch(/The link has ended.*Replace link.*Check price again.*the client can also pay by QR/);
     expect(text(viewOf("link_changed"))).toMatch(/The price changed before the client paid.*AED 625\.00.*AED 650\.00.*Check price for a new link/);
     const gone = text(viewOf("link_changed", { linkChange: { fromMinor: 62_500, toMinor: null }, label: { text: "No seats left", next: "Tell the client, choose another time" } }));
     expect(gone).toContain("No seats left");
@@ -225,6 +247,19 @@ describe("after payment", () => {
     expect(out).not.toContain("not confirmed yet");
   });
 
+  it("the address can be added or corrected while the ticket is pending, but not before the charge", () => {
+    for (const phase of ["captured", "external_wait", "confirmed", "ticket_ready"] as const) expect(text(viewOf(phase)), phase).toContain("Change email");
+    expect(text(viewOf("captured", { client: { ...viewOf("captured").client, email: null } }))).toContain("Email the ticket");
+    expect(text(viewOf("authorized"))).not.toMatch(/Change email|Email the ticket/);
+    expect(text(viewOf("captured", { can: { changeEmail: false } }))).not.toContain("Change email");
+  });
+
+  it("a booked sale leads to a new booking for the same client", () => {
+    for (const phase of ["confirmed", "ticket_ready"] as const) expect(text(viewOf(phase)), phase).toContain("Start another booking for this client");
+    expect(html(viewOf("confirmed", { client: { ...viewOf("confirmed").client, phoneFull: null } }))).toMatch(/<a[^>]*href="\/admin\/desk"[^>]*>.*New booking/);
+    for (const phase of ["captured", "external_wait", "attention", "priced"] as const) expect(text(viewOf(phase)), phase).not.toContain("Start another booking");
+  });
+
   it("not booked: never reads as booked, and says what happened to the money", () => {
     expect(text(viewOf("not_booked_released"))).toContain("Your card wasn't charged; the hold will drop off.");
     const refunding = text(viewOf("not_booked_refunding"));
@@ -237,7 +272,8 @@ describe("after payment", () => {
   it("attention stops everything", () => {
     const out = text(viewOf("attention"));
     expect(out).toContain("Do not book again and do not take another payment.");
-    expect(out).not.toMatch(/Take payment|Send payment link|Check price/);
+    expect(out).not.toMatch(/Take payment|Send payment link|Check price|Open the booking page/);
+    expect(html(viewOf("attention", { bookingHref: "/admin/bookings/OUT-TEST-1" }))).toMatch(/href="\/admin\/bookings\/OUT-TEST-1"[^>]*>Open the booking page/);
   });
 
   it("manual: points to the form", () => {

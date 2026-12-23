@@ -248,6 +248,21 @@ describe.skipIf(!dbEnabled)("payment link routes: privacy and separation from ti
     expect(statuses[60]).toBe(429);
   });
 
+  // One retry, for the same reason.
+  it("one link is read 120 times a minute from any number of addresses, known or not, and is counted by its hash", { retry: 1 }, async () => {
+    const { memoryRateLimit } = await import("@/server/lib/rate-limit");
+    for (const token of [(await sentLink()).token, randomToken(32)]) {
+      const statuses: number[] = [];
+      for (let i = 0; i < 121; i++) statuses.push((await post("view", { token })).status);
+      expect(statuses.slice(0, 120).every((s) => s === 200)).toBe(true);
+      expect(statuses[120]).toBe(429);
+      // The full counter is the one under the hash.
+      expect(memoryRateLimit({ key: `pay.view.token:${sha256Hex(`pay_view:${token}`)}`, limit: 120, windowSeconds: 60 }).allowed).toBe(false);
+    }
+    // Another link is not held back by them.
+    expect((await post("view", { token: (await sentLink()).token })).status).toBe(200);
+  });
+
   it("the email code goes to the typed address only, and a wrong code says so", async () => {
     const link = await sentLink();
     expect((await post("email-code", { token: link.token, email: "zz-else@outlyy.test" })).status).toBe(422);

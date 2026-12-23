@@ -1,10 +1,14 @@
+import type { Prisma as Db } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { assertDisposableDb, cleanupPeople, createStaff, dbEnabled, runId, syntheticPhone, type StaffFixture } from "@/server/__tests__/helpers/fixtures";
 import { setupCustomerFixtures, type CustomerFixtures } from "@/server/__tests__/b5/customer-fixtures";
 import { cleanupBusinessRows, db, forbidNetwork, publishedProduct } from "@/server/__tests__/security/_mercury-fixtures";
 import { resetEnvCache } from "@/server/lib/env";
 import { uuidv7 } from "@/server/lib/ids";
+import type { Permission } from "@/server/lib/permissions";
+import { STAFF_DESK_LIMITS_KEY, type DeskActor } from "../contracts";
 import { cleanupDeskSales, deskActor, deskSale, type DeskSale, type DeskSaleOptions } from "./_delivery-fixtures";
+import { switchLinks, testLimits } from "./_pay-link-fixtures";
 
 /**
  * The Desk's read side on the disposable database (doc 31 §2.14, §2.18 rows
@@ -34,7 +38,16 @@ async function sale(label: string, over: Partial<DeskSaleOptions> = {}): Promise
 const me = () => deskActor(agent, "desk_agent");
 const other = () => deskActor(colleague, "desk_agent");
 const boss = () => deskActor(manager, "desk_approver");
+const plus = (actor: DeskActor, ...more: Permission[]): DeskActor => ({ ...actor, permissions: new Set([...actor.permissions, ...more]) });
 const setSaga = (s: DeskSale, state: string) => prisma.paymentSaga.update({ where: { id: s.sagaId }, data: { state } });
+
+let limitsBefore: Db.JsonValue | undefined;
+/** Null takes the limits away. */
+async function setLimits(pilotStaffIds: string[] | null): Promise<void> {
+  if (!pilotStaffIds) return void (await prisma.setting.deleteMany({ where: { key: STAFF_DESK_LIMITS_KEY } }));
+  const value = testLimits({ pilotStaffIds }) as unknown as Db.InputJsonValue;
+  await prisma.setting.upsert({ where: { key: STAFF_DESK_LIMITS_KEY }, create: { key: STAFF_DESK_LIMITS_KEY, value }, update: { value } });
+}
 
 describe.skipIf(!dbEnabled)("Desk status", () => {
   beforeAll(async () => {
@@ -48,11 +61,14 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
     agent = await createStaff(run, "agent", ["desk_agent"]);
     colleague = await createStaff(run, "colleague", ["desk_agent"]);
     manager = await createStaff(run, "manager", ["desk_approver"]);
+    limitsBefore = (await prisma.setting.findUnique({ where: { key: STAFF_DESK_LIMITS_KEY } }))?.value;
   });
 
   afterAll(async () => {
     vi.restoreAllMocks();
     if (prisma) {
+      await setLimits(null);
+      if (limitsBefore !== undefined) await prisma.setting.create({ data: { key: STAFF_DESK_LIMITS_KEY, value: limitsBefore as Db.InputJsonValue } });
       await prisma.opsAlert.deleteMany({ where: { entityId: { in: sales.map((s) => s.sagaId) } } });
       await cleanupDeskSales(prisma, fx, sales);
       await cleanupBusinessRows(run);
@@ -92,8 +108,67 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
       const view = await desk.view(me(), s.fileId);
       expect(view.status.phase).toBe("attention");
       expect(view.status.label.text).toBe("Outcome unknown");
-      expect(view.can).toMatchObject({ edit: false, takePayment: false, sendLink: false });
+      expect(view.can).toMatchObject({ edit: false, takePayment: false, sendLink: false, changeEmail: false });
+      // The booking page is for a manager who can open it.
+      expect(view.bookingHref).toBeNull();
+      expect((await desk.view(boss(), s.fileId)).bookingHref).toBeNull();
+      expect((await desk.view(plus(me(), "orders.view_all"), s.fileId)).bookingHref).toBeNull();
+      expect((await desk.view(plus(boss(), "orders.view_all"), s.fileId)).bookingHref).toBe(`/admin/bookings/${s.reference}`);
     }
+  });
+
+  it("offers a way to pay only to people in the pilot, and a link only while links are on", async () => {
+    // The payment failed before anything was charged, and the price was checked again since.
+    const s = await sale("sell", { ticket: false, bookingState: null, orderStatus: "pending_payment", capturedMinor: 0n });
+    await prisma.order.update({ where: { id: s.id }, data: { status: "payment_failed", placedAt: new Date(Date.now() - 60 * 60_000) } });
+    await setSaga(s, "failed");
+    await prisma.deskFile.update({
+      where: { inquiryId: s.fileId },
+      data: { lastCheck: { AED: { quoteId: uuidv7(), currency: "AED", totalMinor: 45_000, totalAedMinor: 45_000, checkedAt: new Date(Date.now() - 60_000).toISOString(), expiresAt: new Date(Date.now() + 5 * 60_000).toISOString() } } },
+    });
+    const now = async (actor = me()) => {
+      const { status, sellStop, can } = await desk.view(actor, s.fileId);
+      expect(status.phase).toBe("priced");
+      return { sellStop, pay: can.takePayment, link: can.sendLink };
+    };
+
+    switchLinks(true);
+    await setLimits([agent.id]);
+    expect(await now()).toEqual({ sellStop: null, pay: true, link: true });
+    expect(await desk.sellStop(me())).toBeNull();
+    // A manager outside the pilot sells nothing either.
+    expect(await now(boss())).toEqual({ sellStop: "not_pilot_user", pay: false, link: false });
+    expect(await desk.sellStop(other())).toBe("not_pilot_user");
+
+    const { token } = await desk.status(me(), s.fileId);
+    switchLinks(false);
+    expect(await now()).toEqual({ sellStop: null, pay: true, link: false });
+    // An open screen hears of it.
+    expect((await desk.status(me(), s.fileId)).token).not.toBe(token);
+
+    await setLimits(null);
+    expect(await now()).toEqual({ sellStop: "limits_missing", pay: false, link: false });
+    expect(await desk.sellStop(me())).toBe("limits_missing");
+  });
+
+  it("the address may change once the money is in, and only a booked file counts as sold", async () => {
+    const s = await sale("address", { ticket: false, bookingState: "awaiting_payment", orderStatus: "pending_payment", capturedMinor: 0n });
+    await prisma.payment.update({ where: { id: s.paymentId }, data: { authorizedAt: new Date(), capturedAt: null } });
+    await setSaga(s, "reserved");
+    expect((await desk.view(me(), s.fileId)).can.changeEmail).toBe(false);
+
+    await prisma.payment.update({ where: { id: s.paymentId }, data: { capturedMinor: 45_000n, capturedAt: new Date() } });
+    await prisma.order.update({ where: { id: s.id }, data: { status: "paid" } });
+    await setSaga(s, "confirm_pending");
+    expect((await desk.view(me(), s.fileId)).can.changeEmail).toBe(true);
+    // Paid and not booked yet: the way on is still this booking, not a second one.
+    expect(await desk.sold(me(), s.fileId)).toBe(false);
+
+    const booked = await sale("sold");
+    expect((await desk.view(me(), booked.fileId)).can.changeEmail).toBe(true);
+    // A colleague who types the same phone number learns only this.
+    expect(await desk.sold(other(), booked.fileId)).toBe(true);
+    expect(await desk.sold(me(), uuidv7())).toBe(false);
   });
 
   it("shows a file to its people and to managers only", async () => {

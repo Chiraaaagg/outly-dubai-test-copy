@@ -69,21 +69,21 @@ const LABELS: Record<DeskPhase, Omit<DeskLabel, "rank">> = {
   refused: { text: "Cannot be booked here", tone: "warning", next: "Use the manual form" },
   priced: { text: "Price checked", tone: "neutral", next: "Take payment or send a link" },
   approval_requested: { text: "Waiting for approval", tone: "info", next: "Wait for the manager" },
-  approved: { text: "Approved", tone: "success", next: "Take payment" },
+  approved: { text: "Approved", tone: "success", next: "Take payment or send the link" },
   awaiting: { text: "Awaiting payment", tone: "info", next: "Client pays by QR" },
-  link_ended: { text: "Link ended", tone: "warning", next: "Replace the link" },
+  link_ended: { text: "Link ended", tone: "warning", next: "Replace the link, or check the price again" },
   link_changed: { text: "Price changed", tone: "warning", next: "Tell the client, send a new link" },
   payment_ended: { text: "Payment time ended", tone: "warning", next: "Open a new payment page" },
   authorized: { text: "Card approved, not charged yet", tone: "info", next: "Wait. Do not book again" },
   captured: { text: "Payment received", tone: "info", next: "Wait. TravelDesk is confirming" },
   external_wait: { text: "Waiting for the operator", tone: "info", next: "Wait up to 30 minutes. Do not book again" },
   confirmed: { text: "Booked, ticket pending", tone: "info", next: "Wait for the ticket" },
-  ticket_ready: { text: "Ticket ready", tone: "success", next: "Print the ticket" },
+  ticket_ready: { text: "Ticket ready", tone: "success", next: "Give the ticket: print it or send it in the chat" },
   not_booked_released: { text: "Not booked, card not charged", tone: "warning", next: "Offer another time or activity" },
   not_booked_refunding: { text: "Not booked, refund started", tone: "warning", next: "Give the client the amount, offer another time" },
   not_booked_refunded: { text: "Not booked, refunded", tone: "neutral", next: "Offer another time or activity" },
   attention: { text: "Outcome unknown", tone: "danger", next: "Call a manager. Do not book again" },
-  manual: { text: "Moved to manual form", tone: "neutral", next: "A team lead finishes it" },
+  manual: { text: "Moved to manual form", tone: "neutral", next: "A team lead, operations or an admin finishes it" },
 };
 
 export const ALL_PHASES = Object.keys(LABELS) as DeskPhase[];
@@ -130,7 +130,9 @@ export function viewOf(phase: DeskPhase, over: Partial<Omit<DeskFileView, "can" 
     },
     log: [{ at: at(-30), who: "Test Agent", text: "Started the booking" }],
     websiteHotel: null,
-    can: { edit, takePayment: sells, sendLink: sells || phase === "link_ended" || phase === "link_changed", approve: false, cancelPayment: phase === "awaiting", handOver: phase !== "manual", moveToManual: edit, seeCosts: false, ...can },
+    sellStop: null,
+    bookingHref: null,
+    can: { edit, takePayment: sells, sendLink: sells || phase === "link_ended" || phase === "link_changed", approve: false, cancelPayment: phase === "awaiting", handOver: phase !== "manual", moveToManual: edit, changeEmail: PAID.has(phase) && phase !== "authorized", seeCosts: false, ...can },
     pollAfterMs: 5000,
   };
   if (phase === "awaiting" || PAID.has(phase) || phase === "payment_ended" || phase.startsWith("not_booked") || phase === "attention") base.payment = qrPayment(phase === "awaiting" ? {} : { url: null });

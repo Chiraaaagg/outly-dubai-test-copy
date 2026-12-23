@@ -9,11 +9,14 @@ import { Alert } from "@/components/ui/primitives";
 import type { DeskFileView, DeskPhase } from "@/server/staffdesk/contracts";
 import { fmtDayTime, fmtMinor } from "../format";
 import { refusalText } from "../home/reach";
+import { SellStop } from "../sell-stop";
+import { AnotherBooking } from "./another-booking";
 import { Delivery } from "./delivery";
-import { wayBack, type NextStep } from "./next-step";
+import { replaceStep, wayBack, type NextStep } from "./next-step";
 import { LinkPayment, QrPayment } from "./payment";
 import { ApprovalChanges, ApprovalNote, Approved, NeedsApproval, Policy, PriceChanged, Terms, Total } from "./pieces";
 import { Progress } from "./progress";
+import { isBooked } from "./text";
 import type { Runner } from "./use-desk-file";
 
 export interface RailProps {
@@ -111,8 +114,9 @@ export function Rail(props: RailProps) {
 
 const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
 
-/** Only where a payment can start now. */
+/** Only where this person can start a payment now. */
 export function deliveryShown(view: DeskFileView, phase: DeskPhase): boolean {
+  if (view.sellStop) return false;
   return phase === "approved" || (phase === "priced" && (!view.needsApproval || view.can.approve));
 }
 
@@ -123,7 +127,7 @@ function inCodeField({ runner, view, phase, live }: RailProps): boolean {
 }
 
 function Body(props: RailProps & { mainButton: ReactNode }) {
-  const { view, phase, now, runner, mainButton, qr } = props;
+  const { view, phase, now, runner, mainButton, qr, second, onStep } = props;
   const { payment, status } = view;
   switch (phase) {
     case "draft":
@@ -135,7 +139,7 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
       return view.check ? <Priced {...props} /> : <BeforePrice {...props} />;
     case "awaiting":
       if (payment?.kind === "qr") return <QrPayment view={view} payment={payment} now={now} qr={qr} busy={runner.busy} mainButton={mainButton} onCancel={props.onCancelPayment} onManual={props.onManual} />;
-      if (payment?.kind === "link") return <LinkPayment key={payment.linkId} view={view} payment={payment} now={now} busy={runner.busy} onCancel={props.onCancelLink} />;
+      if (payment?.kind === "link") return <LinkPayment key={payment.linkId} view={view} payment={payment} now={now} busy={runner.busy} onCancel={props.onCancelLink} replace={replaceStep(view)} onReplace={onStep} />;
       return <Said view={view} />;
     case "link_ended":
       return (
@@ -144,8 +148,11 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
           <p className="text-sm text-ink-700">
             {payment ? `Ended ${fmtDayTime(payment.expiresAt)}. ` : ""}Nothing was paid. The client sees &quot;This link has ended. Message us for a new one.&quot;
           </p>
-          {mainButton}
-          <p className="text-sm text-ink-600">Price and seats are checked again first.</p>
+          <div className="space-y-2">
+            {mainButton}
+            <SecondButton step={second} runner={runner} onStep={onStep} />
+          </div>
+          <p className="text-sm text-ink-600">Price and seats are checked again first.{view.sellStop ? "" : " After the check the client can also pay by QR."}</p>
         </>
       );
     case "link_changed":
@@ -171,7 +178,12 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
     case "external_wait":
     case "confirmed":
     case "ticket_ready":
-      return <Progress view={view} phase={phase} now={now} runner={props.side} mainButton={mainButton} />;
+      return (
+        <>
+          <Progress view={view} phase={phase} now={now} runner={props.side} mainButton={mainButton} />
+          {isBooked(phase) ? <AnotherBooking client={view.client} /> : null}
+        </>
+      );
     case "not_booked_released":
     case "not_booked_refunding":
     case "not_booked_refunded":
@@ -194,7 +206,17 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
       );
     case "attention":
       return (
-        <Alert tone="danger" title={status.label.text}>
+        <Alert
+          tone="danger"
+          title={status.label.text}
+          action={
+            view.bookingHref ? (
+              <Link href={view.bookingHref} className="inline-flex min-h-11 items-center font-semibold underline underline-offset-4">
+                Open the booking page
+              </Link>
+            ) : null
+          }
+        >
           <p>{sentence(status.label.next)}</p>
           <p className="mt-1.5 font-semibold">Do not book again and do not take another payment.</p>
           <Tell view={view} phase={phase} />
@@ -234,6 +256,16 @@ function Said({ view }: { view: DeskFileView }) {
   );
 }
 
+/** The other way on, under the main button. */
+function SecondButton({ step, runner, onStep }: { step: NextStep | null; runner: Runner; onStep: (step: NextStep) => void }) {
+  if (!step) return null;
+  return (
+    <Button block variant="outline" disabled={step.disabled || runner.busy !== null} loading={runner.busy === step.kind} loadingLabel={step.busy} onClick={() => onStep(step)}>
+      {step.label}
+    </Button>
+  );
+}
+
 function BeforePrice({ view, phase, now, live, runner, mainButton, onRefusedToManual }: RailProps & { mainButton: ReactNode }) {
   const refusal = phase === "refused" ? view.refusal : null;
   return (
@@ -263,13 +295,14 @@ function BeforePrice({ view, phase, now, live, runner, mainButton, onRefusedToMa
   );
 }
 
-function Priced({ view, phase, now, live, runner, side, mainButton, second, rechecked, onStep, onReview }: RailProps & { mainButton: ReactNode }) {
+function Priced({ view, phase, now, live, runner, side, mainButton, second, rechecked, onStep, onReview, onManual }: RailProps & { mainButton: ReactNode }) {
   const { approval, check } = view;
   if (!check) return null;
   const manager = view.can.approve;
   const asked = phase === "approval_requested" || phase === "approved";
   const changes = asked ? (approval?.changes ?? []) : [];
   const rechecking = runner.busy === "recheck";
+  const selling = phase === "priced" || phase === "approved";
   return (
     <>
       {changes.length ? (
@@ -292,16 +325,18 @@ function Priced({ view, phase, now, live, runner, side, mainButton, second, rech
       <Terms check={check} />
       <Policy check={check} cost={view.can.seeCosts ? view.cost : null} />
       {phase === "approval_requested" && approval ? <ApprovalNote approval={approval} manager={manager} rechecking={rechecking} ready={live && rechecked} /> : null}
-      {phase === "approved" && approval ? <Approved approval={approval} /> : null}
-      {phase === "priced" && view.needsApproval ? <NeedsApproval manager={manager} /> : null}
+      {phase === "approved" && approval ? <Approved approval={approval} pay={view.can.takePayment} link={view.can.sendLink} /> : null}
+      {phase === "priced" && view.needsApproval && !view.sellStop ? <NeedsApproval manager={manager} link={view.can.sendLink} /> : null}
+      {selling && view.sellStop ? <SellStop stop={view.sellStop} /> : null}
       {live && deliveryShown(view, phase) ? (
         <Delivery view={view} runner={side} payError={runner.failure?.code === "email_not_checked" ? runner.failure.message : null} onTyping={runner.clearFailure} />
       ) : null}
       <div className="space-y-2">
         {mainButton}
-        {second ? (
-          <Button block variant="outline" disabled={runner.busy !== null} loading={runner.busy === second.kind} loadingLabel={second.busy} onClick={() => onStep(second)}>
-            {second.label}
+        <SecondButton step={second} runner={runner} onStep={onStep} />
+        {selling && onManual ? (
+          <Button block variant="ghost" disabled={runner.busy !== null} onClick={onManual}>
+            Client cannot pay by card
           </Button>
         ) : null}
       </div>
@@ -316,6 +351,7 @@ function LinkChanged({ view, mainButton }: { view: DeskFileView; mainButton: Rea
   // No new total: it cannot be sold any more. The same total: a time or the terms moved.
   const gone = linkChange !== null && to === null;
   const moved = linkChange !== null && to !== null && to !== linkChange.fromMinor;
+  const then = view.can.sendLink ? "send a new link" : "check the price again";
   return (
     <>
       {linkChange && to !== null && moved ? (
@@ -326,7 +362,7 @@ function LinkChanged({ view, mainButton }: { view: DeskFileView; mainButton: Rea
         </Alert>
       )}
       <p className="text-sm text-ink-700">
-        No payment started. {gone ? "Change the date, time or guests, then send a new link." : `Tell the client ${moved ? "the new price" : "what changed"}, then send a new link.`}
+        No payment started. {gone ? `Change the date, time or guests, then ${then}.` : `Tell the client ${moved ? "the new price" : "what changed"}, then ${then}.`}
       </p>
       {mainButton}
     </>

@@ -105,21 +105,29 @@ export function ApprovalNote({ approval, manager, rechecking, ready }: { approva
   );
 }
 
-export function Approved({ approval }: { approval: DeskApprovalView }) {
+/** What the approval is good for. `pay` and `link` are what the server lets this person do. */
+function approvedFor(pay: boolean, link: boolean, until: string): string {
+  if (!pay && !link) return `The approval ends at ${until}.`;
+  return `${pay && link ? "Take payment or send the link" : pay ? "Take payment" : "Send the link"} before ${until}.`;
+}
+
+export function Approved({ approval, pay, link }: { approval: DeskApprovalView; pay: boolean; link: boolean }) {
   if (!approval.approvedAt) return null;
   return (
     <div className="space-y-2">
       <p className="flex items-start gap-2 text-sm font-semibold text-[var(--color-success)]">
         <Check aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
         <span>
-          Approved{approval.approvedBy ? ` by ${approval.approvedBy}` : ""}, {fmtTime(approval.approvedAt)}.{approval.expiresAt ? ` Take the payment before ${fmtTime(approval.expiresAt)}.` : ""}
+          Approved{approval.approvedBy ? ` by ${approval.approvedBy}` : ""}, {fmtTime(approval.approvedAt)}.{approval.expiresAt ? ` ${approvedFor(pay, link, fmtTime(approval.expiresAt))}` : ""}
         </span>
       </p>
-      {approval.changes.length ? <p className="text-sm text-ink-700">Tell the client what changed before you take payment.</p> : null}
+      {approval.changes.length ? <p className="text-sm text-ink-700">Tell the client what changed before they pay.</p> : null}
     </div>
   );
 }
 
-export function NeedsApproval({ manager }: { manager: boolean }) {
-  return <p className="text-sm font-semibold">{manager ? "This total needs an approval. You approve it by taking the payment." : DESK_REFUSALS.needs_approval}</p>;
+/** A manager approves in the same press as either way to pay. `link`: links can be sent. */
+export function NeedsApproval({ manager, link }: { manager: boolean; link: boolean }) {
+  const how = `This total needs an approval. You approve it by taking the payment${link ? " or sending the link" : ""}.`;
+  return <p className="text-sm font-semibold">{manager ? how : DESK_REFUSALS.needs_approval}</p>;
 }

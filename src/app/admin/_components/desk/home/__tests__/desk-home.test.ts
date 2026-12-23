@@ -38,7 +38,7 @@ const row = (over: Partial<DeskListRow> = {}): DeskListRow => ({
 });
 
 type Props = Parameters<typeof DeskHome>[0];
-const render = (over: Partial<Props> = {}) => renderToStaticMarkup(h(DeskHome, { list: { ok: true, data: [] }, loadedAt: 0, me: ME, manager: false, ...over }));
+const render = (over: Partial<Props> = {}) => renderToStaticMarkup(h(DeskHome, { list: { ok: true, data: [] }, loadedAt: 0, me: ME, manager: false, sellStop: null, ...over }));
 
 describe("Desk home", () => {
   it("is one page with one form and one list, and asks nothing about where the client came from", () => {
@@ -62,6 +62,24 @@ describe("Desk home", () => {
     expect(html).toMatch(/>Email<span[^>]*> \(optional\)<\/span>/);
     expect(html.match(/\(optional\)/g)).toHaveLength(1);
     expect(html).toMatch(/<input[^>]*aria-label="Find existing lead"/);
+    expect(html).toMatch(/<input[^>]*id="client-email"[^>]*aria-describedby="client-email-use"|<input[^>]*aria-describedby="client-email-use"[^>]*id="client-email"/);
+    expect(html).toMatch(/id="client-email-use"[^>]*>Needed to email the ticket</);
+  });
+
+  it("one line about the client's details under the button, with nothing to tick", () => {
+    const html = render();
+    expect(html.indexOf('id="client-privacy"')).toBeGreaterThan(html.indexOf("Start booking"));
+    expect(html).toContain("By starting, you confirm the client has been told how we use their details.");
+    expect(html).not.toContain('type="checkbox"');
+  });
+
+  it("tells someone who may not take payments before they start, and leaves the form usable", () => {
+    expect(render()).not.toContain("take payments yet");
+    const html = render({ sellStop: "not_pilot_user" });
+    expect(html.match(/You are not on the list of people who may take payments yet\./g)).toHaveLength(1);
+    expect(html.indexOf("take payments yet")).toBeLessThan(html.indexOf("<form"));
+    expect(html).toContain("Start booking");
+    expect(render({ sellStop: "limits_missing" })).toContain("The Desk limits are not set. Tell an admin.");
   });
 
   it("an agent sees their own list and no link to the sales; a manager sees every open booking and one link", () => {
@@ -149,7 +167,7 @@ describe("the client's details", () => {
 
 describe("existing leads", () => {
   const lead: DeskLead = { id: "l", reference: "INQ-000001", name: "Test Lead", phoneMasked: "+971 •• ••• 0177", note: "Asked about a test activity", deskFile: false };
-  const offer = (over: Partial<DeskLead> = {}) => renderToStaticMarkup(h(LeadOffer, { lead: { ...lead, ...over }, opening: false, onOpen: () => {} }));
+  const offer = (over: Partial<DeskLead> = {}) => renderToStaticMarkup(h(LeadOffer, { lead: { ...lead, ...over }, opening: false, starting: false, onOpen: () => {} }));
 
   it("offers the open lead of a typed phone as a plain button that cannot submit the form", () => {
     const html = offer();
@@ -157,6 +175,16 @@ describe("existing leads", () => {
     expect(html).toContain("Test Lead");
     expect(html).toMatch(/<button type="button"[^>]*>.*Use it/);
     expect(offer({ deskFile: true })).toContain("Open it");
+    expect(offer({ deskFile: true, sold: false })).toContain("Open it");
+  });
+
+  it("a finished sale: another booking from the typed details first, the old one as a plain link", () => {
+    const html = offer({ deskFile: true, sold: true });
+    expect(html).toContain("This phone already has a finished booking");
+    expect(html).toMatch(/<button[^>]*form="new-booking"[^>]*>.*Start another booking for this client/);
+    expect(html).toMatch(/<a[^>]*href="\/admin\/desk\/l"[^>]*>Open the old one/);
+    expect(html).not.toContain("Open it");
+    expect(render()).toContain('<form id="new-booking"');
   });
 
   it("says what the search is doing", () => {

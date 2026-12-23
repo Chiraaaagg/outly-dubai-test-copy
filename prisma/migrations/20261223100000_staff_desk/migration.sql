@@ -14,8 +14,9 @@
 --     a staff basis;
 --   * one booking file has at most one open payment and one open link.
 --
--- Before a hosted apply (doc 31 §2.5), count the rows the new index would
--- cover. If it is not 0, stop and report:
+-- Section 4 counts the orders that already carry the Desk's rail and
+-- collection pair and stops the migration when there are any (doc 31 §2.5).
+-- To know before a hosted apply, run the same count first:
 --   SELECT count(*) FROM orders WHERE rail = 'assisted' AND payment_collection = 'gateway';
 --
 -- Rollback: redeploy the previous build with both Desk switches off. The new
@@ -54,6 +55,19 @@ ALTER TABLE "supplier_bookings" VALIDATE CONSTRAINT "sb_commit_basis_check";
 
 -- 4. One open payment per booking file. Only Desk orders carry this rail and
 -- collection pair: conversion writes manual_link, the website self_serve.
+-- An older order with this pair would be read as a Desk sale, so with any such
+-- order nothing is applied and a person decides what it is.
+DO $$
+DECLARE
+  existing BIGINT;
+BEGIN
+  SELECT count(*) INTO existing FROM "orders" WHERE "rail" = 'assisted' AND "payment_collection" = 'gateway';
+  IF existing <> 0 THEN
+    RAISE EXCEPTION 'staff Desk migration stopped: % order(s) already have rail = assisted and payment_collection = gateway. Only Desk orders may have both. Check these orders before applying it again.', existing
+      USING ERRCODE = 'check_violation';
+  END IF;
+END
+$$;
 CREATE UNIQUE INDEX "orders_one_open_desk_payment" ON "orders" ("source_inquiry_id")
   WHERE "rail" = 'assisted' AND "payment_collection" = 'gateway' AND "status" IN ('pending_payment', 'paid', 'supplier_pending');
 

@@ -38,6 +38,9 @@ describe("SalesReview", () => {
     expect(html).toContain("1,234.50");
     expect(html).toContain('href="/admin/desk/00000000-0000-7000-8000-0000000000a1"');
     expect(html).toMatch(/Mark reviewed<span class="sr-only">: Test Client, OUT-000001<\/span>/);
+    // The note is asked for only when somebody wants to write one.
+    expect(html).toMatch(/Add a note<span class="sr-only">: Test Client, OUT-000001<\/span>/);
+    expect(html).not.toContain("<textarea");
   });
 
   it("has no margin column without a cost, and shows it with one", () => {
@@ -61,7 +64,7 @@ describe("SalesReview", () => {
     expect(html).toMatch(/<a[^>]*aria-current="page"[^>]*>Reviewed<\/a>/);
     expect(html).toContain("Test Manager, Wed 23 Dec, 15:00");
     expect(html).toContain("Checked with the client");
-    expect(html).not.toContain("Mark reviewed");
+    expect(html).not.toMatch(/Mark reviewed|Add a note/);
   });
 
   it("has an empty state for each list and an error state with a retry", () => {

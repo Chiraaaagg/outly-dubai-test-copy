@@ -3535,7 +3535,8 @@ export const supplierBookingService = {
     // Doc 29 Batch 7 (review 92 B7-12; lead decision 24 Nov 2026): a date-only booking whose reservation names another
     // slot than the one sent waits for a human the same way. Only date-only bookings: Batch 0-6 bookings are never held by
     // it (the reserve echo is unproven), and the offer is read only when the ids differ.
-    if (holding && !problem && reservationSlotDiffers(b.timeSlotId, s) && reservationSlotHeld(await this.storedClassKey(b), b.timeSlotId, s)) {
+    // A booking sold on the staff Desk is held whatever its class (doc 31 §2.3): its card is not charged for another time.
+    if (holding && !problem && reservationSlotDiffers(b.timeSlotId, s) && (isStaffBasis(b) || reservationSlotHeld(await this.storedClassKey(b), b.timeSlotId, s))) {
       problem = { errorCode: RESERVATION_SLOT_MISMATCH_CODE, errorMessage: `reserved slot ${s.timeSlotId} vs sent ${b.timeSlotId}` };
     }
     const deadline = holding ? this.holdDeadline(b, s, deps) : null;

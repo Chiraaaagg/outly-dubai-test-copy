@@ -1,8 +1,8 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { requirePermission, SYSTEM_ACTOR, type Actor } from "../lib/actor";
-import { auditFieldChanges } from "../lib/audit";
+import { customerActor, requirePermission, SYSTEM_ACTOR, type Actor } from "../lib/actor";
+import { audit, auditFieldChanges } from "../lib/audit";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
 import { Errors } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
@@ -60,7 +60,8 @@ import type { CancellationIneligibleReason, CancellationRequestStatus, Cancellat
  * `orders.cancel` and `refunds.initiate` may cancel it, the row says
  * `requested_via = staff`, and its refund names the staff member
  * (`refunds.requested_by`). The client can still ask our team (an exception
- * request) but cannot cancel it online.
+ * request) but cannot cancel it online. Whoever asks, the request and the
+ * opened refund are also written on the booking file's own history.
  */
 
 type Db = Tx | typeof prisma;
@@ -444,6 +445,19 @@ function staffRequester(row: { requestedVia: string; eligibility: unknown }): st
   return typeof id === "string" && STAFF_ID.test(id) ? id : null;
 }
 
+type DeskFileAction = "desk.cancel_requested" | "desk.cancel_exception_requested" | "desk.refund_opened";
+
+/**
+ * The row on the booking file's history (doc 31 §2.13), next to the one on the
+ * request itself. Ids and codes only. Call for a Desk item, in the transaction
+ * of the write it describes.
+ */
+async function auditDeskFile(tx: Tx, actor: Actor, action: DeskFileAction, orderId: string, after: Record<string, string>): Promise<void> {
+  const { sourceInquiryId } = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { sourceInquiryId: true } });
+  if (!sourceInquiryId) return;
+  await audit(actor, action, { type: "desk_file", id: sourceInquiryId }, { after: { orderId, ...after } }, tx);
+}
+
 export function createCancellationService(overrides: Partial<CancellationDeps> = {}) {
   const deps: CancellationDeps = { ...defaultDeps, ...overrides };
 
@@ -483,24 +497,32 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const supported = input.kind === "cancel";
     const id = uuidv7();
     // ON CONFLICT DO NOTHING on the one-open-request-per-item index: a double click or a second tab makes one row.
-    const inserted = await prisma.cancellationRequest.createMany({
-      data: [
-        {
-          id,
-          orderId: input.orderId,
-          orderItemId: item.id,
-          supplierBookingId: facts.booking?.id ?? null,
-          kind: supported ? "supported" : "exception",
-          status: supported ? "requested" : "exception_open",
-          requestedVia: input.via,
-          eligibility: eligibilitySnapshot(facts, evaluation, now),
-          reasonCode: supported ? null : evaluation.kind === "not_eligible" ? evaluation.reason : "customer_request",
-          createdAt: now,
-          updatedAt: now,
-        },
-      ],
-      skipDuplicates: true,
-    });
+    const insert = (db: Db) =>
+      db.cancellationRequest.createMany({
+        data: [
+          {
+            id,
+            orderId: input.orderId,
+            orderItemId: item.id,
+            supplierBookingId: facts.booking?.id ?? null,
+            kind: supported ? "supported" : "exception",
+            status: supported ? "requested" : "exception_open",
+            requestedVia: input.via,
+            eligibility: eligibilitySnapshot(facts, evaluation, now),
+            reasonCode: supported ? null : evaluation.kind === "not_eligible" ? evaluation.reason : "customer_request",
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        skipDuplicates: true,
+      });
+    const inserted = isDeskItem(facts)
+      ? await prisma.$transaction(async (tx) => {
+          const r = await insert(tx);
+          if (r.count === 1) await auditDeskFile(tx, customerActor(), supported ? "desk.cancel_requested" : "desk.cancel_exception_requested", input.orderId, { orderItemId: item.id, requestId: id, via: input.via });
+          return r;
+        }, TX_OPTIONS)
+      : await insert(prisma);
     if (inserted.count !== 1) {
       // The other request won; answer with it.
       const other = await openRequestFor(item.id);
@@ -576,6 +598,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         { fields: ["status"], ids: { orderId: input.orderId, orderItemId: input.orderItemId, supplierBookingId: facts.booking?.id ?? null }, codes: { via: "staff", outcome: refusal ?? "eligible" } },
         tx,
       );
+      await auditDeskFile(tx, actor, supported ? "desk.cancel_requested" : "desk.cancel_exception_requested", input.orderId, { orderItemId: input.orderItemId, requestId: id, via: "staff", outcome: refusal ?? "eligible" });
       return true;
     }, TX_OPTIONS);
     if (!inserted) {
@@ -699,7 +722,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       const saga = await sagaPaymentForItem(tx, row.orderItemId);
       const item = await tx.orderItem.findUniqueOrThrow({
         where: { id: row.orderItemId },
-        select: { chargedCurrency: true, chargedAmountMinor: true, discountAllocMinor: true, taxAllocMinor: true, order: { select: { currency: true } } },
+        select: { fulfilmentOrigin: true, chargedCurrency: true, chargedAmountMinor: true, discountAllocMinor: true, taxAllocMinor: true, order: { select: { currency: true } } },
       });
       const amount = itemPayableMinor(item);
       const staffId = staffRequester(row);
@@ -731,6 +754,9 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         // Staff requests only (doc 31 §2.13): the booking tick opens the refund; `requestedBy` says who asked.
         if (staffId) {
           await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_refund_opened", { type: "cancellation_request", id: row.id }, { fields: ["refundId", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, refundId: result.refundId, requestedBy: staffId } }, tx);
+        }
+        if (isDeskItem(item)) {
+          await auditDeskFile(tx, SYSTEM_ACTOR, "desk.refund_opened", row.orderId, { orderItemId: row.orderItemId, requestId: row.id, refundId: result.refundId, ...(staffId ? { requestedBy: staffId } : {}) });
         }
       } else {
         await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refund_failed", reasonCode: result.refusal, attentionRequiredAt: row.attentionRequiredAt ?? now, updatedAt: now } });

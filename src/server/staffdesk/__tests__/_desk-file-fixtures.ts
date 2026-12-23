@@ -96,9 +96,12 @@ export async function deskOrder(run: string, fileId: string, status: "pending_pa
   const prisma = await db();
   const [{ n }] = await prisma.$queryRaw<{ n: bigint }[]>`SELECT nextval('order_ref_seq') AS n`;
   const id = uuidv7();
+  const { leadPhone } = await prisma.inquiry.findUniqueOrThrow({ where: { id: fileId } });
+  const guest = await prisma.guest.create({ data: { id: uuidv7(), phoneE164: leadPhone, fullName: clientName(run) } });
   await prisma.order.create({
     data: {
       id,
+      guestId: guest.id,
       reference: formatReference("OUT", n),
       status,
       rail: "assisted",
@@ -109,7 +112,7 @@ export async function deskOrder(run: string, fileId: string, status: "pending_pa
       totalInr: 0n,
       totalAed: 20_000n,
       leadName: clientName(run),
-      leadPhone: (await prisma.inquiry.findUniqueOrThrow({ where: { id: fileId } })).leadPhone,
+      leadPhone,
       sourceInquiryId: fileId,
       paidAt: status === "paid" ? new Date() : null,
     },

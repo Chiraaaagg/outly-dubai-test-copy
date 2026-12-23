@@ -21,7 +21,7 @@ export function WhenStep({ line, offer, today, onEdit }: { line: DeskLineDraft; 
       <Calendar value={line.serviceDate} onSelect={(serviceDate) => onEdit({ ...line, serviceDate, slotRef: null })} min={offer.firstDate} max={offer.lastDate} today={today} />
       <div className="space-y-5">
         {offer.openDated ? (
-          <p className="text-sm text-ink-700">No time needed. The ticket is valid any time on the day.</p>
+          <p className="text-sm text-ink-700">No start time to choose for this ticket.</p>
         ) : line.serviceDate ? (
           <StartTimes line={line} date={line.serviceDate} onEdit={onEdit} />
         ) : (
@@ -74,7 +74,8 @@ function StartTimes({ line, date, onEdit }: { line: DeskLineDraft; date: string;
         </Button>
       </div>
     );
-  if (ready && ready.slots.length === 0) return <p className="text-sm text-ink-700">No start time to choose on this date.</p>;
+  // Also the answer for an activity sold by date alone, so the date may still be good: the price check knows.
+  if (ready && ready.slots.length === 0) return <p className="text-sm text-ink-700">No start time to choose on this date. Check the price, or choose another date.</p>;
   if (ready && ready.slots.length === 1 && ready.slots[0].seatsLeft !== 0)
     return (
       <p className="text-sm text-ink-700">

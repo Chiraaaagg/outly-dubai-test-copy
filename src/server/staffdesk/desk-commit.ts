@@ -5,7 +5,7 @@ import { supplierGuestName } from "@/lib/guest-name";
 import { PAY_PATH } from "@/lib/pay-link";
 import type { Currency, PaxCount } from "@/lib/types";
 import { dubaiDayStartUtc, dubaiToday } from "@/lib/utils";
-import { requirePermission, SYSTEM_ACTOR } from "../lib/actor";
+import { requirePermission, SYSTEM_ACTOR, type Actor } from "../lib/actor";
 import { audit } from "../lib/audit";
 import { sha256Hex } from "../lib/crypto";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
@@ -68,13 +68,21 @@ import { DESK_APPROVAL_TTL_MS, type DeskActor, type DeskChangedField, type DeskC
 
 const FILE = (fileId: string) => ({ type: "desk_file", id: fileId });
 const CARD = "card";
+const PAYMENT_CANCELLED_ACTION = "desk.payment_cancelled";
 /** Sagas that hold the client's money, or may, without having captured it. */
 const HOLDING_SAGA_STATES = ["authorized", "reserve_pending", "reserved", "capture_unknown"];
 /** Sagas that are giving money back, or stopped. */
 const CLOSING_SAGA_STATES = ["failed", "released", "refunded", "attention", "release_pending", "refund_pending"];
 const RISKY_WINDOW_MS = 15 * 60_000;
+/** Orders whose booking is made: the sale is finished, not in progress. */
+const SOLD_ORDER_STATUSES = ["confirmed", "partially_confirmed", "completed"];
 /** One supplier write, for the queue estimate: the website checkout's own figure. */
 const MUTATION_P95_MS = 30_000;
+
+/** Why a file whose client has paid takes no other sale or change: it is sold, or the booking is still being made. */
+export function paidOrderRefusal(orderStatus: string): "already_sold" | "cancel_too_late" {
+  return SOLD_ORDER_STATUSES.includes(orderStatus) ? "already_sold" : "cancel_too_late";
+}
 
 /* ------------------------------------------------------------------- draft */
 
@@ -318,9 +326,12 @@ export async function dailyCommittedNet(db: DeskDb, staffId: string, now: Date, 
   return (sold._sum.expectedNetAedMinor ?? 0n) + (held._sum.reservedNetAedMinor ?? 0n);
 }
 
-/** Puts everything that counts against one person's day in a line. Take it after `lockDeskFile`, never before. */
+/**
+ * Puts everything that counts against one person's day in a line. Take it after `lockDeskFile`, never before.
+ * NO KEY: a row that names the person (an approval) holds a share of their key, and two such sales must not deadlock.
+ */
 export async function lockStaffUser(tx: Tx, staffId: string): Promise<void> {
-  await tx.$queryRaw`SELECT "id" FROM "admin_users" WHERE "id" = ${staffId}::uuid FOR UPDATE`;
+  await tx.$queryRaw`SELECT "id" FROM "admin_users" WHERE "id" = ${staffId}::uuid FOR NO KEY UPDATE`;
 }
 
 /** The binding daily limit: inside the transaction that sells, after `lockStaffUser`. */
@@ -388,7 +399,8 @@ export async function saleApprovalFor(tx: Tx, input: Pick<DeskCommitInput, "acto
   if (live && covers(live, quote)) {
     // A manager who was switched off, or lost the role, approves nothing any more.
     if (!(await staffStillMay(tx, live.approvedBy, "desk.approve"))) throw deskRefusal("approval_ended");
-    return { kind: live.selfApproved ? "self_approved" : "approved", approvalId: live.id, use: true };
+    // A manager who approved a colleague's request and then sells on it is their own approver, for the review list.
+    return { kind: live.selfApproved || live.approvedBy === input.actor.id ? "self_approved" : "approved", approvalId: live.id, use: true };
   }
   if (!input.approveOwn) {
     if (requestOpen) throw deskRefusal("needs_approval");
@@ -425,14 +437,25 @@ export async function saleApprovalFor(tx: Tx, input: Pick<DeskCommitInput, "acto
 }
 
 /**
+ * A lead that became an order on the old form is sold already, so the Desk sells nothing on it. The
+ * conversion refuses open Desk money in the same way. A lead won by its own Desk order may buy again.
+ */
+export async function refuseConvertedLead(db: DeskDb, fileId: string): Promise<void> {
+  const { convertedOrderId } = await db.inquiry.findUniqueOrThrow({ where: { id: fileId }, select: { convertedOrderId: true } });
+  if (!convertedOrderId) return;
+  const order = await db.order.findUnique({ where: { id: convertedOrderId }, select: { reference: true, rail: true, paymentCollection: true } });
+  if (order && !(order.rail === "assisted" && order.paymentCollection === "gateway")) throw Errors.conflict(`This lead is already order ${order.reference}. Start a new booking.`);
+}
+
+/**
  * The approval behind a sale on a link. The link used it up when it was made, but sells on it
  * only while the person who gave it may still approve.
  */
-export async function linkApprovalFor(tx: Tx, link: Pick<DeskPayLink, "approvalId">): Promise<SaleApproval> {
+export async function linkApprovalFor(tx: Tx, link: Pick<DeskPayLink, "approvalId" | "issuedBy">): Promise<SaleApproval> {
   if (!link.approvalId) return { kind: "direct", approvalId: null, use: false };
   const a = await tx.deskSaleApproval.findUniqueOrThrow({ where: { id: link.approvalId }, select: { selfApproved: true, approvedBy: true } });
   if (!(await staffStillMay(tx, a.approvedBy, "desk.approve"))) throw deskRefusal("approval_ended");
-  return { kind: a.selfApproved ? "self_approved" : "approved", approvalId: link.approvalId, use: false };
+  return { kind: a.selfApproved || a.approvedBy === link.issuedBy ? "self_approved" : "approved", approvalId: link.approvalId, use: false };
 }
 
 /* ------------------------------------------------------------ dependencies */
@@ -597,9 +620,10 @@ export function createDeskCommit(deps: DeskCommitDeps) {
   /* ---------------------------------------------------------- open payment */
 
   /** Why an order that exists cannot be paid on a page now. `session_created` without a cancel is simply open. */
-  function standing(sagaState: string | null, cancelled: boolean): DeskRefusalCode {
+  function standing(orderStatus: string, sagaState: string | null, cancelled: boolean): DeskRefusalCode {
+    if (SOLD_ORDER_STATUSES.includes(orderStatus)) return "already_sold";
     if (cancelled || (sagaState !== null && CLOSING_SAGA_STATES.includes(sagaState))) return "payment_unsettled";
-    return sagaState === null || sagaState === "session_created" ? "payment_open" : "cancel_too_late";
+    return sagaState === null || sagaState === "session_created" ? "payment_open" : paidOrderRefusal(orderStatus);
   }
 
   /**
@@ -614,7 +638,7 @@ export function createDeskCommit(deps: DeskCommitDeps) {
     const linkId = await payLinkIdFor(db, order.id);
     // The page of a link's order goes to the client's press only, and the desk's page to the desk only.
     if (linkId === input.payLinkId && (linkId !== null || payment?.quoteId === input.quoteId)) return order.id;
-    throw deskRefusal(standing(payment?.saga?.state ?? null, await cancelRequested(db, order.id)));
+    throw deskRefusal(standing(order.status, payment?.saga?.state ?? null, await cancelRequested(db, order.id)));
   }
 
   /* ----------------------------------------------------------------- access */
@@ -628,6 +652,7 @@ export function createDeskCommit(deps: DeskCommitDeps) {
     }
     if (!file) throw deskRefusal("file_not_found");
     if (file.movedToManualAt) throw Errors.conflict("This booking is in the manual process. Take the payment there.");
+    await refuseConvertedLead(db, input.fileId);
     return file;
   }
 
@@ -779,15 +804,21 @@ export function createDeskCommit(deps: DeskCommitDeps) {
       // The saga names the first item; every item of the order belongs to it.
       await tx.paymentSaga.create({ data: { id: uuidv7(), orderId: order.id, orderItemId: rows[0].id, paymentId, rail, state: "session_created", deadlineAt: quote.expiresAt } });
 
+      // From the link when there is one: a limit lowered since does not break a link already sent.
+      const approvalFromMinor = link?.approvalFromMinor ?? BigInt(limits.approvalFromTotalAedMinor);
+      const sessionId = link?.sessionId ?? actor.sessionId;
+      const authorisationIds: string[] = [];
       const requestHash = sha256Hex(canonicalJson({ fileId, quoteId, draftHash: quote.draftHash, payLinkId, approvalId: approval.approvalId }));
       for (const row of rows) {
         const line = quote.lines[row.quoteLineIndex!];
         const environment = line.supplierEnvironment ?? "production";
         const accountId = line.supplierAccountId ?? bookingAccountId(environment, null);
         if (!accountId) throw deskRefusal("supplier_paused");
+        const authorisationId = uuidv7();
+        authorisationIds.push(authorisationId);
         await tx.staffBookingAuthorisation.create({
           data: {
-            id: uuidv7(),
+            id: authorisationId,
             orderId: order.id,
             orderItemId: row.id,
             quoteId,
@@ -810,13 +841,12 @@ export function createDeskCommit(deps: DeskCommitDeps) {
             preparedBy: file.approvalRequestedBy ?? file.createdBy,
             authorisedBy: actor.id,
             authorisedAt: now,
-            sessionId: link?.sessionId ?? actor.sessionId,
+            sessionId,
             orderTotalMinor: quote.totalMinor,
             orderTotalAedMinor: quote.totalAedMinor,
             fxInrPerAed: quote.fx?.inrPerAed ?? null,
             fxVersion: quote.fx?.version ?? null,
-            // From the link when there is one: a limit lowered since does not break a link already sent.
-            approvalFromMinor: link?.approvalFromMinor ?? BigInt(limits.approvalFromTotalAedMinor),
+            approvalFromMinor,
             approvalId: approval.approvalId,
             deliveryChoice: delivery,
             // As long as the saga may still start the booking for a payment made in the last second.
@@ -846,6 +876,11 @@ export function createDeskCommit(deps: DeskCommitDeps) {
             kind: approval.kind,
             approvalId: approval.approvalId,
             deliveryChoice: delivery,
+            itemIds: rows.map((r) => r.id),
+            authorisationIds,
+            sessionId,
+            // The sale limits only: the other limits are about cost, and more people read this row than may see cost.
+            limits: { version: limitsVersion(limits), maxTotalAedMinor: limits.maxOrderSellAedMinor, approvalFromAedMinor: Number(approvalFromMinor) },
             // The client pressed; the actor of this row is the person who issued the link.
             ...(link ? { linkId: link.id, pressedBy: "client", issuedBy: link.issuedBy } : {}),
           },
@@ -861,7 +896,7 @@ export function createDeskCommit(deps: DeskCommitDeps) {
   /* ------------------------------------------------------------------- page */
 
   const pagePayment = (orderId: string) =>
-    prisma.payment.findFirst({ where: { orderId, saga: { isNot: null } }, include: { order: { select: { id: true, reference: true } }, saga: true, quote: { select: { id: true, expiresAt: true } } } });
+    prisma.payment.findFirst({ where: { orderId, saga: { isNot: null } }, include: { order: { select: { id: true, reference: true, status: true } }, saga: true, quote: { select: { id: true, expiresAt: true } } } });
 
   /**
    * The provider's page of an order that is already written, asked for with the payment's own
@@ -881,7 +916,7 @@ export function createDeskCommit(deps: DeskCommitDeps) {
     });
 
     const cancelled = await cancelRequested(prisma, orderId);
-    if (saga.state !== "session_created" || cancelled) throw deskRefusal(standing(saga.state, cancelled));
+    if (saga.state !== "session_created" || cancelled) throw deskRefusal(standing(p.order.status, saga.state, cancelled));
     if (quote.expiresAt.getTime() - deps.now().getTime() < MIN_PAYMENT_WINDOW_MS) throw deskRefusal("quote_expired");
     if (p.paymentLinkUrl) return result(p.paymentLinkUrl, saga.deadlineAt?.getTime() ?? Infinity);
 
@@ -936,19 +971,24 @@ export function createDeskCommit(deps: DeskCommitDeps) {
     if (after.state !== "session_created" || (await cancelRequested(prisma, orderId))) {
       // Cancelled while the provider was answering. The saga had no page to close then, so it is closed here.
       await gateway.expireSession?.(session.providerOrderId, `expire:${p.id}`).catch((error: unknown) => log.warn("desk.page_expire_failed", { orderId, error: error instanceof Error ? error.message : String(error) }));
-      await moveOn(saga.id);
+      await moveOn(saga.id, orderId);
       throw deskRefusal("payment_unsettled");
     }
     return result(session.redirectUrl, sessionEnds);
   }
 
-  /** The saga's own job repeats this every minute, so a failure here only costs time. */
-  async function moveOn(sagaId: string): Promise<void> {
+  /** Closes a cancelled payment. The saga's own job repeats this every minute, so a failure here only costs time. */
+  async function moveOn(sagaId: string, orderId: string, actor?: DeskActor): Promise<void> {
     try {
       await deps.advance(sagaId);
     } catch (error) {
       log.warn("desk.saga_advance_failed", { sagaId, error: error instanceof Error ? error.message : String(error) });
+      return;
     }
+    // The payment is closed by now, so a missing history row must not tell staff that it is not.
+    await prisma
+      .$transaction((tx) => recordPaymentCancelled(tx, orderId, actor), TX_OPTIONS)
+      .catch((error: unknown) => log.error("desk.cancel_audit_failed", { orderId, error: error instanceof Error ? error.message : String(error) }));
   }
 
   /* ----------------------------------------------------------------- commit */
@@ -1055,23 +1095,23 @@ export function createDeskCommit(deps: DeskCommitDeps) {
       });
       // Nothing was opened, or the last page ended with nothing paid.
       if (!order || order.status === "payment_failed") return null;
-      if (order.status !== "pending_payment" || !order.paymentSaga) return { orderId: order.id, sagaId: null };
+      if (order.status !== "pending_payment" || !order.paymentSaga) return { orderId: order.id, orderStatus: order.status, sagaId: null };
 
       const sagaId = order.paymentSaga.id;
       await tx.$queryRaw`SELECT "id" FROM "payment_sagas" WHERE "id" = ${sagaId}::uuid FOR UPDATE`;
       await tx.$queryRaw`SELECT "id" FROM "payments" WHERE "order_id" = ${order.id}::uuid ORDER BY "id" FOR UPDATE`;
       // Pressed again while the page is closing: only ask the saga once more.
-      if (await cancelRequested(tx, order.id)) return { orderId: order.id, sagaId };
+      if (await cancelRequested(tx, order.id)) return { orderId: order.id, orderStatus: order.status, sagaId };
       const revoked = await revokeAuthorisations(tx, { orderId: order.id, reason: PAYMENT_CANCELLED, by: actor });
-      if (revoked === 0) return { orderId: order.id, sagaId: null };
+      if (revoked === 0) return { orderId: order.id, orderStatus: order.status, sagaId: null };
       await audit(actor, "desk.payment_cancel_requested", FILE(fileId), { after: { orderId: order.id } }, tx);
-      return { orderId: order.id, sagaId };
+      return { orderId: order.id, orderStatus: order.status, sagaId };
     }, TX_OPTIONS);
 
     if (!open) return { result: "cancelled" };
     // Thrown after the commit, so the record of the refused cancel stays.
-    if (open.sagaId === null) throw deskRefusal("cancel_too_late");
-    await moveOn(open.sagaId);
+    if (open.sagaId === null) throw deskRefusal(paidOrderRefusal(open.orderStatus));
+    await moveOn(open.sagaId, open.orderId, actor);
     const { status } = await prisma.order.findUniqueOrThrow({ where: { id: open.orderId }, select: { status: true } });
     return { result: status === "payment_failed" ? "cancelled" : "closing" };
   }
@@ -1087,6 +1127,25 @@ export function createDeskCommit(deps: DeskCommitDeps) {
 export type DeskCommit = ReturnType<typeof createDeskCommit>;
 
 /* ----------------------------------------------------------------- helpers */
+
+/**
+ * The history row for a payment that staff cancelled and that is now closed for good, once per
+ * order. Writes nothing while the payment is still closing, or when it ended by itself.
+ */
+export async function recordPaymentCancelled(tx: Tx, orderId: string, actor: Actor = SYSTEM_ACTOR): Promise<void> {
+  const order = await tx.order.findUnique({ where: { id: orderId }, select: { sourceInquiryId: true } });
+  if (!order?.sourceInquiryId) return;
+  await lockDeskFile(tx, order.sourceInquiryId);
+  // Read under the lock: two presses may both see the payment closed.
+  const { status } = await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { status: true } });
+  if (status !== "payment_failed" || !(await cancelRequested(tx, orderId))) return;
+  const written = await tx.auditLog.count({ where: { entityType: "desk_file", entityId: order.sourceInquiryId, action: PAYMENT_CANCELLED_ACTION, after: { path: ["orderId"], equals: orderId } } });
+  if (written) return;
+  await audit(actor, PAYMENT_CANCELLED_ACTION, FILE(order.sourceInquiryId), { after: { orderId } }, tx);
+}
+
+/** Names the limits a sale was made under: equal limits give the same value. The figures are in the `desk.limits_changed` row. */
+const limitsVersion = (limits: DeskLimits): string => sha256Hex(canonicalJson(limits)).slice(0, 16);
 
 /** Guests by supplier unit; anything that is not a child or an infant takes an adult's place. */
 function paxOf(line: DeskQuoteLine): PaxCount {

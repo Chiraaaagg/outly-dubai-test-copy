@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDb, dbEnabled, runId, syntheticPhone } from "../../__tests__/helpers/fixtures";
 import { db, forbidNetwork, publishedProduct } from "../../__tests__/security/_mercury-fixtures";
 import { resetEnvCache } from "../../lib/env";
@@ -14,13 +14,14 @@ import { MARGIN_COST_INPUTS_SETTING_KEY } from "../../services/margin.service";
 import type { StaffSupplierQuoteResult } from "../../services/supplier-quote.service";
 import { storedOffer, storedTour } from "../../suppliers/__tests__/fixtures/traveldesk-terms";
 import { offerTermsHash } from "../../suppliers/traveldesk/traveldesk.offer-terms";
-import { STAFF_DESK_LIMITS_KEY } from "../contracts";
+import { STAFF_DESK_LIMITS_KEY, type DeskLimits, type DeskRefusalCode } from "../contracts";
 import { auditActions, clientName, deskStaff, draftOf, retire, SERVICE_DATE, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
 import { switchLinks, testLimits, tokenOf } from "./_pay-link-fixtures";
 
 /**
  * A client's press on a payment link, from the price check to the payment page (doc 31 §2.18,
- * "Paying a link"), on the disposable database.
+ * "Paying a link"), on the disposable database. Then what only the real parts together can
+ * show: the sale limits at every way to sell, and two people pressing at the same moment.
  *
  * Only two things are stand-ins: the supplier read (`staffSupplierQuote`) and the payment
  * company (`FakeStripe` behind the real `StripeGateway`). Readiness, the limits row, margin,
@@ -49,6 +50,8 @@ const saved = { ...process.env };
 const CLASS_KEY = "live.fixed_slot_single.self.internal.per_person";
 const ADULT_NET = 75_000n;
 const NET = 2n * ADULT_NET;
+/** Far more in the wallet than any test needs. */
+const FULL_WALLET = 100_000_000n;
 const settingsBefore = new Map<string, Prisma.JsonValue | undefined>();
 const fileIds: string[] = [];
 const products: DeskProduct[] = [];
@@ -67,6 +70,11 @@ let manager: DeskStaff;
 let below: DeskProduct;
 /** Two adults at AED 1,250: AED 2,500, exactly the approval limit. */
 let atLimit: DeskProduct;
+/** Two adults at AED 1,751: AED 3,502, the first whole-dirham price over the Desk's largest sale. */
+let dear: DeskProduct;
+/** What the supplier asks for the two adults. */
+let net = NET;
+let walletKey: string;
 let supplierId: string;
 let adapterBefore: string | null = null;
 let n = 10;
@@ -78,6 +86,11 @@ async function setSetting(settingKey: string, value: unknown): Promise<void> {
   const json = value as Prisma.InputJsonValue;
   await prisma.setting.upsert({ where: { key: settingKey }, create: { key: settingKey, value: json }, update: { value: json } });
 }
+
+/** Wide limits, with only the agent in the pilot. */
+const limits = (over: Partial<DeskLimits> = {}) =>
+  setSetting(STAFF_DESK_LIMITS_KEY, testLimits({ pilotStaffIds: [agent.id], maxOrderSellAedMinor: 400_000, maxDeskUncapturedHolds: 100, maxDeskRiskyPaymentsPer15Min: 100, ...over }));
+const wallet = (fundsMinor: bigint) => setSetting(walletKey, { fundsMinor: String(fundsMinor) });
 
 /** A published product with one adults-only option, linked to a stored supplier offer whose terms were approved. */
 async function sellable(label: string, adultAed: number): Promise<DeskProduct> {
@@ -187,7 +200,7 @@ describe.skipIf(!dbEnabled)("a client's press on a payment link, up to the payme
     approvals = (await import("../desk-approval.service")).deskApprovalService;
     links = (await import("../desk-pay-link.service")).deskPayLinkService;
     checkout = (await import("../desk-checkout.service")).deskCheckoutService;
-    const { reconcileKey } = await import("../../services/supplier-booking.service");
+    walletKey = (await import("../../services/supplier-booking.service")).reconcileKey("traveldesk", "test");
 
     const flag = await prisma.supplierCapabilityFlag.findUnique({ where: { adapter_environment_classKey: { adapter: "traveldesk", environment: "test", classKey: CLASS_KEY } } });
     if (!flag?.enabled || flag.requiresOfferEvidence) throw new Error("the seeded test-environment flag for the fixed-start key is not as migration 20261122120000 wrote it");
@@ -205,9 +218,9 @@ describe.skipIf(!dbEnabled)("a client's press on a payment link, up to the payme
     }
 
     // Written before the first read: some of these are cached for a minute.
-    await setSetting(STAFF_DESK_LIMITS_KEY, testLimits({ pilotStaffIds: [agent.id], maxDeskUncapturedHolds: 100, maxDeskRiskyPaymentsPer15Min: 100 }));
+    await limits();
     await setSetting(MARGIN_COST_INPUTS_SETTING_KEY, { version: 1, source: "zz synthetic", recordedAt: "2026-01-01T00:00:00.000Z", lines: [] });
-    await setSetting(reconcileKey("traveldesk", "test"), { fundsMinor: "100000000" });
+    await wallet(FULL_WALLET);
     // Wide on purpose: other suites leave remedies behind.
     await setSetting(EXPOSURE_LIMITS_SETTING_KEY, { maxInstantOrderAedMinor: 50_000, outlyFundedCapMinor: { INR: 0, AED: 1_000_000_000 } });
 
@@ -217,14 +230,16 @@ describe.skipIf(!dbEnabled)("a client's press on a payment link, up to the payme
 
     below = await sellable("below", 1_249);
     atLimit = await sellable("limit", 1_250);
+    dear = await sellable("dear", 1_751);
   });
   beforeEach(() => {
+    net = NET;
     h.supplier.mockReset();
     h.supplier.mockImplementation(
       async (): Promise<StaffSupplierQuoteResult> => ({
         ok: true,
         slotRef: "11@21:00",
-        netAedMinor: NET,
+        netAedMinor: net,
         netUsdMinor: 40_800n,
         checkedAt: new Date().toISOString(),
         capacity: "limited",
@@ -383,5 +398,209 @@ describe.skipIf(!dbEnabled)("a client's press on a payment link, up to the payme
     expect(await prisma.quote.findUniqueOrThrow({ where: { id: quoteId } })).toMatchObject({ status: "active", usedByOrderId: null });
     expect(h.supplier).toHaveBeenCalledTimes(reads);
     expect(stripe.inputs).toHaveLength(pages);
+  });
+
+  it("a replaced link's address starts nothing; the new one sells", async () => {
+    const { fileId, quoteId } = await priced(below);
+    const old = await send(fileId, quoteId);
+    const { linkId } = await links.replace(agent.actor, { fileId, idempotencyKey: key() });
+    expect(linkId).not.toBeNull();
+    const [reads, pages] = [h.supplier.mock.calls.length, stripe.inputs.length];
+
+    expect(await press(old.token)).toMatchObject({ ok: false, reason: "state", view: { state: "replaced", summary: null } });
+    expect(await ordersOf(fileId)).toEqual([]);
+    expect(h.supplier).toHaveBeenCalledTimes(reads);
+    expect(stripe.inputs).toHaveLength(pages);
+    expect(await auditActions(fileId)).not.toContain("desk.link_pressed");
+
+    expect(await press(tokenOf((await links.urlFor(agent.actor, fileId))!))).toMatchObject({ ok: true });
+    expect((await orderOf(fileId)).staffAuthorisations).toMatchObject([{ payLinkId: linkId }]);
+    // Also while the new link is being paid.
+    expect(await press(old.token)).toMatchObject({ ok: false, reason: "state", view: { state: "replaced" } });
+    expect(await ordersOf(fileId)).toHaveLength(1);
+  });
+
+  /** A price check with a manager's approval that nothing has used yet. */
+  async function approved(product: DeskProduct): Promise<{ fileId: string; quoteId: string; approvalId: string }> {
+    const booking = await priced(product);
+    await approvals.request(agent.actor, booking.fileId, booking.quoteId);
+    const { approvalId } = await approvals.approve(manager.actor, booking.fileId, booking.quoteId);
+    return { ...booking, approvalId };
+  }
+  const approvalRow = (id: string) => prisma.deskSaleApproval.findUniqueOrThrow({ where: { id } });
+  const linksOf = (fileId: string) => prisma.deskPayLink.findMany({ where: { inquiryId: fileId } });
+
+  /**
+   * `deskGates` is a stand-in in the suites of the approval and of the link. Here it is the
+   * real one. In each test the same booking passes with the limit exactly met and is refused
+   * one step over, so nothing else can be the reason.
+   */
+  describe("the sale limits, for the link, the approval and the client's press", () => {
+    interface Rule {
+      code: DeskRefusalCode;
+      product: () => DeskProduct;
+      /** The supplier's price, when it is not the usual one. */
+      net?: bigint;
+      met: () => Promise<void>;
+      over: () => Promise<void>;
+    }
+    const RULES: [string, Rule][] = [
+      ["AED 500.01 of cost", { code: "over_cost_limit", product: () => below, net: 50_001n, met: () => limits({ maxNetPerBookingMinor: 50_001 }), over: () => limits({ maxNetPerBookingMinor: 50_000 }) }],
+      ["a sale over AED 3,500", { code: "over_desk_limit", product: () => dear, met: () => limits({ maxOrderSellAedMinor: 350_200 }), over: () => limits({ maxOrderSellAedMinor: 350_000 }) }],
+      [
+        "one fils too little left in the wallet",
+        {
+          code: "wallet_low",
+          product: () => below,
+          met: async () => {
+            await limits({ minWalletAfterMinor: 5_000 });
+            await wallet(NET + 5_000n);
+          },
+          over: () => wallet(NET + 4_999n),
+        },
+      ],
+      ["an empty pilot list", { code: "not_pilot_user", product: () => below, met: () => limits(), over: () => limits({ pilotStaffIds: [] }) }],
+    ];
+    afterEach(async () => {
+      await limits();
+      await wallet(FULL_WALLET);
+    });
+
+    /** The refused codes on the file's history. */
+    const refusedCodes = async (fileId: string) =>
+      (await prisma.auditLog.findMany({ where: { entityType: "desk_file", entityId: fileId, action: "desk.payment_refused" }, orderBy: { id: "asc" }, select: { after: true } })).map((r) => (r.after as { code: string }).code);
+
+    it.each(RULES)("%s: no link", async (_name, rule) => {
+      net = rule.net ?? NET;
+      await rule.met();
+      const { fileId, quoteId, approvalId } = await approved(rule.product());
+
+      await rule.over();
+      await expect(send(fileId, quoteId)).rejects.toMatchObject({ code: rule.code });
+      expect(await linksOf(fileId)).toEqual([]);
+      expect(await approvalRow(approvalId)).toMatchObject({ usedPayLinkId: null });
+
+      await rule.met();
+      await send(fileId, quoteId);
+      expect(await linksOf(fileId)).toHaveLength(1);
+    });
+
+    it.each(RULES)("%s: no approval", async (_name, rule) => {
+      net = rule.net ?? NET;
+      await rule.met();
+      const { fileId, quoteId } = await priced(rule.product());
+      await approvals.request(agent.actor, fileId, quoteId);
+
+      await rule.over();
+      await expect(approvals.approve(manager.actor, fileId, quoteId)).rejects.toMatchObject({ code: rule.code });
+      expect(await prisma.deskSaleApproval.count({ where: { inquiryId: fileId } })).toBe(0);
+
+      await rule.met();
+      await approvals.approve(manager.actor, fileId, quoteId);
+      expect(await prisma.deskSaleApproval.count({ where: { inquiryId: fileId } })).toBe(1);
+    });
+
+    it.each(RULES)("%s: the client's press takes no payment", async (_name, rule) => {
+      net = rule.net ?? NET;
+      await rule.met();
+      const [fits, tooMuch] = [await approved(rule.product()), await approved(rule.product())];
+      const sent = { fits: await send(fits.fileId, fits.quoteId), tooMuch: await send(tooMuch.fileId, tooMuch.quoteId) };
+      expect(await press(sent.fits.token)).toMatchObject({ ok: true });
+      const pages = stripe.inputs.length;
+
+      await rule.over();
+      const { fileId, quoteId } = tooMuch;
+      // The gate at the payment itself, as when the limit moved after the press had checked the price.
+      await expect(checkout.commit({ actor: agent.actor, fileId, quoteId, approveOwn: false, payLinkId: sent.tooMuch.linkId })).rejects.toMatchObject({ code: rule.code });
+      const answer = await press(sent.tooMuch.token);
+      if (rule.code === "over_desk_limit") {
+        // The price check says it first, and what the client was offered cannot be sold any more.
+        expect(answer).toMatchObject({ ok: false, reason: "state", view: { state: "changed" } });
+        expect(await refusedCodes(fileId)).toEqual([rule.code]);
+      } else {
+        expect(answer).toMatchObject({ ok: false, reason: "cannot_pay_now", view: { state: "open" } });
+        expect(await refusedCodes(fileId)).toEqual([rule.code, rule.code]);
+      }
+      expect(await ordersOf(fileId)).toEqual([]);
+      expect(stripe.inputs).toHaveLength(pages);
+    });
+
+    it("one fils under the margin floor: no approval, no link and no payment", async () => {
+      const { marginService } = await import("../../services/margin.service");
+      const total = 249_800n;
+      const share = total * BigInt((await marginService.currentPolicy()).floorBps);
+      /** The highest cost that still meets the floor: the profit is rounded up. */
+      const atFloor = total - (share + 9_999n) / 10_000n;
+      net = atFloor;
+      /** The price check refuses such a cost by itself, so the stored quote is changed after it. */
+      const storeNet = async (quoteId: string, value: bigint) => {
+        const { lines } = await prisma.quote.findUniqueOrThrow({ where: { id: quoteId }, select: { lines: true } });
+        const [line] = lines as Prisma.JsonObject[];
+        await prisma.quote.update({ where: { id: quoteId }, data: { lines: [{ ...line, supplierNetAedMinor: String(value) }] as unknown as Prisma.InputJsonValue } });
+      };
+
+      const asked = await priced(below);
+      await approvals.request(agent.actor, asked.fileId, asked.quoteId);
+      await storeNet(asked.quoteId, atFloor + 1n);
+      await expect(approvals.approve(manager.actor, asked.fileId, asked.quoteId)).rejects.toMatchObject({ code: "below_floor" });
+      expect(await prisma.deskSaleApproval.count({ where: { inquiryId: asked.fileId } })).toBe(0);
+      await storeNet(asked.quoteId, atFloor);
+      await approvals.approve(manager.actor, asked.fileId, asked.quoteId);
+
+      const { fileId, quoteId } = await priced(below);
+      await storeNet(quoteId, atFloor + 1n);
+      await expect(send(fileId, quoteId)).rejects.toMatchObject({ code: "below_floor" });
+      expect(await linksOf(fileId)).toEqual([]);
+      await storeNet(quoteId, atFloor);
+      const { linkId, token } = await send(fileId, quoteId);
+
+      await storeNet(quoteId, atFloor + 1n);
+      await expect(checkout.commit({ actor: agent.actor, fileId, quoteId, approveOwn: false, payLinkId: linkId })).rejects.toMatchObject({ code: "below_floor" });
+      // And when the supplier became dearer since the link was sent.
+      net = atFloor + 1n;
+      expect(await press(token)).toMatchObject({ ok: false, reason: "cannot_pay_now", view: { state: "open" } });
+      expect(await refusedCodes(fileId)).toEqual(["below_floor", "below_floor"]);
+      expect(await ordersOf(fileId)).toEqual([]);
+    });
+  });
+
+  describe("two people at the same moment", () => {
+    it("Take payment and Send payment link on one approval: one wins, and the approval is used once", async () => {
+      for (let round = 0; round < 3; round++) {
+        const { fileId, quoteId, approvalId } = await approved(atLimit);
+        const [paid, sent] = await Promise.allSettled([checkout.start(agent.actor, { fileId, quoteId, approveOwn: false }), send(fileId, quoteId)]);
+        const [orders, made, approval] = [await ordersOf(fileId), await linksOf(fileId), await approvalRow(approvalId)];
+        if (paid.status === "fulfilled") {
+          expect(sent).toMatchObject({ status: "rejected", reason: { code: expect.stringMatching(/^(payment_open|quote_expired)$/) } });
+          expect(orders).toMatchObject([{ id: paid.value.orderId, staffAuthorisations: [{ approvalId }] }]);
+          expect(made).toEqual([]);
+          expect(approval).toMatchObject({ usedOrderId: paid.value.orderId, usedPayLinkId: null });
+        } else {
+          expect(paid.reason).toMatchObject({ code: "link_open" });
+          expect(sent.status).toBe("fulfilled");
+          expect(orders).toEqual([]);
+          expect(made).toMatchObject([{ approvalId, closedAt: null }]);
+          expect(approval).toMatchObject({ usedOrderId: null, usedPayLinkId: made[0].id });
+        }
+      }
+    });
+
+    it("a manager withdraws while the agent takes the payment: sold on a standing approval, or not sold", async () => {
+      for (let round = 0; round < 3; round++) {
+        const { fileId, quoteId, approvalId } = await approved(atLimit);
+        const [paid, withdrawn] = await Promise.allSettled([checkout.start(agent.actor, { fileId, quoteId, approveOwn: false }), approvals.withdraw(manager.actor, fileId)]);
+        const [orders, approval] = [await ordersOf(fileId), await approvalRow(approvalId)];
+        if (paid.status === "fulfilled") {
+          expect(withdrawn).toMatchObject({ status: "rejected", reason: { code: "approval_ended" } });
+          expect(orders).toHaveLength(1);
+          expect(approval).toMatchObject({ usedOrderId: orders[0].id, withdrawnAt: null });
+        } else {
+          expect(paid.reason).toMatchObject({ code: "approval_ended" });
+          expect(withdrawn.status).toBe("fulfilled");
+          expect(orders).toEqual([]);
+          expect(approval).toMatchObject({ usedOrderId: null, usedPayLinkId: null, withdrawnBy: manager.id });
+        }
+      }
+    });
   });
 });

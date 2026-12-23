@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { Prisma } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { uuidv7 } from "../lib/ids";
@@ -682,6 +684,22 @@ describe.skipIf(!dbEnabled)("migration 20261223100000: staff Desk", () => {
       const second = await sale(tx, w, m);
       await tx.order.update({ where: { id: second.orderId }, data: { status: "cancelled" } });
       await sale(tx, w, m);
+    });
+  });
+
+  it("the migration stops when an order from before it looks like a Desk sale", async () => {
+    const sql = readFileSync(path.join(process.cwd(), "prisma/migrations/20261223100000_staff_desk/migration.sql"), "utf8");
+    const end = sql.indexOf('CREATE UNIQUE INDEX "orders_one_open_desk_payment"');
+    const block = sql.slice(sql.lastIndexOf("DO $$", end), end);
+    expect(block).toMatch(/^DO \$\$[\s\S]+\$\$;\s*$/);
+    await rolledBack(prisma, async (tx) => {
+      // A closed order counts too: it would still be read as a Desk sale.
+      const { orderId } = await sale(tx, await world(tx), { total: 10_000n }, { status: "cancelled" });
+      await refused(tx, () => tx.$executeRawUnsafe(block), /staff Desk migration stopped: \d+ order\(s\)/);
+      // With no such order it passes, as on every database it was applied to.
+      await tx.order.updateMany({ where: { rail: "assisted", paymentCollection: "gateway" }, data: { paymentCollection: "manual_link" } });
+      await tx.$executeRawUnsafe(block);
+      expect(await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { paymentCollection: true } })).toEqual({ paymentCollection: "manual_link" });
     });
   });
 

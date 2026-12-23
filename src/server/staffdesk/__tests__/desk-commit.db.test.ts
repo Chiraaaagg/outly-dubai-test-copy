@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import type { Prisma, SupplierBookingState } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDb, dbEnabled, runId, syntheticPhone } from "../../__tests__/helpers/fixtures";
 import { db, forbidNetwork } from "../../__tests__/security/_mercury-fixtures";
@@ -224,8 +224,20 @@ const ordersOf = (fileId: string) =>
     include: { items: true, payments: true, paymentSaga: true, staffAuthorisations: true, deskReview: true, verifications: true },
   });
 const auditOf = async (fileId: string) => prisma.auditLog.findMany({ where: { entityType: "desk_file", entityId: fileId }, orderBy: { id: "asc" }, select: { action: true, actorId: true, after: true } });
+const cancelledRows = async (fileId: string) => (await auditOf(fileId)).filter((r) => r.action === "desk.payment_cancelled");
 const expired = (w: World) => w.client.callsOf("sessions.expire").length;
 const created = (w: World) => w.client.callsOf("sessions.create").length;
+
+/** The supplier booking of an order's one item, started by the engine on its authorisation. */
+async function startBooking(order: Awaited<ReturnType<typeof ordersOf>>[number], state: SupplierBookingState = "queued"): Promise<string> {
+  const { supplierId } = await prisma.productSupplierMapping.findUniqueOrThrow({ where: { id: product.mappingId } });
+  const id = uuidv7();
+  await prisma.supplierBooking.create({
+    data: { id, orderId: order.id, orderItemId: order.items[0].id, supplierId, environment: "test", idempotencyKey: `zz-desk:${order.items[0].id}`, clientRef: `ZZDK${id.replace(/-/g, "").slice(-12)}`, state, bookingKind: "live_book", afterReserve: "await_payment", commitBasis: "staff_gateway", tourExternalId: "zz-tour", offerExternalId: "zz-offer", serviceDate: new Date(`${SERVICE_DATE}T00:00:00Z`), adults: 2, guestName: "zz client", expectedNetMinor: BigInt(NET), expectedNetUsdMinor: 1_400n },
+  });
+  await prisma.staffBookingAuthorisation.update({ where: { id: order.staffAuthorisations[0].id }, data: { consumedAt: new Date(), consumedBySupplierBookingId: id } });
+  return id;
+}
 
 /** The press is refused with this code, and nothing was made. */
 async function refused(press: Promise<unknown>, code: DeskRefusalCode, fileId: string) {
@@ -293,6 +305,13 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       const rows = await auditOf(fileId);
       expect(rows.map((r) => r.action)).toEqual(["desk.payment_opened"]);
       expect(rows[0]).toMatchObject({ actorId: agent.id, after: { orderId: order.id, totalMinor: 249_999, currency: "AED", kind: "direct" } });
+      // Who sold on what: enough to find every row again, and the sale limits of that moment.
+      expect(rows[0].after).toMatchObject({
+        itemIds: [order.items[0].id],
+        authorisationIds: [order.staffAuthorisations[0].id],
+        sessionId: agent.sessionId,
+        limits: { version: expect.stringMatching(/^[0-9a-f]{16}$/), maxTotalAedMinor: 350_000, approvalFromAedMinor: 250_000 },
+      });
       expect(JSON.stringify(rows[0].after)).not.toMatch(/net|cost|margin/i);
       // The page returns to the neutral confirmation page.
       expect(JSON.stringify(w.client.callsOf("sessions.create")[0].params)).toContain("/booking/confirmation?result=success");
@@ -435,6 +454,14 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       expect(await prisma.deskSaleApproval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ usedOrderId: order.id });
     });
 
+    it("a manager who sells on the approval they gave is reviewed as their own approver", async () => {
+      const w = deskWorld();
+      const fileId = await newFile();
+      await approve(fileId, await quote(w, fileId, agent, { total: 260_000 }));
+      await take(w, fileId, await quote(w, fileId, manager, { total: 260_000 }), manager);
+      expect((await ordersOf(fileId))[0]).toMatchObject({ deskReview: { kind: "self_approved" } });
+    });
+
     it("survives an equal new check, also one the manager made", async () => {
       const w = deskWorld();
       const [a, b] = [await newFile(), await newFile()];
@@ -468,6 +495,21 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       await take(w, fileId, await quote(w, fileId, agent, { total: 249_999 }));
       expect((await ordersOf(fileId))[0]).toMatchObject({ deskReview: { kind: "direct" }, staffAuthorisations: [{ approvalId: null }] });
       expect(await prisma.deskSaleApproval.findUniqueOrThrow({ where: { id: approvalId } })).toMatchObject({ usedOrderId: null });
+    });
+
+    it("a new check that takes the total from under the limit to the limit needs a manager", async () => {
+      const w = deskWorld();
+      const fileId = await newFile();
+      const before = await quote(w, fileId, agent, { total: 249_999 });
+      const after = await quote(w, fileId, agent, { total: 250_000 });
+      // As the price check leaves them: one live quote per booking.
+      await prisma.quote.update({ where: { id: before }, data: { status: "superseded" } });
+      await refused(take(w, fileId, after), "needs_approval", fileId);
+      // The cheaper price is gone, so it is no way round.
+      await refused(take(w, fileId, before), "quote_expired", fileId);
+      await approve(fileId, after);
+      await take(w, fileId, after);
+      expect((await ordersOf(fileId))[0]).toMatchObject({ totalAed: 250_000n, deskReview: { kind: "approved" } });
     });
 
     it("is refused when expired, withdrawn, for another file, or given by someone who may not approve any more", async () => {
@@ -571,6 +613,17 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       expect(created(w)).toBe(1);
     });
 
+    it("sells nothing on a lead that became an order on the old form", async () => {
+      const w = deskWorld();
+      const fileId = await newFile();
+      const quoteId = await quote(w, fileId);
+      const old = await deskOrder(run, fileId, "paid");
+      await prisma.order.update({ where: { id: old }, data: { paymentCollection: "manual_link" } });
+      await prisma.inquiry.update({ where: { id: fileId }, data: { status: "won", convertedOrderId: old } });
+      await expect(take(w, fileId, quoteId)).rejects.toMatchObject({ status: 409, message: expect.stringContaining("already order") });
+      expect(created(w)).toBe(0);
+    });
+
     it("cancel closes the page at the provider, says so honestly, and frees the booking", async () => {
       const w = deskWorld();
       const fileId = await newFile();
@@ -583,6 +636,8 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       expect((await ordersOf(fileId))[0]).toMatchObject({ status: "payment_failed", staffAuthorisations: [{ revokeReason: "payment_cancelled", revokedBy: agent.id }] });
       expect((await auditOf(fileId)).map((r) => r.action)).toContain("desk.payment_cancel_requested");
       expect(await w.checkout.cancelPayment(agent.actor, fileId)).toEqual({ result: "cancelled" });
+      const [{ id: orderId }] = await ordersOf(fileId);
+      expect(await cancelledRows(fileId)).toEqual([{ action: "desk.payment_cancelled", actorId: agent.id, after: { orderId } }]);
 
       w.state.enabled = true;
       await expect(take(w, fileId, quoteId)).rejects.toMatchObject({ code: "quote_expired" });
@@ -597,10 +652,12 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       await take(w, fileId, quoteId);
       w.client.fail("sessions.expire", stripeError.connection());
       expect(await w.checkout.cancelPayment(agent.actor, fileId)).toEqual({ result: "closing" });
+      expect(await cancelledRows(fileId)).toEqual([]);
       await expect(take(w, fileId, quoteId)).rejects.toMatchObject({ code: "payment_unsettled" });
       await expect(take(w, fileId, await quote(w, fileId))).rejects.toMatchObject({ code: "payment_unsettled" });
       expect(await w.checkout.cancelPayment(agent.actor, fileId)).toEqual({ result: "cancelled" });
       expect((await auditOf(fileId)).filter((r) => r.action === "desk.payment_cancel_requested")).toHaveLength(1);
+      expect(await cancelledRows(fileId)).toHaveLength(1);
     });
 
     it("a client who paid a moment before the cancel is never charged", async () => {
@@ -619,13 +676,7 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       const w = deskWorld();
       const fileId = await newFile();
       await take(w, fileId, await quote(w, fileId));
-      const [order] = await ordersOf(fileId);
-      const { supplierId } = await prisma.productSupplierMapping.findUniqueOrThrow({ where: { id: product.mappingId } });
-      const bookingId = uuidv7();
-      await prisma.supplierBooking.create({
-        data: { id: bookingId, orderId: order.id, orderItemId: order.items[0].id, supplierId, environment: "test", idempotencyKey: `zz-desk:${order.items[0].id}`, clientRef: `ZZDK${bookingId.replace(/-/g, "").slice(-12)}`, bookingKind: "live_book", afterReserve: "await_payment", commitBasis: "staff_gateway", tourExternalId: "zz-tour", offerExternalId: "zz-offer", serviceDate: new Date(`${SERVICE_DATE}T00:00:00Z`), adults: 2, guestName: "zz client", expectedNetMinor: BigInt(NET), expectedNetUsdMinor: 1_400n },
-      });
-      await prisma.staffBookingAuthorisation.update({ where: { id: order.staffAuthorisations[0].id }, data: { consumedAt: new Date(), consumedBySupplierBookingId: bookingId } });
+      await startBooking((await ordersOf(fileId))[0]);
 
       await expect(w.checkout.cancelPayment(agent.actor, fileId)).rejects.toMatchObject({ code: "cancel_too_late" });
       expect((await ordersOf(fileId))[0]).toMatchObject({ status: "pending_payment", staffAuthorisations: [{ revokedAt: null }] });
@@ -641,6 +692,31 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       await expect(take(w, fileId, quoteId)).rejects.toMatchObject({ code: "payment_unsettled" });
       expect(expired(w)).toBeGreaterThan(0);
       expect((await ordersOf(fileId))[0].status).toBe("payment_failed");
+      expect(await cancelledRows(fileId)).toHaveLength(1);
+    });
+
+    it("after payment: in progress while the booking is being made, sold once it is done", async () => {
+      const w = deskWorld();
+      const fileId = await newFile();
+      const quoteId = await quote(w, fileId);
+      await take(w, fileId, quoteId);
+      const [{ id: orderId }] = await ordersOf(fileId);
+      const every = async (code: DeskRefusalCode) => {
+        await expect(take(w, fileId, quoteId)).rejects.toMatchObject({ code });
+        await expect(take(w, fileId, await quote(w, fileId))).rejects.toMatchObject({ code });
+        await expect(w.checkout.cancelPayment(agent.actor, fileId)).rejects.toMatchObject({ code });
+      };
+      await prisma.paymentSaga.update({ where: { orderId }, data: { state: "captured" } });
+      await prisma.order.update({ where: { id: orderId }, data: { status: "paid", paidAt: new Date() } });
+      await every("cancel_too_late");
+      await prisma.paymentSaga.update({ where: { orderId }, data: { state: "fulfilled" } });
+      for (const status of ["confirmed", "completed"] as const) {
+        await prisma.order.update({ where: { id: orderId }, data: { status } });
+        await every("already_sold");
+      }
+      expect(await ordersOf(fileId)).toHaveLength(1);
+      expect(created(w)).toBe(1);
+      expect(await cancelledRows(fileId)).toEqual([]);
     });
 
     it("an open link blocks a payment at the desk, and is cancelled as a link", async () => {
@@ -834,6 +910,31 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       const { fileId, orderId } = await stopped(w, { refunded: true });
       await w.checkout.closeOrder(admin.actor, orderId, "zz-code");
       expect((await ordersOf(fileId))[0].status).toBe("refunded");
+    });
+
+    it("refuses while the client's money is with us", async () => {
+      const w = deskWorld();
+      const { fileId, orderId } = await stopped(w);
+      const [{ payments }] = await ordersOf(fileId);
+      await prisma.payment.update({ where: { id: payments[0].id }, data: { status: "captured", capturedMinor: 20_000n } });
+      await expect(w.checkout.closeOrder(admin.actor, orderId, "zz-code")).rejects.toMatchObject({ status: 409 });
+      expect((await ordersOf(fileId))[0].status).toBe("pending_payment");
+      expect(h.code).not.toHaveBeenCalled();
+    });
+
+    it.each(["reserving", "awaiting_payment", "confirmed", "outcome_unknown", "manual_review"] as const)("refuses while the supplier booking is %s, and closes once it is known to have ended", async (state) => {
+      const w = deskWorld();
+      const { fileId, orderId } = await stopped(w);
+      const bookingId = await startBooking((await ordersOf(fileId))[0], state);
+      await expect(w.checkout.closeOrder(admin.actor, orderId, "zz-code")).rejects.toMatchObject({ status: 409, message: expect.stringContaining("supplier booking") });
+      expect((await ordersOf(fileId))[0]).toMatchObject({ status: "pending_payment", items: [{ status: "pending" }], staffAuthorisations: [{ revokedAt: null }] });
+      expect((await auditOf(fileId)).map((r) => r.action)).not.toContain("desk.order_closed");
+      // The refusal comes before the code, so none is used up.
+      expect(h.code).not.toHaveBeenCalled();
+
+      await prisma.supplierBooking.update({ where: { id: bookingId }, data: { state: "rejected" } });
+      await w.checkout.closeOrder(admin.actor, orderId, "zz-code");
+      expect((await ordersOf(fileId))[0].status).toBe("cancelled");
     });
 
     it("refuses a manager, a wrong code, an uncleared flag and a live payment, and asks for no code it does not need", async () => {

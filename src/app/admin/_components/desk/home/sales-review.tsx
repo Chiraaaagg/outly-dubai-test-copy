@@ -2,12 +2,13 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { markReviewed } from "@/app/admin/_actions/desk";
 import type { ActionResult } from "@/app/admin/_actions/result";
 import { DataTable, PageHeader, StatusPill, type DataColumn } from "@/app/admin/_components/ui";
 import { PriceText } from "@/components/commerce/dirham-sign";
 import { Button, ButtonLink } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
 import { NavTabs } from "@/components/ui/nav-tabs";
 import { ErrorState } from "@/components/ui/primitives";
 import type { DeskSaleRow } from "@/server/staffdesk/contracts";
@@ -21,27 +22,61 @@ export function soldText(s: Pick<DeskSaleRow, "soldBy" | "approvedBy" | "kind">)
   return `Sold by ${s.soldBy}${s.approvedBy ? `, approved by ${s.approvedBy}` : ""}`;
 }
 
+/** The server takes no more (`markReviewed`). */
+const NOTE_MAX = 500;
+
+/** One press marks the sale. The note is for the few that need one, so its field opens only when asked for. */
+function ReviewForm({ sale, saving, onMark }: { sale: DeskSaleRow; saving: boolean; onMark: (note: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [note, setNote] = useState("");
+  const field = `note-${sale.orderId}`;
+  // The button that opened the field is gone, so the focus goes to the field.
+  useEffect(() => {
+    if (open) document.getElementById(field)?.focus();
+  }, [open, field]);
+  const which = (
+    <span className="sr-only">
+      : {sale.clientName}, {sale.reference}
+    </span>
+  );
+  return (
+    <div className="min-w-44 space-y-2">
+      {open ? <Field as="textarea" id={field} label={<>Note{which}</>} rows={3} maxLength={NOTE_MAX} value={note} onValueChange={setNote} disabled={saving} /> : null}
+      <div className="flex flex-wrap items-center gap-x-1">
+        <Button size="sm" variant="outline" className="whitespace-nowrap" loading={saving} loadingLabel="Saving" onClick={() => onMark(note.trim())}>
+          Mark reviewed{which}
+        </Button>
+        {open ? null : (
+          <Button size="sm" variant="ghost" className="whitespace-nowrap" disabled={saving} onClick={() => setOpen(true)}>
+            Add a note{which}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function SalesReview({ sales, reviewed }: { sales: ActionResult<DeskSaleRow[]>; reviewed: boolean }) {
   const router = useRouter();
-  // Marked here just now: the row stays in place, so nothing jumps under the pointer.
-  const [marked, setMarked] = useState<ReadonlySet<string>>(new Set());
+  // Marked here just now, with its note: the row stays in place, so nothing jumps under the pointer.
+  const [marked, setMarked] = useState<ReadonlyMap<string, string>>(new Map());
   const [busy, setBusy] = useState<string | null>(null);
   const [spoken, setSpoken] = useState("");
   const [failure, setFailure] = useState<string | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   useKeepFocus(panel);
 
-  const mark = async (s: DeskSaleRow) => {
+  const mark = async (s: DeskSaleRow, note: string) => {
     const giveBackFocus = holdFocus();
     setBusy(s.orderId);
     setFailure(null);
-    const r = await reach(() => markReviewed(s.orderId));
+    const r = await reach(() => markReviewed(s.orderId, note || undefined));
     setBusy(null);
     if (!r.ok) {
       setFailure(refusalText(r));
       return giveBackFocus();
     }
-    setMarked((m) => new Set(m).add(s.orderId));
+    setMarked((m) => new Map(m).set(s.orderId, note));
     setSpoken(`${s.reference} reviewed.`);
   };
 
@@ -119,11 +154,12 @@ export function SalesReview({ sales, reviewed }: { sales: ActionResult<DeskSaleR
             {s.reviewed.note ? <p className="text-xs text-ink-600">{s.reviewed.note}</p> : null}
           </>
         ) : marked.has(s.orderId) ? (
-          <StatusPill tone="success">Reviewed</StatusPill>
+          <>
+            <StatusPill tone="success">Reviewed</StatusPill>
+            {marked.get(s.orderId) ? <p className="mt-1 text-xs break-words text-ink-600">{marked.get(s.orderId)}</p> : null}
+          </>
         ) : (
-          <Button size="sm" variant="outline" className="whitespace-nowrap" loading={busy === s.orderId} loadingLabel="Saving" onClick={() => void mark(s)}>
-            Mark reviewed<span className="sr-only">: {s.clientName}, {s.reference}</span>
-          </Button>
+          <ReviewForm sale={s} saving={busy === s.orderId} onMark={(note) => void mark(s, note)} />
         ),
     },
   ];

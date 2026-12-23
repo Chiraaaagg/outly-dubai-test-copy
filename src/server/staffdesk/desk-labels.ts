@@ -13,7 +13,7 @@
  */
 
 import type { Currency } from "@/lib/types";
-import type { DeskLabel, DeskPhase, DeskRefusalCode, DeskTone, PayLinkCloseReason } from "./contracts";
+import type { DeskLabel, DeskPhase, DeskRefusalCode, DeskSellStop, DeskTone, PayLinkCloseReason } from "./contracts";
 
 /* ------------------------------------------------------------------- facts */
 
@@ -263,6 +263,10 @@ export interface DeskLabelContext {
   needsApproval: boolean;
   /** `lastWasLink`. */
   byLink: boolean;
+  /** Payment links are switched on. */
+  links: boolean;
+  /** This person can take no payment and send no link. */
+  stop: DeskSellStop | null;
   refusal: DeskRefusalCode | null;
   ticket: DeskTicketFacts;
   now: number;
@@ -275,8 +279,27 @@ const RETRY_REFUSALS: ReadonlySet<DeskRefusalCode> = new Set(["read_budget", "su
 
 const say = (text: string, tone: DeskTone, next: string, rank: number): DeskLabel => ({ text, tone, next, rank });
 
+/** The way on from a checked price for someone who cannot sell it. */
+const STOPPED: Record<DeskSellStop, string> = {
+  limits_missing: "Tell an admin: the Desk limits are not set",
+  not_pilot_user: "Hand it over to a colleague who may take payments",
+};
+
+/** The next step once the price is checked. An approval is given by the payment or by the link, so both are named. */
+function sellNext(s: DeskStage, c: DeskLabelContext): string {
+  if (c.stop) return STOPPED[c.stop];
+  if (s.phase === "approved") {
+    const how = c.links ? "Take payment or send the link" : "Take payment";
+    return s.at ? `${how} before ${dubaiTime(s.at)}` : how;
+  }
+  if (c.needsApproval) return !c.manager ? "Send for approval" : c.links ? "Approve and take payment, or send a link" : "Approve and take payment";
+  if (!c.links) return "Take payment";
+  return c.byLink ? "Send a new link" : "Take payment or send a link";
+}
+
 /** The label, its tone, what a person does next, and its place in the list (lowest first). */
 export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
+  const newLink = c.links && !c.stop;
   switch (s.phase) {
     case "draft":
       return say("Not checked", "neutral", s.twist === "check_ended" ? "Check the price again" : "Finish the booking", 6);
@@ -285,20 +308,19 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       if (c.refusal === "wallet_low") return say("Cannot be booked right now", "warning", "Ask operations", 5);
       return say("Cannot be booked here", "warning", c.refusal && MANUAL_REFUSALS.has(c.refusal) ? "Use the manual form" : "Change guests, date or time", 5);
     case "priced":
-      if (c.needsApproval) return say("Price checked", "neutral", c.manager ? "Approve and take payment, or send a link" : "Send for approval", 5);
-      return say("Price checked", "neutral", c.byLink ? "Send a new link" : "Take payment or send a link", 5);
+      return say("Price checked", "neutral", sellNext(s, c), 5);
     case "approval_requested":
       return c.manager ? say("Needs your approval", "accent", "Review and approve", 0) : say("Waiting for approval", "info", "Wait for the manager", 3);
     case "approved":
-      return say("Approved", "success", s.at ? `Take payment before ${dubaiTime(s.at)}` : "Take payment", 1);
+      return say("Approved", "success", sellNext(s, c), 1);
     case "awaiting":
       if (s.twist === "no_page") return say("Payment page not open", "warning", "Could not open the payment page. Try again.", 1);
       if (s.twist === "page_opened") return say("Awaiting payment", "info", s.at ? `Payment page opened ${dubaiTime(s.at)}` : "Payment page opened", 4);
       return say("Awaiting payment", "info", c.byLink && s.at ? `Link open until ${dubaiDayTime(s.at)}` : "Client pays by QR", 4);
     case "link_ended":
-      return say("Link ended", "warning", "Replace the link", 2);
+      return say("Link ended", "warning", newLink ? "Replace the link, or check the price again" : "Check the price again", 2);
     case "link_changed":
-      return s.twist === "no_seats" ? say("No seats left", "warning", "Tell the client, choose another time", 1) : say("Price changed", "warning", "Tell the client, send a new link", 1);
+      return s.twist === "no_seats" ? say("No seats left", "warning", "Tell the client, choose another time", 1) : say("Price changed", "warning", newLink ? "Tell the client, send a new link" : "Tell the client, check the price again", 1);
     case "payment_ended":
       return s.twist === "closing" ? say("Closing the payment page", "info", "Wait. Do not take other money yet", 3) : say("Payment time ended", "warning", "Open a new payment page", 2);
     case "authorized":
@@ -332,7 +354,7 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       if (s.twist === "stopped") return say("Payment stopped", "danger", c.manager ? "Open the booking and check it. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);
       return say("Outcome unknown", "danger", c.manager ? "Check with operations. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);
     case "manual":
-      return say("Moved to manual form", "neutral", "A team lead finishes it", 8);
+      return say("Moved to manual form", "neutral", "A team lead, operations or an admin finishes it", 8);
   }
 }
 
@@ -340,8 +362,8 @@ const partly = (s: DeskStage) => (s.booked ? `${s.booked.done} of ${s.booked.of}
 
 /**
  * Opening the ticket or the chat is all the Desk can know, so nothing here says "sent" or
- * "given" for them. Through a link the ticket still has to go into the chat, unless it was
- * emailed.
+ * "given" for them. How the client paid says nothing about how they get the ticket, so the
+ * next step is the same for everyone.
  */
 function ticketLabel(s: DeskStage, c: DeskLabelContext): DeskLabel {
   const { openedAt, chatOpenedAt, emailedAt } = c.ticket;
@@ -349,9 +371,9 @@ function ticketLabel(s: DeskStage, c: DeskLabelContext): DeskLabel {
   if (emailedAt) return say("Ticket emailed", "success", "Done", 9);
   // The chat was perhaps opened earlier, for the payment message: that does not count.
   if (chatOpenedAt && (!s.at || ms(chatOpenedAt) >= ms(s.at))) return say(`${ready}, chat opened`, "success", "Done", 9);
-  if (openedAt && !c.byLink) return say("Ticket opened", "success", "Done", 9);
-  const forgotten = s.at !== null && !openedAt && c.now - ms(s.at) > TICKET_UNOPENED_MS;
-  return say(openedAt ? "Ticket opened" : ready, "success", c.byLink ? "Send it in the chat" : "Print the ticket", c.manager && forgotten ? 0 : 1);
+  if (openedAt) return say("Ticket opened", "success", "Check that the client has it", 9);
+  const forgotten = s.at !== null && c.now - ms(s.at) > TICKET_UNOPENED_MS;
+  return say(ready, "success", "Give the ticket: print it or send it in the chat", c.manager && forgotten ? 0 : 1);
 }
 
 /** True when a ready ticket still waits for a person. */
@@ -370,7 +392,7 @@ export function saleLabel(order: DeskOrderFacts, ticket: DeskTicketFacts, now: n
   const s = orderStage(alone, order, now);
   // The payment is over and nothing was booked: there is no page to open again from here.
   if (!s || (s.phase === "payment_ended" && order.saga === "failed")) return say("Closed, not booked", "neutral", "Done", 9);
-  return labelOf(s, { manager: true, needsApproval: false, byLink: order.viaLink, refusal: null, ticket, now });
+  return labelOf(s, { manager: true, needsApproval: false, byLink: order.viaLink, links: true, stop: null, refusal: null, ticket, now });
 }
 
 /** How the client got the ticket, as far as the Desk can know. */
@@ -414,7 +436,8 @@ const HISTORY: Record<string, string> = {
   "desk.moved_to_manual": "Moved to the manual form",
   "desk.payment_opened": "Opened the payment page",
   "desk.payment_refused": "Payment page not opened",
-  "desk.payment_cancel_requested": "Cancelled the payment page",
+  "desk.payment_cancel_requested": "Asked to cancel the payment",
+  "desk.payment_cancelled": "Payment cancelled",
   "desk.order_closed": "Closed the stopped payment",
   "desk.link_created": "Created the payment link",
   "desk.link_copied": "Copied the payment message",
@@ -431,6 +454,10 @@ const HISTORY: Record<string, string> = {
   "desk.authorisation_consumed": "Booking sent to TravelDesk",
   "desk.authorisation_revoked": "Permission to book taken back",
   "desk.authorisation_revoke_refused": "Too late to stop the booking",
+  "desk.cancel_requested": "Cancellation requested",
+  "desk.cancel_exception_requested": "Cancellation requested outside the free period",
+  // The money is on its way, not back yet.
+  "desk.refund_opened": "Refund started",
   "desk.lead_won": "Lead marked as won",
   "desk.delivery_chosen": "Changed how the ticket is given",
   "desk.ticket_resent": "Sent the ticket again by email",

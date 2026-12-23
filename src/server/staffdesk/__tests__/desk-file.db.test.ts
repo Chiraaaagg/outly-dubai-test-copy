@@ -4,7 +4,7 @@ import { db, forbidNetwork, makeInquiry } from "../../__tests__/security/_mercur
 import { fakeEnv } from "../../crm/__tests__/_memory-store";
 import { resetEnvCache } from "../../lib/env";
 import { uuidv7 } from "../../lib/ids";
-import { auditActions, clientName, deskLink, deskOrder, deskProduct, deskStaff, draftOf, retire, SERVICE_DATE, switchDesk, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
+import { auditActions, clientName, deskLink, deskOrder, deskProduct, deskStaff, draftOf, retire, SERVICE_DATE, staffQuote, switchDesk, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
 
 /**
  * The booking file (doc 31 §2.18): new booking, an opened lead, client and draft changes,
@@ -159,6 +159,30 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
       await expect(files.searchLeads(ops.actor, q.reference)).rejects.toMatchObject({ status: 403 });
     });
 
+    it("a masked contact cannot be guessed piece by piece", async () => {
+      const q = await websiteLead();
+      const found = async (text: string) => (await files.searchLeads(agent.actor, text)).some((l) => l.id === q.id);
+      expect(await found(q.leadPhone)).toBe(true);
+      expect(await found(q.leadPhone.slice(-10))).toBe(true);
+      expect(await found(q.leadPhone.slice(-5))).toBe(false);
+      expect(await found(q.leadPhone.slice(1, 7))).toBe(false);
+    });
+
+    it("a number typed by staff never puts the booking in a customer's account", async () => {
+      const { customerRepo } = await import("../../repositories/customer.repo");
+      const { inquiryRepo } = await import("../../repositories/inquiry.repo");
+      const [mistyped, right] = [phone(), phone()];
+      const stranger = await prisma.customer.create({ data: { id: uuidv7(), phoneE164: mistyped, fullName: clientName(run) } });
+      const id = await newFile(undefined, mistyped);
+      await customerRepo.linkByPhone(stranger.id, mistyped);
+      expect((await lead(id)).customerId).toBeNull();
+      expect(await inquiryRepo.listForCustomer(stranger.id, mistyped)).toEqual([]);
+      // Linked earlier by the customer's own sign-in: another number is another person.
+      await prisma.inquiry.update({ where: { id }, data: { customerId: stranger.id } });
+      await files.updateClient(agent.actor, id, { name: clientName(run), phoneE164: right });
+      expect(await lead(id)).toMatchObject({ customerId: null, leadPhone: right });
+    });
+
     it("stays out of both sweeps once the Desk has it", async () => {
       const { inquiryRepo } = await import("../../repositories/inquiry.repo");
       const [a, b] = [await websiteLead(), await websiteLead()];
@@ -216,6 +240,11 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
       await expect(files.updateDraft(agent.actor, id, draftOf(product))).rejects.toMatchObject({ code: "draft_locked" });
       await prisma.order.update({ where: { id: order }, data: { status: "paid", paidAt: new Date() } });
       await expect(files.updateClient(agent.actor, id, client)).rejects.toMatchObject({ code: "cancel_too_late" });
+      for (const status of ["confirmed", "completed"] as const) {
+        await prisma.order.update({ where: { id: order }, data: { status } });
+        await expect(files.updateDraft(agent.actor, id, draftOf(product))).rejects.toMatchObject({ code: "already_sold" });
+        await expect(files.updateClient(agent.actor, id, client)).rejects.toMatchObject({ code: "already_sold" });
+      }
       await prisma.order.update({ where: { id: order }, data: { status: "cancelled" } });
       await files.updateDraft(agent.actor, id, draftOf(product));
     });
@@ -249,7 +278,7 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
       const draft = draftOf(product);
       await files.updateDraft(agent.actor, id, draft);
       const checkedAt = new Date().toISOString();
-      await prisma.deskFile.update({ where: { inquiryId: id }, data: { lastCheck: { AED: { quoteId: uuidv7(), draftHash: draftHashOf(draft), totalMinor: 21_500, checkedAt } } } });
+      await prisma.deskFile.update({ where: { inquiryId: id }, data: { lastCheck: { AED: { quoteId: uuidv7(), draftHash: draftHashOf(draft), currency: "AED", totalMinor: 21_500, totalAedMinor: 21_500, checkedAt, expiresAt: checkedAt, cutoffUtc: null } } } });
       await files.moveToManual(agent.actor, id, "No card");
       const [item] = (await lead(id)).items;
       expect(item).toMatchObject({ confirmedTotalAed: 21_500n, confirmedTotalInr: 500_000n });
@@ -267,6 +296,8 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
       await expect(files.moveToManual(agent.actor, id, "x")).rejects.toMatchObject({ code: "payment_open" });
       await prisma.order.update({ where: { id: order }, data: { status: "paid", paidAt: new Date() } });
       await expect(files.moveToManual(agent.actor, id, "x")).rejects.toMatchObject({ code: "cancel_too_late" });
+      await prisma.order.update({ where: { id: order }, data: { status: "confirmed" } });
+      await expect(files.moveToManual(agent.actor, id, "x")).rejects.toMatchObject({ code: "already_sold" });
       expect((await lead(id)).items).toHaveLength(0);
       await prisma.order.update({ where: { id: order }, data: { status: "payment_failed", paidAt: null } });
       await files.moveToManual(agent.actor, id, "Card refused");
@@ -295,10 +326,14 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
     const hash = "a".repeat(64);
     await prisma.deskFile.update({ where: { inquiryId: id }, data: { contactChannel: "email", contactHash: hash, contactVerifiedAt: new Date(), unpaidReason: "zz private note" } });
     const link = await deskLink(agent, id, { tokenCiphertext: "zz-cipher" });
+    // The price check stores the draft in the quote's request, hotel name included.
+    const quoteId = await staffQuote(agent.id, id, "h");
+    await prisma.quote.update({ where: { id: quoteId }, data: { request: { deskFileId: id, draftHash: "h", lines: [{ index: 0, pickup: { hotelRef: "zz-1", hotelName: "Zz Secret Hotel" } }], currency: "AED", couponCode: null } } });
     await privacyService.requestErasure({ ...ops.actor, permissions: new Set(["privacy.anonymise"]) }, { phoneE164: p });
     const file = await fileRow(id);
     expect(file.contactHash).not.toBe(hash);
     expect(JSON.stringify(file)).not.toMatch(/Secret Hotel|private note/);
+    expect((await prisma.quote.findUniqueOrThrow({ where: { id: quoteId } })).request).toMatchObject({ deskFileId: id, lines: [{ pickup: { hotelRef: "zz-1", hotelName: null } }] });
     expect(await prisma.deskPayLink.findUniqueOrThrow({ where: { id: link } })).toMatchObject({ closeReason: "cancelled", tokenCiphertext: null });
   });
 });

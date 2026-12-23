@@ -137,7 +137,7 @@ export function ManualDialog({ fileId, paymentOpen, runner, onClose }: { fileId:
       onClose={onClose}
       variant="dialog"
       title="Client cannot pay by card"
-      description={paymentOpen ? "We close this payment page first. Then a team lead finishes the booking in the manual form." : "A team lead finishes the booking in the manual form."}
+      description={paymentOpen ? "We close this payment page first. Then a team lead, operations or an admin finishes the booking in the manual form." : "A team lead, operations or an admin finishes the booking in the manual form."}
       footer={
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={onClose}>

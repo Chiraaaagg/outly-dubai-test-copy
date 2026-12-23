@@ -16,7 +16,7 @@ const QUIET = "min-h-11 text-sm font-semibold underline decoration-ink-400 under
  */
 export function Delivery({ view, runner, payError, onTyping }: { view: DeskFileView; runner: Runner; payError: string | null; onTyping: () => void }) {
   const { client, delivery } = view;
-  if (!client.email) return <p className="text-sm text-ink-700">No email, so the ticket goes on paper or by WhatsApp.</p>;
+  if (!client.email) return <p className="text-sm text-ink-700">No email, so you give the ticket: print it or send it in the chat. Add an email under Client to send it there.</p>;
   const failure = runner.failure ? <Refused text={refusalText(runner.failure)} /> : null;
   if (delivery.choice === "by_staff")
     return (

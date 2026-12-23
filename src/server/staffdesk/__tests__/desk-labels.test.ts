@@ -50,7 +50,7 @@ const ready = (minutes = -1) => booked({ ticketIssued: true, ticketReadyAt: at(m
 
 function read(f: DeskFacts, over: Partial<DeskLabelContext> = {}) {
   const stage = stageOf(f, NOW);
-  const ctx: DeskLabelContext = { manager: false, needsApproval: false, byLink: lastWasLink(f), refusal: f.refusal?.code ?? null, ticket: f.ticket, now: NOW, ...over };
+  const ctx: DeskLabelContext = { manager: false, needsApproval: false, byLink: lastWasLink(f), links: true, stop: null, refusal: f.refusal?.code ?? null, ticket: f.ticket, now: NOW, ...over };
   return { stage, ctx, label: labelOf(stage, ctx) };
 }
 const text = (f: DeskFacts, over?: Partial<DeskLabelContext>) => read(f, over).label.text;
@@ -77,6 +77,22 @@ describe("before a payment", () => {
     expect(read(f, { needsApproval: true, manager: true }).label.next).toBe("Approve and take payment, or send a link");
   });
 
+  it("names no link while links are switched off", () => {
+    const off = { links: false };
+    const f = file({ check: check() });
+    expect(read(f, off).label.next).toBe("Take payment");
+    expect(read(f, { ...off, needsApproval: true, manager: true }).label.next).toBe("Approve and take payment");
+    const ended = link({ expiresAt: at(-1) });
+    for (const l of [ended, { ...ended, closedAt: at(-1), closeReason: "changed" as const }]) expect(read(file({ link: l }), off).label.next).toMatch(/check the price again/i);
+    expect(read(file({ link: ended, check: check({ checkedAt: at(0) }) }), off).label.next).toBe("Take payment");
+  });
+
+  it("points someone who may not sell to a person who may", () => {
+    const f = file({ check: check() });
+    expect(read(f, { stop: "not_pilot_user", needsApproval: true }).label.next).toBe("Hand it over to a colleague who may take payments");
+    expect(read(f, { stop: "limits_missing", manager: true }).label.next).toBe("Tell an admin: the Desk limits are not set");
+  });
+
   it("approval requested: first in the list for a manager, a wait for the agent", () => {
     const f = file({ check: check(), requestedAt: at(-1) });
     expect(read(f, { manager: true }).label).toMatchObject({ text: "Needs your approval", rank: 0 });
@@ -85,7 +101,8 @@ describe("before a payment", () => {
 
   it("approved: only for the approved total and only in time", () => {
     const approval = { approvedAt: at(-1), expiresAt: at(29), totalMinor: 62_500 };
-    expect(read(file({ check: check(), approval })).label).toMatchObject({ text: "Approved", next: "Take payment before 14:29" });
+    expect(read(file({ check: check(), approval })).label).toMatchObject({ text: "Approved", next: "Take payment or send the link before 14:29" });
+    expect(read(file({ check: check(), approval }), { links: false }).label.next).toBe("Take payment before 14:29");
     expect(text(file({ check: check({ totalMinor: 70_000 }), approval }))).toBe("Price checked");
     expect(text(file({ check: check(), approval: { ...approval, expiresAt: at(-1) } }))).toBe("Price checked");
   });
@@ -215,9 +232,14 @@ describe("ticket ready", () => {
     ticket: { ...NO_TICKET, ...ticket },
   });
 
-  it("asks for a print, or for the chat after a link", () => {
-    expect(read(f()).label).toMatchObject({ text: "Ticket ready", next: "Print the ticket" });
-    expect(read({ ...f({}, { viaLink: true }), link: link({ closedAt: at(-2), closeReason: "spent" }) }).label.next).toBe("Send it in the chat");
+  it("the next step is the same however the client paid", () => {
+    for (const ticket of [{}, { openedAt: at(0) }]) {
+      const byLink = read({ ...f(ticket, { viaLink: true }), link: link({ closedAt: at(-2), closeReason: "spent" }) });
+      expect(byLink.ctx.byLink).toBe(true);
+      expect(byLink.label).toEqual(read(f(ticket)).label);
+    }
+    expect(read(f()).label).toMatchObject({ text: "Ticket ready", next: "Give the ticket: print it or send it in the chat" });
+    expect(read(f({ openedAt: at(0) })).label.next).toBe("Check that the client has it");
   });
 
   it("says opened, chat opened or emailed, never given or sent by chat", () => {
@@ -260,6 +282,12 @@ describe("words and pace", () => {
     expect(historyText("desk.price_checked", { quotes: [{ currency: "AED", totalMinor: 62_500 }] })).toBe("Checked price and seats: AED 625");
     expect(historyText("desk.sale_approved", { currency: "AED", totalMinor: 260_000, selfApproved: true })).toBe("Approved their own sale: AED 2,600");
     expect(historyText("desk.moved_to_manual", { reason: "x", netAedMinor: 1 })).toBe("Moved to the manual form");
+    // Asked for and done are two rows, and a started refund never reads as money returned.
+    expect(historyText("desk.payment_cancel_requested", { orderId: "o1" })).toBe("Asked to cancel the payment");
+    expect(historyText("desk.payment_cancelled", { orderId: "o1" })).toBe("Payment cancelled");
+    expect(historyText("desk.cancel_requested", { orderId: "o1" })).toBe("Cancellation requested");
+    expect(historyText("desk.cancel_exception_requested", { orderId: "o1" })).toBe("Cancellation requested outside the free period");
+    expect(historyText("desk.refund_opened", { orderId: "o1" })).toBe("Refund started");
     expect(historyText("desk.something_new", null)).toBe("Something new");
   });
 

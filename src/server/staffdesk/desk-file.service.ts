@@ -10,6 +10,7 @@ import { env } from "../lib/env";
 import { Errors } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
 import { moneyToMinor } from "../lib/money";
+import { enforceRateLimit } from "../lib/rate-limit";
 import { enqueueCrmSync } from "../crm/crm.outbox";
 import { OPEN_STATUSES, TERMINAL } from "../domain/inquiry-state";
 import { maskPhone, normalisePhone } from "../domain/phone";
@@ -21,7 +22,7 @@ import { inquiryRepo } from "../repositories/inquiry.repo";
 import { catalogService } from "../services/catalog.service";
 import type { DeskActor, DeskCheck, DeskDraft, DeskFileService, DeskLead, DeskLineDraft } from "./contracts";
 import { deskDraftOf, isFileId, loadDeskFile, lockDeskFile } from "./desk-access";
-import { draftHashOf, freeEndedLink } from "./desk-commit";
+import { draftHashOf, freeEndedLink, paidOrderRefusal } from "./desk-commit";
 import { deskRefusal } from "./desk-refusal";
 
 /**
@@ -95,7 +96,7 @@ export async function deskMoney(tx: Tx, fileId: string, now: Date): Promise<Desk
 /** For a change to the booking: refused while a payment or link is open, and after the client has paid. */
 export function refuseWhileMoneyIsOpen(money: DeskMoney): void {
   if (money.link || money.order?.status === "pending_payment") throw deskRefusal("draft_locked");
-  if (money.order) throw deskRefusal("cancel_too_late");
+  if (money.order) throw deskRefusal(paidOrderRefusal(money.order.status));
 }
 
 /** Clears an approval request and its review. Who asked stays on the file: they may still open it. */
@@ -328,6 +329,10 @@ function requireDeskOn(): void {
   if (env().STAFF_DESK_ENABLED !== true) throw deskRefusal("desk_off");
 }
 
+/** Lookups answer with names and masked contacts: enough for a busy desk that searches while typing, not for a harvest. */
+const LOOKUPS_PER_MINUTE = 60;
+const limitLookups = (actor: DeskActor) => enforceRateLimit({ key: `desk.lookup:${actor.id}`, limit: LOOKUPS_PER_MINUTE, windowSeconds: 60 });
+
 const isUniqueViolation = (e: unknown) => e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002";
 
 /* ----------------------------------------------------------------- service */
@@ -423,6 +428,8 @@ export const deskFileService: DeskFileService = {
 
   async leadForPhone(actor, phoneE164) {
     requirePermission(actor, "desk.use");
+    requireDeskOn();
+    await limitLookups(actor);
     const phone = normalisePhone(phoneE164, "+971");
     if (!phone.valid) return null;
     const row = await prisma.inquiry.findFirst({ where: { leadPhone: phone.e164, status: { in: OPEN_STATUSES } }, orderBy: { createdAt: "desc" }, select: LEAD_SELECT });
@@ -433,7 +440,9 @@ export const deskFileService: DeskFileService = {
     requirePermission(actor, "desk.use");
     const q = query.trim().slice(0, 120);
     if (q.length < 2) return [];
-    const digits = q.replace(/\D/g, "");
+    await limitLookups(actor);
+    // The last four digits or a whole number, and a whole address: a masked contact cannot be guessed piece by piece.
+    const digits = q.replace(/\D/g, "").replace(/^0+/, "");
     const rows = await prisma.inquiry.findMany({
       where: {
         AND: [
@@ -442,8 +451,8 @@ export const deskFileService: DeskFileService = {
             OR: [
               { reference: { contains: q.toUpperCase() } },
               { leadName: { contains: q, mode: "insensitive" } },
-              { leadEmail: { contains: q, mode: "insensitive" } },
-              ...(digits.length >= 4 ? [{ leadPhone: { contains: digits } }] : []),
+              ...(q.includes("@") ? [{ leadEmail: { equals: q, mode: "insensitive" as const } }] : []),
+              ...(digits.length === 4 || digits.length >= 8 ? [{ leadPhone: { endsWith: digits } }] : []),
             ],
           },
         ],
@@ -470,7 +479,7 @@ export const deskFileService: DeskFileService = {
       // After payment the order carries the name and phone. A new address then goes through the delivery step and its code.
       refuseWhileMoneyIsOpen(await deskMoney(tx, fileId, new Date()));
 
-      await tx.inquiry.update({ where: { id: fileId }, data: { leadName: client.name, leadPhone: client.phoneE164, countryCode: client.countryCode, leadEmail: client.email } });
+      await tx.inquiry.update({ where: { id: fileId }, data: { leadName: client.name, leadPhone: client.phoneE164, countryCode: client.countryCode, leadEmail: client.email, ...(phoneChanged ? { customerId: null } : {}) } });
       if (emailChanged) {
         // The old check proved the old address.
         await tx.deskFile.update({ where: { inquiryId: fileId }, data: { contactChannel: null, contactHash: null, contactVerifiedAt: null, deliveryChoice: client.email ? null : "by_staff" } });
@@ -517,7 +526,7 @@ export const deskFileService: DeskFileService = {
       const money = await deskMoney(tx, fileId, now);
       if (money.link) throw deskRefusal("link_open");
       if (money.order?.status === "pending_payment") throw deskRefusal((await cancelRequested(tx, money.order.id)) ? "payment_unsettled" : "payment_open");
-      if (money.order) throw deskRefusal("cancel_too_late");
+      if (money.order) throw deskRefusal(paidOrderRefusal(money.order.status));
       const lead = await tx.inquiry.findUniqueOrThrow({ where: { id: fileId }, select: { status: true, firstResponseAt: true, hotel: true } });
       if (TERMINAL.has(lead.status)) throw Errors.conflict("This lead is closed. Start a new booking.");
 

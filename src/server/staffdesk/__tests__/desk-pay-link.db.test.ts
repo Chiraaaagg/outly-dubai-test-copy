@@ -5,7 +5,7 @@ import { resetEnvCache } from "../../lib/env";
 import { uuidv7 } from "../../lib/ids";
 import { PAY_LINK_CUTOFF_MARGIN_MS, type DeskCheck } from "../contracts";
 import { deskRefusal } from "../desk-refusal";
-import { auditActions, clientName, deskLink, deskProduct, deskStaff, draftOf, retire, SERVICE_DATE, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
+import { auditActions, clientName, deskLink, deskOrder, deskProduct, deskStaff, draftOf, retire, SERVICE_DATE, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
 import { linkOrder, linkQuote, switchLinks, testLimits, tokenOf, type QuoteSpec } from "./_pay-link-fixtures";
 
 /**
@@ -59,7 +59,7 @@ async function newFile(by: DeskStaff = agent): Promise<string> {
 async function priced(fileId: string, spec: Partial<QuoteSpec> = {}, cutoffUtc: string | null = null): Promise<DeskCheck> {
   const draftHash = desk.draftHashOf(draftOf(product));
   const { quoteId, totalMinor } = await linkQuote(agent.id, fileId, product, { draftHash, ...spec });
-  await prisma.deskFile.update({ where: { inquiryId: fileId }, data: { lastCheck: { AED: { quoteId, cutoffUtc } } } });
+  await prisma.deskFile.update({ where: { inquiryId: fileId }, data: { lastCheck: { AED: { quoteId, currency: "AED", totalMinor: 0, totalAedMinor: 0, checkedAt: new Date().toISOString(), expiresAt: new Date().toISOString(), cutoffUtc } } } });
   return { quoteId, draftHash, currency: "AED", totalMinor: Number(totalMinor), totalAedMinor: Number(totalMinor) } as DeskCheck;
 }
 
@@ -175,6 +175,18 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       await expect(issue()).rejects.toEqual(refused("limits_missing"));
       switchLinks(false);
       await expect(issue()).rejects.toEqual(refused("links_off"));
+      expect(await linkCount(fileId)).toBe(0);
+    });
+
+    it("is refused on a paid file: in progress first, then sold", async () => {
+      const fileId = await newFile();
+      const { quoteId } = await priced(fileId);
+      const issue = () => links.issue(agent.actor, { fileId, quoteId, idempotencyKey: key() });
+      const order = await deskOrder(run, fileId, "paid");
+      await expect(issue()).rejects.toEqual(refused("cancel_too_late"));
+      await prisma.order.update({ where: { id: order }, data: { status: "confirmed" } });
+      await expect(issue()).rejects.toEqual(refused("already_sold"));
+      await expect(links.replace(agent.actor, { fileId, idempotencyKey: key() })).rejects.toEqual(refused("already_sold"));
       expect(await linkCount(fileId)).toBe(0);
     });
 

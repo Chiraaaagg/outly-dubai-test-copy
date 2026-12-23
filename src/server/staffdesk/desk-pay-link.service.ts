@@ -44,7 +44,9 @@ import {
   draftHashOf,
   lockStaffUser,
   needsApproval,
+  paidOrderRefusal,
   readDeskQuote,
+  refuseConvertedLead,
   saleApprovalFor,
   sameDeskTerms,
   staffStillMay,
@@ -416,7 +418,7 @@ async function rateOf(db: DeskDb, currency: Currency, lines: StoredLine[]) {
 /** Refused while an order of the file may still take money, or has taken it. */
 async function refuseOpenOrder(tx: Tx, order: { id: string; status: string } | null): Promise<void> {
   if (!order) return;
-  if (order.status !== "pending_payment") throw deskRefusal("cancel_too_late");
+  if (order.status !== "pending_payment") throw deskRefusal(paidOrderRefusal(order.status));
   throw deskRefusal((await cancelRequested(tx, order.id)) ? "payment_unsettled" : "payment_open");
 }
 
@@ -443,6 +445,7 @@ async function issueLink(actor: DeskActor, input: IssueInput): Promise<Issued> {
     const done = await earlier(tx, fileId, idempotencyKey);
     if (done) return done;
     refuseInManualProcess(file);
+    await refuseConvertedLead(tx, fileId);
     const now = new Date();
     const money = await deskMoney(tx, fileId, now);
     if (money.link) throw deskRefusal("link_open");
@@ -599,8 +602,9 @@ async function press(link: DeskPayLink, ctx: { ipHash?: string; userAgent?: stri
   if (bound || link.closedAt || link.expiresAt.getTime() <= now.getTime()) return answer("state");
   if (!env().STAFF_DESK_ENABLED || !env().STAFF_DESK_LINKS_ENABLED) return answer("cannot_pay_now");
 
-  // The issuer's session may have ended; their right to sell may not.
-  const issuer = await loadDeskActor(link.issuedBy, link.sessionId, ctx);
+  // The issuer's session may have ended; their right to sell may not. Without the client's address and browser, which
+  // would otherwise read as the agent's own in the order's audit rows; `desk.link_pressed` keeps them for the client.
+  const issuer = await loadDeskActor(link.issuedBy, link.sessionId);
   const lost = await lostSeller(link, issuer);
   if (!issuer || lost) {
     log.warn("pay_link.no_seller", { linkId: link.id, cause: lost });

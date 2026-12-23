@@ -34,6 +34,7 @@ export function Progress({ view, phase, now, runner, mainButton }: { view: DeskF
   const step = STEP[phase];
   // The server says when something takes too long.
   const slow = status.label.tone === "warning";
+  const emailShown = view.can.changeEmail && (phase !== "ticket_ready" || view.ticket !== null);
   const lines = [
     { title: "Payment received", at: steps.paidAt, wait: "Card approved, not charged yet. Reserving with TravelDesk." },
     { title: "Booking confirmed", at: steps.confirmedAt, wait: phase === "external_wait" ? "Waiting for the operator, up to 30 minutes." : "TravelDesk is confirming." },
@@ -65,7 +66,7 @@ export function Progress({ view, phase, now, runner, mainButton }: { view: DeskF
       {phase === "ticket_ready" ? (
         <>
           {slow ? <Alert tone="warning" title={status.label.text}>{status.label.next}</Alert> : null}
-          <Ticket view={view} runner={runner} mainButton={mainButton} />
+          <Ticket view={view} mainButton={mainButton} />
         </>
       ) : (
         <Alert tone={slow ? "warning" : "info"} title={slow ? status.label.next : TELL[phase].title}>
@@ -73,11 +74,13 @@ export function Progress({ view, phase, now, runner, mainButton }: { view: DeskF
           <p className="mt-1.5">You can start the next client. This one stays on the list.</p>
         </Alert>
       )}
+      {/* One place for every phase: an address half typed stays when the ticket arrives. */}
+      {emailShown ? <TicketEmail view={view} runner={runner} /> : null}
     </>
   );
 }
 
-function Ticket({ view, runner, mainButton }: { view: DeskFileView; runner: Runner; mainButton: ReactNode }) {
+function Ticket({ view, mainButton }: { view: DeskFileView; mainButton: ReactNode }) {
   const { ticket, client } = view;
   const main = ticketToPrint(view);
   if (!ticket || !main) return <p className="text-sm text-ink-700">The ticket file is not here. Call operations.</p>;
@@ -115,7 +118,6 @@ function Ticket({ view, runner, mainButton }: { view: DeskFileView; runner: Runn
           ))}
         </ul>
       ) : null}
-      <TicketEmail view={view} runner={runner} />
     </>
   );
 }

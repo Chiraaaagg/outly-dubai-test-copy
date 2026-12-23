@@ -31,6 +31,8 @@ export const DB_SUITES = [
   "src/server/staffdesk/__tests__/desk-pay-link.db.test.ts",
   "src/server/staffdesk/__tests__/desk-commit.db.test.ts",
   "src/server/staffdesk/__tests__/desk-pay-link-commit.db.test.ts",
+  "src/server/staffdesk/__tests__/desk-access.db.test.ts",
+  "src/server/staffdesk/__tests__/desk-switch-way-to-pay.db.test.ts",
   "src/server/staffdesk/__tests__/desk-pilot-alerts.db.test.ts",
   // Migration safety (doc 27 §3): scratch databases next to the guarded one.
   "src/server/__tests__/migration-safety.test.ts",

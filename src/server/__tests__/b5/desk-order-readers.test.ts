@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
 import { assertDisposableDb, cleanupPeople, createCustomer, createStaff, dbEnabled, runId, syntheticPhone, type CustomerFixture, type StaffFixture } from "../helpers/fixtures";
-import { cleanupBusinessRows, db, forbidNetwork, makeOrder, publishedProduct } from "../security/_mercury-fixtures";
+import { cleanupBusinessRows, db, forbidNetwork, leadTag, makeOrder, publishedProduct } from "../security/_mercury-fixtures";
 import { cleanupCustomerRows, guestSession, instantOrder, setupCustomerFixtures, type CustomerFixtures, type InstantOrder, type InstantOrderOptions } from "./customer-fixtures";
 import { SYSTEM_ACTOR, type Actor } from "@/server/lib/actor";
+import { uuidv7 } from "@/server/lib/ids";
 import { ROLE_PERMISSIONS, type RoleCode } from "@/server/lib/permissions";
 
 /**
@@ -44,6 +45,23 @@ async function desk(label: string, over: Partial<InstantOrderOptions> = {}): Pro
   await prisma.orderItem.update({ where: { id: o.itemId }, data: { fulfilmentOrigin: "staff_desk" } });
   return o;
 }
+
+/** A Desk order on its booking file, as the Desk writes it. Answers the file's id too. */
+async function deskOnFile(label: string, over: Partial<InstantOrderOptions> = {}): Promise<{ o: InstantOrder; fileId: string }> {
+  const o = await desk(label, over);
+  const fileId = await putOnLead(o, label);
+  return { o, fileId };
+}
+
+async function putOnLead(o: InstantOrder, label: string): Promise<string> {
+  const id = uuidv7();
+  await prisma.inquiry.create({ data: { id, reference: `INQ-ZZ${id.replace(/-/g, "").slice(-12)}`, source: "agent_created", status: "contacted", leadName: `${leadTag(run)} ${label}`, leadPhone: syntheticPhone(run, 70), countryCode: "AE" } });
+  await prisma.order.update({ where: { id: o.id }, data: { sourceInquiryId: id } });
+  return id;
+}
+
+/** The history of a booking file. */
+const history = (fileId: string) => prisma.auditLog.findMany({ where: { entityType: "desk_file", entityId: fileId }, orderBy: { id: "asc" }, select: { action: true, actorType: true, actorId: true, after: true } });
 
 const cancel = (o: InstantOrder, actor: Actor, kind: "cancel" | "exception" = "cancel") => cancellation.cancellationService.staffRequest(actor, { orderId: o.id, orderItemId: o.itemId, kind });
 const requests = (o: InstantOrder) => prisma.cancellationRequest.findMany({ where: { orderItemId: o.itemId }, orderBy: { createdAt: "asc" } });
@@ -130,6 +148,45 @@ describe.skipIf(!dbEnabled)("Desk orders in the existing readers", () => {
       expect(await prisma.refund.findUniqueOrThrow({ where: { id: pending.refundId! } })).toMatchObject({ paymentId: o.paymentId, amountMinor: 45_000n, currency: "AED", requestedBy: ops.id, outlyFunded: false });
       const opened = await prisma.auditLog.findFirstOrThrow({ where: { action: "order.cancel_refund_opened", entityId: row.id } });
       expect(opened.after).toMatchObject({ ids: { orderId: o.id, refundId: pending.refundId, requestedBy: ops.id } });
+    });
+
+    it("the booking file's history has the request and the refund, with ids and codes only", async () => {
+      const { o, fileId } = await deskOnFile("history");
+      const actor = as(ops, "ops");
+      await cancel(o, actor);
+      await cancel(o, actor);
+      const [{ id: requestId }] = await requests(o);
+      const asked = { action: "desk.cancel_requested", actorType: "admin", actorId: ops.id, after: { orderId: o.id, orderItemId: o.itemId, requestId, via: "staff", outcome: "eligible" } };
+      expect(await history(fileId)).toEqual([asked]);
+
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancelled", cancelledAt: new Date(), closedAt: new Date() } });
+      await cancellation.createCancellationService().advanceOpen({ max: 50 });
+      await cancellation.createCancellationService().advanceOpen({ max: 50 });
+      const { refundId } = await prisma.cancellationRequest.findUniqueOrThrow({ where: { id: requestId } });
+      expect(refundId).not.toBeNull();
+      expect(await history(fileId)).toEqual([asked, { action: "desk.refund_opened", actorType: "system", actorId: null, after: { orderId: o.id, orderItemId: o.itemId, requestId, refundId, requestedBy: ops.id } }]);
+    });
+
+    it("a question to a manager is on the file's history, from staff and from the client; a refusal is not", async () => {
+      const late = await deskOnFile("history-late", { freeCancellationUntilUtc: "2020-01-01T00:00:00.000Z" });
+      await cancel(late.o, as(ops, "ops"));
+      expect(await history(late.fileId)).toEqual([]);
+      await cancel(late.o, as(ops, "ops"), "exception");
+      expect(await history(late.fileId)).toMatchObject([{ action: "desk.cancel_exception_requested", actorId: ops.id, after: { orderId: late.o.id, via: "staff", outcome: "past_deadline" } }]);
+
+      const asked = await deskOnFile("history-client");
+      expect(await cancellation.cancellationService.request({ orderId: asked.o.id, orderItemId: asked.o.itemId, kind: "exception", via: "guest" })).toMatchObject({ ok: true, created: true });
+      expect(await history(asked.fileId)).toMatchObject([{ action: "desk.cancel_exception_requested", actorType: "customer", after: { orderId: asked.o.id, via: "guest" } }]);
+    });
+
+    it("a website cancellation writes nothing on a lead, and still opens its refund", async () => {
+      const website = await confirmed("history-website");
+      const leadId = await putOnLead(website, "history-website");
+      expect(await cancellation.cancellationService.request({ orderId: website.id, orderItemId: website.itemId, kind: "cancel", via: "guest" })).toMatchObject({ ok: true, status: "cancelling" });
+      await prisma.supplierBooking.update({ where: { id: website.bookingId! }, data: { state: "cancelled", cancelledAt: new Date(), closedAt: new Date() } });
+      await cancellation.createCancellationService().advanceOpen({ max: 50 });
+      expect((await requests(website))[0]).toMatchObject({ status: "refund_pending", refundId: expect.any(String) });
+      expect(await history(leadId)).toEqual([]);
     });
 
     it("needs both permissions and a named staff member", async () => {

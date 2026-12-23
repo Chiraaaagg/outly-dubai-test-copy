@@ -6,7 +6,7 @@
  *   1. adds up the gzip size of the JavaScript the route loads: the framework
  *      files (`rootMainFiles`) and the route's entry files (`entryJSFiles`: its
  *      layouts and its page);
- *   2. compares it with perf/public-bundle-baseline.json and fails on growth
+ *   2. compares it with scripts/public-bundle-baseline.json and fails on growth
  *      above 2 KB or above 2%, whichever comes first;
  *   3. fails when a chunk a public route can load holds a staff marker string.
  *
@@ -181,7 +181,7 @@ function main(argv) {
   if (!known || (buildAt >= 0 && !argv[buildAt + 1])) return fail(["usage: check-public-bundle.mjs [--write] [--build <dir>]"]);
   const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
   const buildDir = buildAt >= 0 ? path.resolve(argv[buildAt + 1]) : path.join(root, ".next");
-  const baselineFile = path.join(root, "perf", "public-bundle-baseline.json");
+  const baselineFile = path.join(root, "scripts", "public-bundle-baseline.json");
   const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
 
   try {

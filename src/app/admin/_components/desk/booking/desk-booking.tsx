@@ -32,7 +32,7 @@ import { HandOverDialog, ManualDialog, WithdrawDialog } from "./dialogs";
 import { checkIsLive, nextSteps, wayBack, type NextStep } from "./next-step";
 import { openForPrint } from "./open-ticket";
 import { deliveryShown, Rail } from "./rail";
-import { isBooked, ticketToPrint } from "./text";
+import { approvalRefused, isBooked, ticketToPrint } from "./text";
 import { useClock, useCountdownNotice } from "./use-clock";
 import { useDraft, useIntentKey, useRunner, useStatusPoll } from "./use-desk-file";
 import { useKeepFocus } from "./use-keep-focus";
@@ -155,7 +155,7 @@ export function DeskBooking({ view, serverNow, qr }: { view: DeskFileView; serve
     if (!quoteId) return;
     const approveOwn = step.approveOwn || undefined;
     if (step.kind === "request") await run("request", () => requestApproval(fileId, quoteId));
-    else if (step.kind === "approve") await run("approve", () => approve(fileId, quoteId));
+    else if (step.kind === "approve") await run("approve", async () => approvalRefused(await approve(fileId, quoteId)));
     // The quote itself makes a repeated press give the same payment.
     else if (step.kind === "pay") await run("pay", () => takePayment({ fileId, quoteId, approveOwn }));
     else await run("link", () => sendPaymentLink({ fileId, quoteId, approveOwn, idempotencyKey: linkKey(`link:${quoteId}`) }));
@@ -243,7 +243,7 @@ export function DeskBooking({ view, serverNow, qr }: { view: DeskFileView; serve
               )
             }
             action={
-              <Button className="min-[375px]:whitespace-nowrap" onClick={() => void act(main)} disabled={main.disabled || busy !== null} loading={mainBusy} loadingLabel={main.busy}>
+              <Button className={main.label.length > 20 ? undefined : "min-[375px]:whitespace-nowrap"} onClick={() => void act(main)} disabled={main.disabled || busy !== null} loading={mainBusy} loadingLabel={main.busy}>
                 {main.label}
               </Button>
             }

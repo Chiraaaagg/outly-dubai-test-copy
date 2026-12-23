@@ -17,7 +17,7 @@ import { createOpsAlertService, type OpsIncident } from "../services/ops-alert.s
 import { readinessService } from "../services/readiness.service";
 import { currentHolder, deskApprovalState, deskDraftOf, deskEmailChecked, isFileId, loadDeskFile, type DeskApprovalState, type DeskDb } from "./desk-access";
 import { deskEventIncidents } from "./desk-alerts";
-import { deskTermsOf, diffDeskTerms, needsApproval, readDeskQuote, type DeskTerms } from "./desk-commit";
+import { deskTermsOf, diffDeskTerms, needsApproval, paidOrderRefusal, readDeskQuote, type DeskTerms } from "./desk-commit";
 import { deskDeliveryService } from "./desk-delivery.service";
 import { readDeskLimits } from "./desk-limits";
 import { deskPayLinkService } from "./desk-pay-link.service";
@@ -57,6 +57,7 @@ import {
   type DeskListRow,
   type DeskPayment,
   type DeskRefusalCode,
+  type DeskSellStop,
   type DeskStatus,
   type DeskStatusService,
   type PayLinkCloseReason,
@@ -328,6 +329,12 @@ function overLimit(check: DeskCheck | null, limits: DeskLimits | null): boolean 
   return check !== null && needsApproval(check.totalAedMinor, { approvalFromTotalAedMinor: limits?.approvalFromTotalAedMinor ?? APPROVAL_FROM_MAX_AED_MINOR });
 }
 
+/** The first gates of every sale (desk-commit.ts) that depend on the person alone. */
+function sellStopOf(actor: DeskActor, limits: DeskLimits | null): DeskSellStop | null {
+  if (!limits) return "limits_missing";
+  return hasPermission(actor, "desk.commit") && limits.pilotStaffIds.includes(actor.id) ? null : "not_pilot_user";
+}
+
 interface Read {
   stage: DeskStage;
   ctx: DeskLabelContext;
@@ -341,6 +348,8 @@ function readStatus(actor: DeskActor, l: LoadedFile, limits: DeskLimits | null, 
     manager: hasPermission(actor, "desk.approve"),
     needsApproval: overLimit(l.stored.check, limits),
     byLink: lastWasLink(l.facts),
+    links: env().STAFF_DESK_LINKS_ENABLED === true,
+    stop: sellStopOf(actor, limits),
     refusal: l.stored.refusal?.code ?? null,
     ticket: l.facts.ticket,
     now: at,
@@ -359,6 +368,8 @@ function readStatus(actor: DeskActor, l: LoadedFile, limits: DeskLimits | null, 
       l.facts.link,
       o && [o.id, o.status, o.saga, o.captured, o.refundStarted, o.pageReady, o.cancelRequested, o.items],
       l.facts.ticket,
+      ctx.links,
+      ctx.stop,
     ]),
   ).slice(0, 20);
   return { stage, ctx, status: { fileId: l.file.inquiryId, phase: stage.phase, label, token, waiting: isWaiting(stage, o) } };
@@ -593,13 +604,18 @@ async function paymentView(actor: DeskActor, l: LoadedFile, stage: DeskStage, no
   };
 }
 
+/** Phases after the charge in which the client's address may be added or corrected. While the card is only approved, `changeEmail` refuses. */
+const EMAIL_AFTER_PAYMENT = new Set(["captured", "external_wait", "confirmed", "ticket_ready"]);
+/** `OPS_QUEUE_PERMISSION` (ops-queue.service.ts): the guard of /admin/bookings/[reference]. */
+const BOOKING_PAGE_PERMISSION = "orders.view_all";
+
 /** Phases in which the booking itself may still be changed, once nothing is open. */
 const EDITABLE = new Set(["draft", "refused", "priced", "approval_requested", "approved", "link_ended", "link_changed", "payment_ended", "not_booked_released", "not_booked_refunded"]);
 
 function abilities(actor: DeskActor, l: LoadedFile, r: Read, holderId: string, now: Date): DeskFileView["can"] {
   const { phase, twist } = r.stage;
   const manager = r.ctx.manager;
-  const sells = hasPermission(actor, "desk.commit");
+  const sells = r.ctx.stop === null;
   const liveLink = linkOpen(l.facts.link, now.getTime());
   const unsettled = isUnsettled(l.facts.order);
   const edit = !liveLink && !unsettled && EDITABLE.has(phase);
@@ -611,13 +627,14 @@ function abilities(actor: DeskActor, l: LoadedFile, r: Read, holderId: string, n
     // With no address yet, the same press asks the provider again for the same payment.
     takePayment: sells && ((cleared && !unsettled) || twist === "no_page"),
     // An ended, changed or open link is replaced by a new one.
-    sendLink: sells && ((cleared && !unsettled) || ((phase === "link_ended" || phase === "link_changed") && !unsettled) || (liveLink && phase === "awaiting")),
+    sendLink: sells && r.ctx.links && ((cleared && !unsettled) || ((phase === "link_ended" || phase === "link_changed") && !unsettled) || (liveLink && phase === "awaiting")),
     // Whether this person may approve at all: the screen also words "Approve and take payment" with it.
     approve: manager,
     // `payment.kind` says which one: a live link is cancelled as a link, never as a payment.
     cancelPayment: liveLink || pageOpen,
     handOver: phase !== "manual" && (manager || holderId === actor.id),
     moveToManual: edit,
+    changeEmail: hasPermission(actor, "desk.tickets.own") && EMAIL_AFTER_PAYMENT.has(phase) && l.facts.order !== null && l.facts.order.status !== "pending_payment",
     seeCosts: hasPermission(actor, "desk.costs.view"),
   };
 }
@@ -838,6 +855,8 @@ export const deskStatusService: DeskStatusService = {
       steps,
       log,
       websiteHotel: inquiry.hotel?.trim() || null,
+      sellStop: r.ctx.stop,
+      bookingHref: stage.phase === "attention" && l.order && r.ctx.manager && hasPermission(actor, BOOKING_PAGE_PERMISSION) ? `/admin/bookings/${encodeURIComponent(l.order.reference)}` : null,
       can: abilities(actor, l, r, holderId, now),
       pollAfterMs: pollAfterMs(lastChange(l), now.getTime()),
     };
@@ -848,6 +867,22 @@ export const deskStatusService: DeskStatusService = {
     const now = new Date();
     const [[l], limits] = await Promise.all([loadDeskFacts([file], now), readDeskLimits()]);
     return readStatus(actor, l, limits, now).status;
+  },
+
+  async sellStop(actor) {
+    requirePermission(actor, "desk.use");
+    return sellStopOf(actor, await readDeskLimits());
+  },
+
+  async sold(actor, fileId) {
+    requirePermission(actor, "desk.use");
+    const order = await prisma.order.findFirst({
+      where: { sourceInquiryId: fileId, items: { some: { fulfilmentOrigin: DESK_ORIGIN } } },
+      orderBy: [{ placedAt: "desc" }, { id: "desc" }],
+      select: { status: true },
+    });
+    // The same rule as the refusal a second sale on this file gets.
+    return order !== null && paidOrderRefusal(order.status) === "already_sold";
   },
 
   async unread(actor) {

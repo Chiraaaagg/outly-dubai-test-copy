@@ -28,6 +28,7 @@ import type {
   DeskOffer,
   DeskOfferDetail,
   DeskSaleRow,
+  DeskSellStop,
   DeskStatus,
   NewBookingInput,
 } from "@/server/staffdesk/contracts";
@@ -105,7 +106,11 @@ export async function openLead(inquiryId: string): Promise<ActionResult<{ fileId
 }
 
 export async function leadForPhone(phoneE164: string): Promise<ActionResult<DeskLead | null>> {
-  return run("desk.use", (actor) => deskFileService.leadForPhone(actor, parseWith(phone, phoneE164)));
+  return run("desk.use", async (actor) => {
+    const lead = await deskFileService.leadForPhone(actor, parseWith(phone, phoneE164));
+    // A finished sale is not the way on: the form then offers another booking for the same client.
+    return lead?.deskFile ? { ...lead, sold: await deskStatusService.sold(actor, lead.id) } : lead;
+  });
 }
 
 export async function searchLeads(query: string): Promise<ActionResult<DeskLead[]>> {
@@ -256,6 +261,11 @@ export async function deskFile(fileId: string): Promise<ActionResult<DeskFileVie
 /** The light poll. */
 export async function deskStatus(fileId: string): Promise<ActionResult<DeskStatus>> {
   return run("desk.use", (actor) => deskStatusService.status(actor, parseWith(id, fileId)));
+}
+
+/** Why this person can take no payment, or null. Said on the Desk home before a booking is started. */
+export async function deskSellStop(): Promise<ActionResult<DeskSellStop | null>> {
+  return run("desk.use", (actor) => deskStatusService.sellStop(actor));
 }
 
 export async function deskUnread(): Promise<ActionResult<number>> {

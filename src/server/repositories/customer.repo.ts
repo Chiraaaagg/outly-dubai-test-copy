@@ -293,10 +293,13 @@ export const customerRepo = {
    * Orders with an instant-checkout or Desk item are linked only when an
    * order-bound phone verification for that order matches this phone (TKT-4,
    * `phoneLinkableOrder`). Other assisted orders link as before.
+   *
+   * An inquiry with a Desk file is never linked by phone: staff typed that
+   * number, and one wrong digit would show a client to a stranger (doc 31).
    */
   async linkByPhone(customerId: string, phoneE164: string, db: Db = prisma): Promise<{ inquiries: number; orders: number }> {
     const [inq, ord] = await Promise.all([
-      db.inquiry.updateMany({ where: { leadPhone: phoneE164, customerId: null }, data: { customerId } }),
+      db.inquiry.updateMany({ where: { leadPhone: phoneE164, customerId: null, deskFile: { is: null } }, data: { customerId } }),
       db.order.updateMany({ where: { leadPhone: phoneE164, customerId: null, ...phoneLinkableOrder(phoneE164) }, data: { customerId } }),
     ]);
     return { inquiries: inq.count, orders: ord.count };

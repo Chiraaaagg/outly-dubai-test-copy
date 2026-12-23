@@ -209,16 +209,21 @@ describe.skipIf(!dbEnabled)("Desk approval and handover", () => {
       expect(await approvalRows(id)).toHaveLength(2);
     });
 
-    it("nothing is asked or approved while a payment or link is open", async () => {
+    it("nothing is asked or approved while a payment or link is open, or after payment", async () => {
       const id = await newFile();
       const quote = await check(id);
       await approvals.request(agent.actor, id, quote);
       const link = await deskLink(agent, id);
       await expect(approvals.approve(manager.actor, id, quote)).rejects.toMatchObject({ code: "draft_locked" });
       await prisma.deskPayLink.update({ where: { id: link }, data: { closedAt: new Date(), closedBy: agent.id, closeReason: "cancelled" } });
-      await deskOrder(run, id, "pending_payment");
+      const order = await deskOrder(run, id, "pending_payment");
       await expect(approvals.approve(manager.actor, id, quote)).rejects.toMatchObject({ code: "draft_locked" });
       await expect(approvals.request(agent.actor, id, quote)).rejects.toMatchObject({ code: "draft_locked" });
+      for (const [status, code] of [["paid", "cancel_too_late"], ["confirmed", "already_sold"], ["completed", "already_sold"]] as const) {
+        await prisma.order.update({ where: { id: order }, data: { status, paidAt: new Date() } });
+        await expect(approvals.approve(manager.actor, id, quote)).rejects.toMatchObject({ code });
+        await expect(approvals.request(agent.actor, id, quote)).rejects.toMatchObject({ code });
+      }
     });
 
     it("a manager who sent their own sale approves it, and the row says so", async () => {
