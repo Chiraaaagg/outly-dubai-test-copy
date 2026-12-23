@@ -131,6 +131,13 @@ jobs:
         run: npm run build
       - name: Public bundle check (no staff Desk code, no growth)
         run: node scripts/check-public-bundle.mjs
+      - name: Keep the client files
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: client-chunks
+          path: .next/static/chunks
+          retention-days: 1
 
   build-csp-report:
     # Security audit M2: with STOREFRONT_CSP_MODE on, the root layout reads the
