@@ -69,7 +69,8 @@ export function AsyncSearch<T>({
     };
   }, [query, enough]);
 
-  const items = enough && answer ? answer.items : [];
+  // Only rows of the present query. The list marks a row by its place, so an old mark would land on another activity.
+  const items = enough && answer?.query === query ? answer.items : [];
   let status: string;
   if (!enough) status = `Type ${MIN_LETTERS} letters or more.`;
   else if (answer?.query !== query) status = "Searching";
@@ -77,7 +78,7 @@ export function AsyncSearch<T>({
   else status = items.length ? found(items) : `Nothing matches "${query}". Try a shorter word.`;
 
   return (
-    <Autocomplete filter={null} autoHighlight openOnInputClick open={open} onOpenChange={setOpen} items={items} itemToStringValue={(item: unknown) => textOf(item as T)} value={text} onValueChange={(v) => setText(v)}>
+    <Autocomplete filter={null} autoHighlight keepHighlight openOnInputClick open={open} onOpenChange={setOpen} items={items} itemToStringValue={(item: unknown) => textOf(item as T)} value={text} onValueChange={(v) => setText(v)}>
       <AutocompleteInput
         aria-label={label}
         placeholder={placeholder}
@@ -85,7 +86,7 @@ export function AsyncSearch<T>({
         onKeyDown={(e) => {
           // Escape closes the list. It never empties the field.
           if (e.key === "Escape" && !open) e.preventBaseUIHandler();
-          // Enter takes the first result. While a search is still running the rows belong to the last one, so it waits.
+          // Enter takes the marked result, the first one by default. While a search is running it does nothing.
           if (e.key === "Enter" && open && enough && answer?.query !== query) {
             e.preventDefault();
             e.preventBaseUIHandler();
