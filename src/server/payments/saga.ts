@@ -397,9 +397,13 @@ export function bindingMismatch(p: Pick<Payment, "provider" | "providerAccountId
  * cancelled (doc 31 §2.13). The Desk writes the same row when its own press sees the end first (`recordPaymentCancelled`).
  */
 async function noteDeskPaymentCancelled(tx: Tx, orderId: string): Promise<void> {
+  // A website order has nothing to do with the Desk, and must never depend on its tables.
+  if (!(await tx.orderItem.count({ where: { orderId, fulfilmentOrigin: "staff_desk" } }))) return;
   const cancelled = await tx.staffBookingAuthorisation.findFirst({ where: { orderId, revokeReason: PAYMENT_CANCELLED }, select: { revokedBy: true, order: { select: { sourceInquiryId: true } } } });
   const fileId = cancelled?.order.sourceInquiryId;
   if (!fileId) return;
+  // A late card approval can close the same payment a second time.
+  if (await tx.auditLog.count({ where: { entityType: "desk_file", entityId: fileId, action: "desk.payment_cancelled", after: { path: ["orderId"], equals: orderId } } })) return;
   const by: Actor = cancelled.revokedBy ? { ...SYSTEM_ACTOR, type: "agent", id: cancelled.revokedBy } : SYSTEM_ACTOR;
   await audit(by, "desk.payment_cancelled", { type: "desk_file", id: fileId }, { after: { orderId } }, tx);
 }

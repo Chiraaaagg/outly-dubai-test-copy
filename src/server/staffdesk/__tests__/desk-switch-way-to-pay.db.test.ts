@@ -187,7 +187,7 @@ describe.skipIf(!dbEnabled)("changing the way to pay on one booking", () => {
     // Written before the first read: some of these are cached for a minute.
     await setSetting(STAFF_DESK_LIMITS_KEY, testLimits({ pilotStaffIds: [agent.id], maxDeskUncapturedHolds: 100, maxDeskRiskyPaymentsPer15Min: 100 }));
     await setSetting(MARGIN_COST_INPUTS_SETTING_KEY, { version: 1, source: "zz synthetic", recordedAt: "2026-01-01T00:00:00.000Z", lines: [] });
-    await setSetting(reconcileKey("traveldesk", "test"), { fundsMinor: "100000000" });
+    await setSetting(reconcileKey("traveldesk", "test"), { lastFunds: { minor: "100000000", at: new Date().toISOString() } });
     // Wide on purpose: other suites leave remedies behind.
     await setSetting(EXPOSURE_LIMITS_SETTING_KEY, { maxInstantOrderAedMinor: 50_000, outlyFundedCapMinor: { INR: 0, AED: 1_000_000_000 } });
 

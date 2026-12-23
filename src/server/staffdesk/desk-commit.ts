@@ -1181,6 +1181,17 @@ function isOpenPaymentConflict(e: unknown): boolean {
 
 /* -------------------------------------------------------------- production */
 
+/** The wallet is read every 15 minutes. A figure older than this says nothing about the wallet now. */
+const WALLET_READ_MAX_AGE_MS = 60 * 60_000;
+
+/** The last balance the supplier check read, or null when there is none or it is too old. The engine reads the live one again before it books. */
+export function knownFunds(stored: unknown, now: Date): bigint | null {
+  const last = (stored as { lastFunds?: { minor?: unknown; at?: unknown } | null } | null | undefined)?.lastFunds;
+  if (typeof last?.minor !== "string" || !/^-?\d+$/.test(last.minor) || typeof last.at !== "string") return null;
+  const age = now.getTime() - Date.parse(last.at);
+  return age <= WALLET_READ_MAX_AGE_MS ? BigInt(last.minor) : null;
+}
+
 async function productionSupplier(line: DeskQuoteLine): Promise<DeskLineSupplier | null> {
   const mapping = await prisma.productSupplierMapping.findUnique({ where: { id: line.mappingId }, select: { supplier: { select: { id: true, code: true } } } });
   if (!mapping) return null;
@@ -1191,7 +1202,6 @@ async function productionSupplier(line: DeskQuoteLine): Promise<DeskLineSupplier
   if (!accountId) return null;
   const control = await bookingControl(code, environment, accountId);
   const row = await prisma.setting.findUnique({ where: { key: reconcileKey(code, environment) }, select: { value: true } });
-  const funds = (row?.value as { fundsMinor?: unknown } | null)?.fundsMinor;
   return {
     supplierId,
     code,
@@ -1200,7 +1210,7 @@ async function productionSupplier(line: DeskQuoteLine): Promise<DeskLineSupplier
     paused: control.paused,
     maxBookingNetMinor: control.maxBookingNetMinor,
     minFundsAfterMinor: control.minFundsAfterMinor,
-    fundsMinor: typeof funds === "string" && /^-?\d+$/.test(funds) ? BigInt(funds) : null,
+    fundsMinor: knownFunds(row?.value, new Date()),
   };
 }
 

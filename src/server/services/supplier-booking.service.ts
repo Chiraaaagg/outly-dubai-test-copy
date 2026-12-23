@@ -1308,6 +1308,8 @@ export interface ReconcileSummary {
   /** Set when the run did not read the supplier at all. */
   skipped: "mutation_in_flight" | "read_budget" | null;
   fundsMinor: string | null;
+  /** The last balance that was read, by this run or an earlier one: a run that is skipped does not forget it. */
+  lastFunds?: { minor: string; at: string } | null;
 }
 
 /** Which normalised statuses each of our states may show. States not listed expect nothing: any match is reported. */
@@ -1667,12 +1669,12 @@ export const supplierBookingService = {
       if (d > hi) hi = d;
     }
     const window = { from: lo, to: hi };
-    const store = async (s: ReconcileSummary) => {
-      await prisma.setting.upsert({
-        where: { key: reconcileKey(code, deps.environment) },
-        create: { key: reconcileKey(code, deps.environment), value: s as unknown as Prisma.InputJsonValue },
-        update: { value: s as unknown as Prisma.InputJsonValue },
-      });
+    const store = async (run: ReconcileSummary) => {
+      const key = reconcileKey(code, deps.environment);
+      const before = (await prisma.setting.findUnique({ where: { key }, select: { value: true } }))?.value as Partial<ReconcileSummary> | null | undefined;
+      const s: ReconcileSummary = { ...run, lastFunds: run.fundsMinor !== null ? { minor: run.fundsMinor, at: run.ranAt } : (before?.lastFunds ?? null) };
+      const value = s as unknown as Prisma.InputJsonValue;
+      await prisma.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
       return s;
     };
     if (await mutationInFlight(supplier.id, deps.environment)) return store({ ...base, window, ours: ours.length, skipped: "mutation_in_flight", fundsMinor: null });

@@ -3,7 +3,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { aedValueOf } from "../aed-value";
 import type { DeskDraft } from "../contracts";
-import { deskTermsOf, diffDeskTerms, draftHashOf, needsApproval, sameDeskTerms, type DeskQuoteFacts, type DeskTerms } from "../desk-commit";
+import { deskTermsOf, diffDeskTerms, draftHashOf, knownFunds, needsApproval, sameDeskTerms, type DeskQuoteFacts, type DeskTerms } from "../desk-commit";
 
 /** The pure half of the Desk commit (doc 31 §2.18: Approval limit, INR value, No staff codes). Synthetic amounts. */
 
@@ -17,6 +17,24 @@ describe("the approval limit", () => {
   ])("%i fils needs a manager: %s", (total, expected) => {
     expect(needsApproval(total, LIMIT)).toBe(expected);
     expect(needsApproval(BigInt(total), LIMIT)).toBe(expected);
+  });
+});
+
+describe("the wallet balance the Desk trusts", () => {
+  const now = new Date("2026-12-23T12:00:00.000Z");
+  const read = (at: string, minor: unknown = "15000") => knownFunds({ fundsMinor: null, lastFunds: { minor, at } }, now);
+
+  it("is the last one read, for an hour", () => {
+    expect(read("2026-12-23T11:45:00.000Z")).toBe(15_000n);
+    expect(read("2026-12-23T11:00:00.000Z")).toBe(15_000n);
+    expect(read("2026-12-23T10:59:59.999Z")).toBeNull();
+  });
+
+  it("is unknown when it was never read or cannot be read", () => {
+    for (const stored of [null, undefined, {}, { fundsMinor: "15000" }, { lastFunds: null }]) expect(knownFunds(stored, now)).toBeNull();
+    expect(read("not a date")).toBeNull();
+    expect(read("2026-12-23T11:45:00.000Z", 15_000)).toBeNull();
+    expect(read("2026-12-23T11:45:00.000Z", "15.5")).toBeNull();
   });
 });
 

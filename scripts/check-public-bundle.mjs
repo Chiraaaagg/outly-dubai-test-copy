@@ -83,6 +83,16 @@ export function isPublicRoute(route) {
   return route !== "/admin" && !route.startsWith("/admin/") && route !== "/api" && !route.startsWith("/api/");
 }
 
+/** The files a route loads with their sizes: shows whether a page got new code, or the same code cut into other files. */
+function filesOf(buildDir, route) {
+  const key = Object.entries(readJson(path.join(buildDir, "app-path-routes-manifest.json"))).find(([k, r]) => r === route && k.endsWith("/page"))[0];
+  const manifest = readClientManifest(path.join(buildDir, "server", "app", `${key}_client-reference-manifest.js`), key);
+  const files = new Set(jsOnly([...readJson(path.join(buildDir, "build-manifest.json")).rootMainFiles, ...Object.values(manifest.entryJSFiles).flat()]));
+  const sized = [...files].map((f) => ({ f, bytes: fs.readFileSync(path.join(buildDir, f)) })).map(({ f, bytes }) => ({ f, raw: bytes.length, gzip: gzipSync(bytes, { level: 9 }).length }));
+  const raw = sized.reduce((n, x) => n + x.raw, 0);
+  return [`    ${route}: ${sized.length} files, ${raw} bytes before compression`, ...sized.sort((a, b) => b.raw - a.raw).map((x) => `      ${x.f}  ${x.raw} raw  ${x.gzip} gzip`)];
+}
+
 /** Chunk paths are written with and without the public prefix. */
 const chunkPath = (f) => f.replace(/^\/?_next\//, "").replace(/^\//, "").replace(/\?.*$/, "");
 const jsOnly = (files) => files.map(chunkPath).filter((f) => f.endsWith(".js"));
@@ -199,7 +209,7 @@ function main(argv) {
 
     const { grown, missing, added } = compareWithBaseline(readBaseline(baselineFile), measured);
     if (missing.length) return fail([`the baseline has route(s) this build does not: ${missing.join(", ")}. If they were removed on purpose, write a new baseline.`]);
-    if (grown.length) return fail([`public route(s) grew by more than ${kb(MAX_GROWTH_BYTES)} or ${MAX_GROWTH_RATIO * 100}%:`, ...grown.map((g) => `  - ${g.route}: ${kb(g.before)} to ${kb(g.now)}`)]);
+    if (grown.length) return fail([`public route(s) grew by more than ${kb(MAX_GROWTH_BYTES)} or ${MAX_GROWTH_RATIO * 100}%:`, ...grown.map((g) => `  - ${g.route}: ${kb(g.before)} to ${kb(g.now)}`), ...grown.flatMap((g) => filesOf(buildDir, g.route))]);
     console.log(`[check-public-bundle] OK: ${Object.keys(measured).length} public route(s) within the limits, no staff code.${added.length ? ` Not in the baseline: ${added.join(", ")}.` : ""}`);
     return 0;
   } catch (err) {

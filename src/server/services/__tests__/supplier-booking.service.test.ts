@@ -2926,6 +2926,10 @@ describe.skipIf(!enabled)("supplierBookingService (local DB, fake TravelDesk)", 
       const skipped = await reconcile(td);
       expect(skipped.skipped).toBe("mutation_in_flight");
       expect(td.calls).toEqual([]);
+      // The staff Desk reads the last known balance: a skipped run must not wipe it.
+      expect(r.lastFunds).toEqual({ minor: r.fundsMinor, at: r.ranAt });
+      expect(r.fundsMinor).not.toBeNull();
+      expect(skipped).toMatchObject({ fundsMinor: null, lastFunds: r.lastFunds });
     });
   });
 

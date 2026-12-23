@@ -13,6 +13,8 @@ import { mayOpenInquiries } from "./access";
  * with, so a failed read leaves the form usable and is shown in its place.
  */
 export const dynamic = "force-dynamic";
+/** The actions of this page wait for the supplier and the payment company. */
+export const maxDuration = 60;
 
 export default async function DeskPage() {
   const { actor } = await requirePage("desk.use");

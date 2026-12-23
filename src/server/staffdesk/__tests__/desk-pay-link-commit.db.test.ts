@@ -90,7 +90,7 @@ async function setSetting(settingKey: string, value: unknown): Promise<void> {
 /** Wide limits, with only the agent in the pilot. */
 const limits = (over: Partial<DeskLimits> = {}) =>
   setSetting(STAFF_DESK_LIMITS_KEY, testLimits({ pilotStaffIds: [agent.id], maxOrderSellAedMinor: 400_000, maxDeskUncapturedHolds: 100, maxDeskRiskyPaymentsPer15Min: 100, ...over }));
-const wallet = (fundsMinor: bigint) => setSetting(walletKey, { fundsMinor: String(fundsMinor) });
+const wallet = (fundsMinor: bigint) => setSetting(walletKey, { lastFunds: { minor: String(fundsMinor), at: new Date().toISOString() } });
 
 /** A published product with one adults-only option, linked to a stored supplier offer whose terms were approved. */
 async function sellable(label: string, adultAed: number): Promise<DeskProduct> {

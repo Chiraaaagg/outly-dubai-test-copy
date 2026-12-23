@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { Alert } from "@/components/ui/primitives";
 import { inquiryService } from "@/server/services/inquiry.service";
 import { healthService, type HealthIssue } from "@/server/services/health.service";
@@ -6,6 +7,7 @@ import { hasPermission } from "@/server/lib/actor";
 import { LOST_REASON_LABELS, STATUS_LABELS, type LostReason } from "@/server/domain/inquiry-state";
 import type { InquiryStatus } from "@/lib/types";
 import { requirePage } from "../_lib/guard";
+import { mayOpenInquiries } from "./desk/access";
 import { ADMIN_TZ, ADMIN_TZ_LABEL, fmtDuration, fmtPercent, KeyValueList, PageHeader, Panel, StatCard } from "../_components/ui";
 
 /**
@@ -19,6 +21,8 @@ const DAY_MS = 86_400_000;
 
 export default async function AdminDashboardPage({ searchParams }: { searchParams: Promise<{ denied?: string }> }) {
   const [{ actor }, { denied }] = await Promise.all([requirePage(), searchParams]);
+  // Someone who only works on the Desk has no inquiry queue to show here.
+  if (!mayOpenInquiries(actor) && hasPermission(actor, "desk.use")) redirect("/admin/desk");
   const canReport = hasPermission(actor, "reports.view");
   const now = new Date();
   const canSeeAll = hasPermission(actor, "inquiries.view_all");

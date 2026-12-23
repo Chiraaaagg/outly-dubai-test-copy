@@ -22,6 +22,8 @@ export const metadata: Metadata = { title: { absolute: "Desk booking · OUTLYY A
  * or a reload never checks a price, sends a code or opens a payment. The payment QR is drawn here, on the server.
  */
 export const dynamic = "force-dynamic";
+/** The actions of this page wait for the supplier and the payment company. */
+export const maxDuration = 60;
 
 export default async function DeskBookingPage({ params }: { params: Promise<{ inquiryId: string }> }) {
   const session = await requirePage("desk.use");
