@@ -1,0 +1,274 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createElement as h, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { QRCode } from "@/components/desk-imports/qr-code";
+import type { DeskFileView } from "@/server/staffdesk/contracts";
+import { DeskBooking } from "../desk-booking";
+import { ALL_PHASES, approval, check, linkPayment, NOW, qrPayment, viewOf } from "./_view";
+
+/**
+ * The booking screen in every state (plan 2.14, 2.16). The unit project has no DOM, so these are static renders of what the
+ * server view says; the rules behind the buttons are in next-step.test.ts. All data is synthetic.
+ */
+
+const actions = vi.hoisted(() => new Map<string, ReturnType<typeof vi.fn>>());
+vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: () => {}, push: () => {} }), usePathname: () => "/admin/desk" }));
+vi.mock("next/link", async () => {
+  const { createElement } = await import("react");
+  return {
+    default: ({ href, children, prefetch: _p, ...rest }: { href: string; children?: unknown; prefetch?: unknown } & Record<string, unknown>) => createElement("a", { href, ...rest }, children as never),
+  };
+});
+vi.mock("@/app/admin/_actions/desk", () => {
+  const names = [
+    "approve", "cancelLink", "cancelPayment", "changeTicketEmail", "checkEmailCode", "checkPrice", "colleagues", "deskStatus", "getOffer", "giveTicketMyself", "handOver", "linkCopied", "moveToManual",
+    "pickupHotels", "refreshForApproval", "replaceLink", "requestApproval", "resendTicket", "reviewChange", "searchOffers", "sendEmailCode", "sendPaymentLink", "startTimes", "takePayment", "ticketChatOpened",
+    "updateClient", "updateDraft", "useEmail", "withdrawApproval",
+  ];
+  for (const n of names) actions.set(n, vi.fn());
+  return Object.fromEntries(actions);
+});
+
+// React marks the border between two texts with a comment; the reader never sees it.
+const html = (view: DeskFileView, qr: ReactNode = null) => renderToStaticMarkup(h(DeskBooking, { view, serverNow: NOW, qr })).replaceAll("<!-- -->", "");
+/** The words on screen, for checks that do not care about markup. */
+const text = (view: DeskFileView) =>
+  html(view)
+    .replace(/<[^>]+>/g, " ")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&amp;", "&")
+    .replace(/\s+/g, " ");
+
+describe("every phase", () => {
+  it.each(ALL_PHASES)("%s: draws, with one heading, one spoken line and the way back", (phase) => {
+    const out = html(viewOf(phase));
+    expect(out.match(/<h1/g)).toHaveLength(1);
+    expect(out.match(/aria-live="polite" class="sr-only"/g)).toHaveLength(1);
+    expect(out).toContain('aria-label="Price and payment"');
+    expect(out).toContain('href="/admin/desk"');
+    expect(out).toContain(viewOf(phase).status.label.text);
+  });
+
+  it("calls no server action while it draws", () => {
+    for (const phase of ALL_PHASES) html(viewOf(phase, { can: { approve: true } }));
+    for (const [name, fn] of actions) expect(fn, name).not.toHaveBeenCalled();
+  });
+
+  it.each(ALL_PHASES)("%s: no kind of client, no staff code, no em dash", (phase) => {
+    const out = text(viewOf(phase, { can: { approve: true } }));
+    expect(out).not.toMatch(/walk-?in|WhatsApp client|authenticator|\u2014/i);
+  });
+});
+
+describe("before payment", () => {
+  it("draft: says what is missing", () => {
+    const out = text(viewOf("draft", { missing: ["date", "start time"] }));
+    expect(out).toContain("Not checked yet.");
+    expect(out).toContain("Still needed: date, start time.");
+    expect(out).not.toContain("Take payment");
+  });
+
+  it("the website hotel is a hint only while the pickup is open", () => {
+    const lines = [{ ...viewOf("draft").lines[0], pickupRequired: true }];
+    expect(text(viewOf("draft", { lines, websiteHotel: "Example Creek Hotel" }))).toContain("Client wrote: Example Creek Hotel");
+    const chosen = viewOf("draft", { lines, websiteHotel: "Example Creek Hotel" });
+    chosen.draft.lines[0].pickup = { hotelRef: "1", hotelName: "Example Marina Hotel" };
+    expect(text(chosen)).not.toContain("Client wrote");
+  });
+
+  it("refused: the reason, no price, and the manual form when allowed", () => {
+    const out = text(viewOf("refused"));
+    expect(out).toContain("Over the Desk limit. Use the manual form.");
+    expect(out).toContain("Move to manual form");
+    expect(text(viewOf("refused", { can: { moveToManual: false } }))).not.toContain("Move to manual form");
+  });
+
+  it("priced: total, terms, seats and both ways to pay", () => {
+    const out = text(viewOf("priced"));
+    for (const words of ["AED 625.00", "Price held 8:00", "Checked 13:58. 14 seats left. VAT included.", "Free cancellation until", "Within policy", "Take payment", "Send payment link", "Client's email code", "Give the ticket myself"]) expect(out).toContain(words);
+  });
+
+  it("priced: the old and the new total when the price moved", () => {
+    const out = text(viewOf("priced", { previousTotalMinor: 60_000 }));
+    expect(out).toContain("The price changed");
+    expect(out).toContain("AED 600.00");
+  });
+
+  it("an ended check offers only a new check", () => {
+    const out = text(viewOf("priced", { check: check({ expiresAt: new Date(NOW - 1000).toISOString() }) }));
+    expect(out).toContain("Check ended");
+    expect(out).toContain("Check price again");
+    expect(out).not.toContain("Take payment");
+    expect(out).not.toContain("Client's email code");
+  });
+
+  it("delivery: nothing asked without an email, and by staff after one press", () => {
+    const client = { ...viewOf("priced").client, email: null };
+    expect(text(viewOf("priced", { client }))).toContain("No email, so the ticket goes on paper or by WhatsApp.");
+    const mine = text(viewOf("priced", { delivery: { choice: "by_staff", emailChecked: false, codeSentAt: null } }));
+    expect(mine).toContain("You give the ticket yourself.");
+    expect(mine).not.toContain("Client's email code");
+    expect(text(viewOf("priced", { delivery: { choice: "email", emailChecked: true, codeSentAt: null } }))).toContain("Address checked.");
+  });
+
+  it("costs show only to people who may see them", () => {
+    const cost = { netAedMinor: 41_234, marginBps: 2_110, floorBps: 1_500 };
+    expect(text(viewOf("priced", { cost, can: { seeCosts: true } }))).toMatch(/Supplier cost.*AED 412\.34.*21\.1%/);
+    // Even a view that carried them by mistake.
+    expect(text(viewOf("priced", { cost }))).not.toMatch(/Supplier cost|412\.34|21\.1%/);
+  });
+});
+
+describe("approval", () => {
+  it("the agent waits and can go on with the next client", () => {
+    const out = text(viewOf("approval_requested", { needsApproval: true }));
+    expect(out).toContain("Waiting for approval");
+    expect(out).toContain("You can start the next client.");
+    expect(out).not.toMatch(/Take payment|Approve /);
+  });
+
+  it("the manager sees the check start by itself and every change side by side", () => {
+    const out = html(
+      viewOf("approval_requested", {
+        needsApproval: true,
+        can: { approve: true },
+        approval: approval({ changes: [{ field: "total", from: "AED 2,600.00", to: "AED 2,700.00" }, { field: "slot", from: "15:00", to: "15:30" }] }),
+      }),
+    );
+    expect(out).toContain("Checking again");
+    expect(out).toContain("The price changed after it was sent");
+    expect(out).toContain("I have reviewed the change");
+    expect(out).toContain("15:30");
+  });
+
+  it("approved: who, when and until when", () => {
+    expect(text(viewOf("approved", { needsApproval: true }))).toContain("Approved by Test Manager, 13:59. Take the payment before 14:59.");
+  });
+});
+
+describe("way back from an approval", () => {
+  it("shows each button only to the people who may press it", () => {
+    expect(text(viewOf("approval_requested"))).toContain("Take back request");
+    expect(text(viewOf("approval_requested", { can: { approve: true } }))).toContain("Take back request");
+    expect(text(viewOf("approved"))).not.toMatch(/Withdraw approval|Take back request/);
+    expect(text(viewOf("approved", { can: { approve: true } }))).toContain("Withdraw approval");
+    expect(text(viewOf("awaiting", { can: { approve: true } }))).not.toMatch(/Withdraw approval|Take back request/);
+  });
+});
+
+describe("payment", () => {
+  it("the QR is drawn from the node the server passes, and the address is never a link", () => {
+    const out = html(viewOf("awaiting"), h(QRCode, { value: "https://pay.example.test/session", "aria-label": "Payment QR code for Test Client, AED 625.00" }));
+    expect(out).toContain('aria-label="Payment QR code for Test Client, AED 625.00"');
+    expect(out).toContain("Read this to the client");
+    expect(out).toContain("Client cannot pay by card");
+    expect(out).not.toContain("pay.example.test");
+  });
+
+  it("no page to scan: says so and offers the same press again", () => {
+    const out = text(viewOf("awaiting", { payment: qrPayment({ url: null }), can: { takePayment: true } }));
+    expect(out).toContain("The payment page did not open.");
+    expect(out).toContain("Try again");
+    expect(out).not.toContain("Read this to the client");
+  });
+
+  it("a link: copy, chat and only Cancel link while it is live", () => {
+    const out = text(viewOf("awaiting", { payment: linkPayment(), linkFirst: true, linkMessage: "Hi Test, here's the payment link." }));
+    for (const words of ["Hi Test, here's the payment link.", "Copy message", "WhatsApp chat", "Cancel link", "Total, paid in AED"]) expect(out).toContain(words);
+    expect(out).not.toMatch(/Cancel this payment|Replace link|Take payment/);
+  });
+
+  it("ended and changed links", () => {
+    expect(text(viewOf("link_ended"))).toMatch(/The link has ended.*Replace link/);
+    expect(text(viewOf("link_changed"))).toMatch(/The price changed before the client paid.*AED 625\.00.*AED 650\.00.*Check price for a new link/);
+    const gone = text(viewOf("link_changed", { linkChange: { fromMinor: 62_500, toMinor: null }, label: { text: "No seats left", next: "Tell the client, choose another time" } }));
+    expect(gone).toContain("No seats left");
+    expect(gone).toContain("Change the date, time or guests");
+  });
+
+  it("while a payment page is being closed there is nothing to press", () => {
+    const out = text(viewOf("payment_ended", { can: { edit: false, moveToManual: false }, label: { text: "Closing the payment page", next: "Wait. Do not take other money yet" } }));
+    expect(out).toContain("Wait. Do not take other money yet.");
+    expect(out).not.toMatch(/Check price|Take payment|cannot pay by card/);
+    expect(text(viewOf("payment_ended"))).toMatch(/The payment time has ended.*Check price again.*Client cannot pay by card/);
+  });
+});
+
+describe("after payment", () => {
+  it("a card that is only approved is not a payment", () => {
+    const out = text(viewOf("authorized"));
+    expect(out).toContain("Not confirmed yet");
+    expect(out).toContain("Card approved, not charged yet. Reserving with TravelDesk.");
+    expect(out).toContain("Payment received , not yet");
+    expect(out).toContain("OUT-TEST-1, not confirmed yet");
+  });
+
+  it("captured and external wait: wait, and what to tell the client", () => {
+    expect(text(viewOf("captured"))).toMatch(/Payment received , done.*Wait\. Do not book again and do not send another link\./);
+    expect(text(viewOf("external_wait"))).toContain("Waiting for the operator, up to 30 minutes.");
+  });
+
+  it("confirmed: booked, and the server says when the ticket is late", () => {
+    expect(text(viewOf("confirmed"))).toMatch(/Booked.*The ticket is being prepared\./);
+    expect(text(viewOf("confirmed", { label: { tone: "warning", next: "Over 5 minutes. Call operations" } }))).toContain("Over 5 minutes. Call operations");
+  });
+
+  it("ticket: print, download from the real route, chat, and the number to read back", () => {
+    const out = html(viewOf("ticket_ready"));
+    expect(out).toContain("Print ticket");
+    expect(out).toMatch(/href="\/api\/tickets\/documents\/tic"[^>]*download|download[^>]*href="\/api\/tickets\/documents\/tic"/);
+    expect(out).toContain('href="https://wa.me/971500000177?text=Hi"');
+    expect(out).toContain("+971500000177");
+    expect(out).not.toContain("not confirmed yet");
+  });
+
+  it("not booked: never reads as booked, and says what happened to the money", () => {
+    expect(text(viewOf("not_booked_released"))).toContain("Your card wasn't charged; the hold will drop off.");
+    const refunding = text(viewOf("not_booked_refunding"));
+    expect(refunding).toMatch(/Refund: AED 625\.00/);
+    expect(refunding).not.toContain("Check price again");
+    expect(text(viewOf("not_booked_refunding", { label: { text: "Cancelled, refund started" } }))).not.toContain("We couldn't confirm it");
+    expect(text(viewOf("not_booked_refunded"))).toContain("Not booked, refunded");
+  });
+
+  it("attention stops everything", () => {
+    const out = text(viewOf("attention"));
+    expect(out).toContain("Do not book again and do not take another payment.");
+    expect(out).not.toMatch(/Take payment|Send payment link|Check price/);
+  });
+
+  it("manual: points to the form", () => {
+    expect(html(viewOf("manual"))).toContain(`href="/admin/inquiries/${viewOf("manual").id}"`);
+  });
+});
+
+describe("what a person may do", () => {
+  it("no Change buttons once the booking is locked", () => {
+    expect(html(viewOf("priced"))).toContain('<span class="sr-only"> client</span>');
+    expect(html(viewOf("awaiting"))).not.toContain('<span class="sr-only"> client</span>');
+  });
+
+  it("hand over only when allowed", () => {
+    expect(text(viewOf("captured"))).toContain("Hand over to a colleague");
+    expect(text(viewOf("captured", { can: { handOver: false } }))).not.toContain("Hand over to a colleague");
+  });
+});
+
+describe("source rules", () => {
+  const dir = join(process.cwd(), "src/app/admin/_components/desk/booking");
+  const files = readdirSync(dir).filter((f) => /\.tsx?$/.test(f));
+
+  it("the QR encoder and the server never reach the browser part", () => {
+    expect(files.length).toBeGreaterThan(10);
+    for (const f of files) {
+      const source = readFileSync(join(dir, f), "utf8");
+      expect(source, f).not.toMatch(/desk-imports\/qr-code|from "qrcode"|requireFreshTotp|totp/i);
+      // From the server only the shared vocabulary, which holds no server code.
+      for (const m of source.matchAll(/from "@\/server\/([^"]+)"/g)) expect(m[1], f).toBe("staffdesk/contracts");
+    }
+    expect(readFileSync(join(process.cwd(), "src/components/desk-imports/qr-code.tsx"), "utf8")).toContain('import "server-only";');
+  });
+});

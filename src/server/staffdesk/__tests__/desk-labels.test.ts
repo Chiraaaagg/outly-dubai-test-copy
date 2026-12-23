@@ -1,0 +1,271 @@
+import { describe, expect, it } from "vitest";
+import {
+  historyText,
+  isWaiting,
+  labelOf,
+  lastWasLink,
+  linkMessage,
+  pollAfterMs,
+  saleLabel,
+  stageOf,
+  ticketGiven,
+  ticketWaits,
+  type DeskFacts,
+  type DeskItemFacts,
+  type DeskLabelContext,
+  type DeskLinkFacts,
+  type DeskOrderFacts,
+} from "../desk-labels";
+
+/** Thu 24 Dec 2026, 14:00 in Dubai. All data here is synthetic. */
+const NOW = Date.parse("2026-12-24T10:00:00.000Z");
+const MIN = 60_000;
+const at = (minutes: number) => new Date(NOW + minutes * MIN).toISOString();
+
+const NO_TICKET = { openedAt: null, chatOpenedAt: null, emailedAt: null };
+const file = (over: Partial<DeskFacts> = {}): DeskFacts => ({ movedToManual: false, refusal: null, check: null, requestedAt: null, approval: null, link: null, order: null, ticket: NO_TICKET, ...over });
+const check = (over: Partial<NonNullable<DeskFacts["check"]>> = {}) => ({ quoteId: "q1", totalMinor: 62_500, totalAedMinor: 62_500, checkedAt: at(-2), expiresAt: at(8), ...over });
+const link = (over: Partial<DeskLinkFacts> = {}): DeskLinkFacts => ({ id: "l1", issuedAt: at(-10), expiresAt: at(42), pressedAt: null, closedAt: null, closeReason: null, noSeats: false, ...over });
+const item = (over: Partial<DeskItemFacts> = {}): DeskItemFacts => ({ booking: null, flagged: false, confirmedAt: null, ticketIssued: false, ticketReadyAt: null, ...over });
+const order = (over: Partial<DeskOrderFacts> = {}): DeskOrderFacts => ({
+  id: "o1",
+  quoteId: "q1",
+  placedAt: at(-5),
+  status: "pending_payment",
+  viaLink: false,
+  cancelRequested: false,
+  pageReady: true,
+  payUntil: at(20),
+  saga: "session_created",
+  sagaFlagged: false,
+  captured: false,
+  refundStarted: false,
+  remedy: null,
+  items: [item()],
+  changedAt: at(-5),
+  ...over,
+});
+const booked = (over: Partial<DeskItemFacts> = {}) => item({ booking: "confirmed", confirmedAt: at(-1), ...over });
+const ready = (minutes = -1) => booked({ ticketIssued: true, ticketReadyAt: at(minutes) });
+
+function read(f: DeskFacts, over: Partial<DeskLabelContext> = {}) {
+  const stage = stageOf(f, NOW);
+  const ctx: DeskLabelContext = { manager: false, needsApproval: false, byLink: lastWasLink(f), refusal: f.refusal?.code ?? null, ticket: f.ticket, now: NOW, ...over };
+  return { stage, ctx, label: labelOf(stage, ctx) };
+}
+const text = (f: DeskFacts, over?: Partial<DeskLabelContext>) => read(f, over).label.text;
+const paid = (over: Partial<DeskOrderFacts>) => file({ order: order({ status: "paid", saga: "captured", captured: true, ...over }) });
+
+describe("before a payment", () => {
+  it("draft: Not checked, and a check whose time ended reads the same", () => {
+    expect(read(file()).label).toMatchObject({ text: "Not checked", next: "Finish the booking" });
+    expect(read(file({ check: check({ expiresAt: at(-1) }) })).label).toMatchObject({ text: "Not checked", next: "Check the price again" });
+  });
+
+  it("refused: names the way on for each kind of refusal", () => {
+    const refused = (code: NonNullable<DeskFacts["refusal"]>["code"]) => read(file({ refusal: { code, at: at(-1) } })).label;
+    expect(refused("no_seats")).toMatchObject({ text: "Cannot be booked here", next: "Change guests, date or time" });
+    expect(refused("over_desk_limit").next).toBe("Use the manual form");
+    expect(refused("supplier_unavailable").text).toBe("Price not checked");
+    expect(refused("wallet_low").next).toBe("Ask operations");
+  });
+
+  it("priced: the next step follows the approval limit and the person", () => {
+    const f = file({ check: check() });
+    expect(read(f).label).toMatchObject({ text: "Price checked", next: "Take payment or send a link" });
+    expect(read(f, { needsApproval: true }).label.next).toBe("Send for approval");
+    expect(read(f, { needsApproval: true, manager: true }).label.next).toBe("Approve and take payment, or send a link");
+  });
+
+  it("approval requested: first in the list for a manager, a wait for the agent", () => {
+    const f = file({ check: check(), requestedAt: at(-1) });
+    expect(read(f, { manager: true }).label).toMatchObject({ text: "Needs your approval", rank: 0 });
+    expect(text(f)).toBe("Waiting for approval");
+  });
+
+  it("approved: only for the approved total and only in time", () => {
+    const approval = { approvedAt: at(-1), expiresAt: at(29), totalMinor: 62_500 };
+    expect(read(file({ check: check(), approval })).label).toMatchObject({ text: "Approved", next: "Take payment before 14:29" });
+    expect(text(file({ check: check({ totalMinor: 70_000 }), approval }))).toBe("Price checked");
+    expect(text(file({ check: check(), approval: { ...approval, expiresAt: at(-1) } }))).toBe("Price checked");
+  });
+
+  it("manual: wins over everything else", () => {
+    expect(text(file({ movedToManual: true, check: check(), link: link() }))).toBe("Moved to manual form");
+  });
+});
+
+describe("waiting for money", () => {
+  it("awaiting by QR, by link, and after the client opened the page", () => {
+    expect(read(file({ order: order() })).label).toMatchObject({ text: "Awaiting payment", next: "Client pays by QR" });
+    expect(read(file({ link: link() })).label.next).toBe("Link open until Thu 24 Dec, 14:42");
+    expect(read(file({ link: link({ pressedAt: at(-3) }) })).label.next).toBe("Payment page opened 13:57");
+  });
+
+  it("awaiting without an address: says the page could not be opened", () => {
+    expect(read(file({ order: order({ pageReady: false }) })).label.next).toBe("Could not open the payment page. Try again.");
+  });
+
+  it("link ended: by time or by its row, until the price is checked again", () => {
+    const ended = link({ expiresAt: at(-1) });
+    expect(text(file({ link: ended }))).toBe("Link ended");
+    expect(text(file({ link: { ...ended, closedAt: at(-1), closeReason: "expired" } }))).toBe("Link ended");
+    expect(text(file({ link: ended, check: check({ checkedAt: at(0) }) }))).toBe("Price checked");
+  });
+
+  it("link changed: a new price, or no seats left", () => {
+    const changed = link({ closedAt: at(-1), closeReason: "changed" });
+    expect(text(file({ link: changed }))).toBe("Price changed");
+    expect(text(file({ link: { ...changed, noSeats: true } }))).toBe("No seats left");
+  });
+
+  it("payment ended: closing first, then ended, and the file stays blocked while it closes", () => {
+    const closing = order({ cancelRequested: true });
+    expect(text(file({ order: closing }))).toBe("Closing the payment page");
+    expect(isWaiting(stageOf(file({ order: closing }), NOW), closing)).toBe(true);
+    expect(text(file({ order: order({ payUntil: at(-1) }) }))).toBe("Payment time ended");
+    expect(text(file({ order: order({ saga: "failed", status: "payment_failed" }) }))).toBe("Payment time ended");
+  });
+});
+
+describe("Three states: approved, received and booked are never mixed", () => {
+  it("authorized: never reads as paid or booked", () => {
+    for (const saga of ["authorized", "reserve_pending", "reserved"]) {
+      const label = read(file({ order: order({ saga }) })).label;
+      expect(label.text).toBe("Card approved, not charged yet");
+      expect(`${label.text} ${label.next}`).not.toMatch(/\bpaid\b|received|booked/i);
+    }
+  });
+
+  it("captured: money received, not booked yet", () => {
+    const label = read(paid({ saga: "confirm_pending", items: [item({ booking: "confirming" })] })).label;
+    expect(label.text).toBe("Payment received");
+    expect(label.text).not.toMatch(/booked/i);
+  });
+
+  it("confirmed: only a confirmed item with a full charge reads as booked", () => {
+    expect(text(paid({ status: "confirmed", saga: "fulfilled", items: [booked()] }))).toBe("Booked, ticket pending");
+    expect(read(paid({ status: "confirmed", saga: "fulfilled", items: [booked({ confirmedAt: at(-6) })] })).label.next).toBe("Over 5 minutes. Call operations");
+    expect(text(paid({ captured: false, saga: "fulfilled", items: [booked()] }))).toBe("Payment stopped");
+  });
+
+  it("confirmed in part: says how many", () => {
+    expect(text(paid({ saga: "fulfilled", items: [booked(), item({ booking: "rejected" })] }))).toBe("1 of 2 booked, ticket pending");
+  });
+});
+
+describe("Pending is never booked and never free to book again", () => {
+  it("external wait: up to 30 minutes, then a call to operations", () => {
+    const f = (flagged: boolean) => read(paid({ status: "supplier_pending", saga: "confirm_pending", items: [item({ booking: "awaiting_external", flagged })] })).label;
+    expect(f(false)).toMatchObject({ text: "Waiting for the operator", next: "Wait up to 30 minutes. Do not book again" });
+    expect(f(true).next).toContain("do not book again");
+  });
+
+  it.each(["outcome_unknown", "not_found_unresolved", "manual_review", "cancel_unverified", "cancel_refused"])("attention: %s, whatever the money did", (booking) => {
+    for (const saga of ["captured", "confirm_pending", "refund_pending", "released", "refunded", "fulfilled"]) {
+      const { stage, label } = read(paid({ saga, items: [item({ booking })] }));
+      expect(stage.phase).toBe("attention");
+      expect(label.text).toBe("Outcome unknown");
+      expect(label.next).toContain("Do not book again");
+    }
+  });
+
+  it("attention: a stopped payment, first in the list for a manager", () => {
+    const f = file({ order: order({ saga: "attention" }) });
+    expect(read(f, { manager: true }).label).toMatchObject({ text: "Payment stopped", tone: "danger", rank: 0 });
+    expect(read(f).label.next).toBe("Call a manager. Do not book again");
+    // Closed by an admin: the booking can go on.
+    expect(stageOf(file({ order: order({ saga: "attention", status: "cancelled" }), check: check({ quoteId: "q2" }) }), NOW).phase).toBe("priced");
+  });
+
+  it("a multi-item sale with one item unclear is not booked", () => {
+    expect(text(paid({ saga: "confirm_pending", items: [booked(), item({ booking: "outcome_unknown" })] }))).toBe("Outcome unknown");
+  });
+});
+
+describe("not booked", () => {
+  const released = (over: Partial<DeskOrderFacts> = {}) => file({ order: order({ saga: "released", status: "payment_failed", items: [item({ booking: "rejected" })], ...over }) });
+
+  it("released: card not charged, with the reason when it is known", () => {
+    expect(text(released())).toBe("Not booked, card not charged");
+    expect(text(released({ remedy: "late_payment" }))).toBe("Paid too late");
+    expect(text(released({ remedy: "desk_reserve_attention", items: [item({ booking: "cancelled", flagged: true })] }))).toBe("Not booked, card not charged");
+    expect(read(released({ cancelRequested: true })).label.next).toContain("just before the cancel");
+  });
+
+  it("refunding, then refunded", () => {
+    const back = { items: [item({ booking: "rejected" })] };
+    expect(text(paid({ ...back, saga: "refund_pending", refundStarted: true }))).toBe("Not booked, refund started");
+    expect(text(paid({ ...back, saga: "captured" }))).toBe("Not booked, refund starting");
+    expect(text(paid({ ...back, saga: "refunded", status: "refunded", refundStarted: true }))).toBe("Not booked, refunded");
+  });
+
+  it("cancelled after it was booked", () => {
+    const f = (over: Partial<DeskOrderFacts>) => text(paid({ saga: "fulfilled", items: [item({ booking: "cancelled" })], ...over }));
+    expect(f({})).toBe("Cancelled, no refund yet");
+    expect(f({ refundStarted: true })).toBe("Cancelled, refund started");
+    expect(f({ refundStarted: true, status: "refunded" })).toBe("Cancelled, refunded");
+    expect(f({ items: [item({ booking: "cancelling" })] })).toBe("Cancelling with TravelDesk");
+  });
+});
+
+describe("ticket ready", () => {
+  const f = (ticket: Partial<DeskFacts["ticket"]> = {}, over: Partial<DeskOrderFacts> = {}, minutes = -1): DeskFacts => ({
+    ...paid({ status: "confirmed", saga: "fulfilled", items: [ready(minutes)], ...over }),
+    ticket: { ...NO_TICKET, ...ticket },
+  });
+
+  it("asks for a print, or for the chat after a link", () => {
+    expect(read(f()).label).toMatchObject({ text: "Ticket ready", next: "Print the ticket" });
+    expect(read({ ...f({}, { viaLink: true }), link: link({ closedAt: at(-2), closeReason: "paid" }) }).label.next).toBe("Send it in the chat");
+  });
+
+  it("says opened, chat opened or emailed, never given or sent by chat", () => {
+    expect(text(f({ openedAt: at(0) }))).toBe("Ticket opened");
+    expect(text(f({ chatOpenedAt: at(0) }))).toBe("Ticket ready, chat opened");
+    expect(text(f({ emailedAt: at(0) }))).toBe("Ticket emailed");
+    // The chat was opened for the payment message, before there was a ticket.
+    expect(text(f({ chatOpenedAt: at(-30) }))).toBe("Ticket ready");
+  });
+
+  it("unopened for 15 minutes: first in the list for managers", () => {
+    expect(read(f({}, {}, -16), { manager: true }).label.rank).toBe(0);
+    expect(read(f({}, {}, -14), { manager: true }).label.rank).toBe(1);
+    const waits = read(f());
+    expect(ticketWaits(waits.stage, waits.ctx)).toBe(true);
+  });
+});
+
+describe("a sale on its own", () => {
+  it("reads its own state whatever its file did later", () => {
+    expect(saleLabel(order({ saga: "released", items: [item({ booking: "rejected" })] }), NO_TICKET, NOW).text).toBe("Not booked, card not charged");
+    expect(saleLabel(order({ saga: "attention", status: "cancelled" }), NO_TICKET, NOW).text).toBe("Closed, not booked");
+    expect(saleLabel(order({ saga: "failed", status: "payment_failed" }), NO_TICKET, NOW).text).toBe("Closed, not booked");
+  });
+  it("names how the ticket was given", () => {
+    expect([NO_TICKET, { ...NO_TICKET, openedAt: at(0) }, { ...NO_TICKET, chatOpenedAt: at(0) }, { ...NO_TICKET, emailedAt: at(0) }].map(ticketGiven)).toEqual(["Not yet", "Opened by staff", "WhatsApp chat", "Email"]);
+  });
+});
+
+describe("words and pace", () => {
+  it("the link message in the approved wording", () => {
+    expect(
+      linkMessage({ clientName: "Yusuf Example", activity: "Evening Desert Safari", serviceDate: "2026-12-25", start: "15:00", guests: "2 adults, 1 child", totalMinor: 62_500, currency: "AED", expiresAt: at(42) }),
+    ).toBe(
+      "Hi Yusuf, here's the payment link for Evening Desert Safari on Fri 25 Dec at 3:00 pm, 2 adults, 1 child. The total is AED 625. You can pay until Thu 2:42 pm Dubai time. Seats aren't held until you pay.",
+    );
+  });
+
+  it("history: plain words, the selling price only, and unknown actions still readable", () => {
+    expect(historyText("desk.price_checked", { quotes: [{ currency: "AED", totalMinor: 62_500 }] })).toBe("Checked price and seats: AED 625");
+    expect(historyText("desk.sale_approved", { currency: "AED", totalMinor: 260_000, selfApproved: true })).toBe("Approved their own sale: AED 2,600");
+    expect(historyText("desk.moved_to_manual", { reason: "x", netAedMinor: 1 })).toBe("Moved to the manual form");
+    expect(historyText("desk.something_new", null)).toBe("Something new");
+  });
+
+  it("polls every 5, 15 and 30 seconds, and stops when nothing can change", () => {
+    expect([0, 2, 9, 10].map((m) => pollAfterMs(NOW - m * MIN, NOW))).toEqual([5_000, 15_000, 15_000, 30_000]);
+    expect(isWaiting(stageOf(file({ check: check() }), NOW), null)).toBe(false);
+    expect(isWaiting(stageOf(file({ link: link() }), NOW), null)).toBe(true);
+  });
+});
