@@ -21,7 +21,8 @@ import type { Activity, CartItem } from "../src/lib/types";
  *
  * Checked: axe (serious and critical, outside the tracked KNOWN_AXE_ISSUES)
  * on home, search, one product page, /contact and /inquiry; no horizontal
- * scroll and every visible text control at 16px or more at 375 px; no running
+ * scroll and every visible text control at 16px or more at 375 px; an icon in
+ * a shared Button beside its label at 320, 768 and 1280 px; no running
  * animation on a card grid under reduced motion; Tab reaches a card's link
  * with a visible focus; the filter chips by keyboard (arrows, Home, End,
  * Space) and focus after an applied filter is removed (S-7); the undo pill
@@ -74,6 +75,36 @@ test.describe("375 px wide", () => {
           .filter((c) => c.size < 16);
       });
       expect(small, "text controls under 16px (phones zoom the page on focus)").toEqual([]);
+    });
+  }
+});
+
+test.describe("a button's icon sits beside its label", () => {
+  const BUTTONS = [
+    { path: "/inquiry/track", name: "Show my inquiry" },
+    { path: "/inquiry/track", name: "Message us on WhatsApp" },
+    { path: "/contact", name: "Chat with a Dubai expert" },
+    { path: "/login", name: "Send code" },
+  ] as const;
+  for (const width of [320, 768, 1280]) {
+    test(`${width} px wide`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 800 });
+      for (const b of BUTTONS) {
+        await open(page, b.path);
+        const button = page.locator("main").getByRole("button", { name: b.name }).first();
+        await expect(button).toBeVisible();
+        const at = await button.evaluate((el) => {
+          const icon = el.querySelector("svg")!.getBoundingClientRect();
+          const words = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          const range = document.createRange();
+          range.selectNodeContents(words.nextNode()!);
+          const label = range.getBoundingClientRect();
+          return { middle: icon.top + icon.height / 2, right: icon.right, top: label.top, bottom: label.bottom, left: label.left };
+        });
+        expect(at.right, `${b.name}: the icon ends before the label starts`).toBeLessThanOrEqual(at.left);
+        expect(at.middle, `${b.name}: the icon is not above the label`).toBeGreaterThan(at.top);
+        expect(at.middle, `${b.name}: the icon is not below the label`).toBeLessThan(at.bottom);
+      }
     });
   }
 });
