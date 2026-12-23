@@ -1,5 +1,19 @@
 {
   "unit": "gzip bytes of client JavaScript per public route",
+  "accepted": {
+    "date": "2026-12-23",
+    "why": "No new code: the calendar, the time picker and the parts below them are now shared with the staff Desk, so the bundler no longer merges them into these two pages. Compared module by module between commit 82b4b62 and the Desk build.",
+    "routes": {
+      "/activities/[slug]": {
+        "before": 317411,
+        "after": 320134
+      },
+      "/combos/[slug]": {
+        "before": 310270,
+        "after": 313076
+      }
+    }
+  },
   "routes": {
     "/": 262989,
     "/_global-error": 139278,
@@ -12,7 +26,7 @@
     "/account/profile": 277857,
     "/account/saved": 267778,
     "/activities": 259694,
-    "/activities/[slug]": 317411,
+    "/activities/[slug]": 320134,
     "/attractions/[slug]": 261118,
     "/booking/[reference]": 352173,
     "/booking/confirmation": 264295,
@@ -22,7 +36,7 @@
     "/categories/[slug]": 313611,
     "/checkout": 364063,
     "/collections/[slug]": 261118,
-    "/combos/[slug]": 310270,
+    "/combos/[slug]": 313076,
     "/concierge": 277325,
     "/contact": 268148,
     "/cookies": 308368,

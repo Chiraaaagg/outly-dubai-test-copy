@@ -24,7 +24,8 @@
  *
  * The baseline is the website before the Desk: commit 82b4b62, built on the CI
  * runner with the CI `build` job's environment, because sizes from another
- * machine or environment are not comparable. Write a new one only when a change to the
+ * machine or environment are not comparable. `accepted` in that file lists the
+ * routes whose figure was raised since, with the reason. Write a new one only when a change to the
  * website itself is meant to cost weight, and say so in the pull request.
  */
 import fs from "node:fs";
