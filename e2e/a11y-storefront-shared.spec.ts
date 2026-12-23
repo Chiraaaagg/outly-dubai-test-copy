@@ -109,6 +109,17 @@ test.describe("a button's icon sits beside its label", () => {
   }
 });
 
+test("320 px wide: the result count beside Filters and Sort is never cut off", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  for (const query of ["freeCancellation=1", "freeCancellation=1&sort=price_asc"]) {
+    await open(page, `/search?${query}`);
+    const count = page.locator("main p").filter({ hasText: /^\d+ results$/ });
+    await expect(count).toBeVisible();
+    const box = (await count.boundingBox())!;
+    expect(box.x + box.width, `${query}: the count ends inside the screen`).toBeLessThanOrEqual(320);
+  }
+});
+
 test.describe("card grid", () => {
   const firstCardLink = (page: Page) => page.locator("main article h3 a, main article h2 a").first();
 
