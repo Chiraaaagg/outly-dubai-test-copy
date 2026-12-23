@@ -21,12 +21,13 @@ import { UnsupportedMethodError } from "../payments/fake-gateways";
 import { paymentGateways, railForCurrency, type GatewayRegistry } from "../payments/registry";
 import { RESERVE_BUDGET_MS } from "../payments/saga";
 import { cancelRequested, PAYMENT_CANCELLED, payLinkIdFor, revokeAuthorisations } from "../payments/staff-authorisation";
-import { StripeUnsupportedMethodError } from "../payments/stripe/stripe-gateway";
+import { CHECKOUT_REQUESTED_MIN_LIFETIME_MS, StripeUnsupportedMethodError } from "../payments/stripe/stripe-gateway";
 import type { MarginPolicy, MarginService, UnitDefinition } from "../quotes/contracts";
 import { adminRepo } from "../repositories/admin.repo";
 import { inquiryRepo } from "../repositories/inquiry.repo";
 import { marginService } from "../services/margin.service";
 import { itemPayableMinor, orderService, type CreateOrderItemInput } from "../services/order.service";
+import { queueDeskSaleAlertInTx } from "../services/owner-alert";
 import { canonicalJson, chargedMinorFor } from "../services/quote.service";
 import { readinessService } from "../services/readiness.service";
 import { bookingAccountId, bookingControl, reconcileKey } from "../services/supplier-booking.service";
@@ -255,8 +256,8 @@ const LINE_FIELDS: { field: Exclude<DeskChangedField["field"], "total">; same(a:
 
 /**
  * What changed from `a` to `b`, in words for staff; empty when nothing did. The one
- * comparison of the Desk. `a` may be a stored snapshot with fields missing: a missing field
- * counts as changed, never as equal.
+ * comparison of the Desk. `a` may be a stored snapshot that holds more, such as a link's
+ * summary (ignored), or less: missing lines or a missing total count as changed.
  */
 export function diffDeskTerms(a: DeskTerms, b: DeskTerms): DeskChangedField[] {
   const before = (a ?? null) as Partial<DeskTerms> | null;
@@ -348,6 +349,90 @@ export async function freeEndedLink(tx: Tx, fileId: string, now: Date): Promise<
 
 async function linkSpent(db: DeskDb, linkId: string): Promise<boolean> {
   return (await db.payment.count({ where: { ...BOUND_PAYMENT, order: { staffAuthorisations: { some: { payLinkId: linkId } } } } })) > 0;
+}
+
+/* ---------------------------------------------------------------- approval */
+
+export interface SaleApproval {
+  kind: "direct" | "approved" | "self_approved";
+  approvalId: string | null;
+  /** The order or the link being made marks it used. False for a sale on a link: the link used it when it was made. */
+  use: boolean;
+}
+
+/** Whether this person is active and still holds the permission: for a right that is used later, in their name. */
+export async function staffStillMay(tx: Tx, staffId: string, permission: string): Promise<boolean> {
+  const staff = await adminRepo.findById(staffId, tx);
+  return staff !== null && staff.status === "active" && staff.permissions.some((p) => p === permission);
+}
+
+/** Whether this live approval covers this quote: the same draft, currency, amounts and terms. */
+const covers = (a: DeskSaleApproval, quote: DeskQuoteFacts) =>
+  a.draftHash === quote.draftHash &&
+  a.currency === quote.currency &&
+  a.totalMinor === quote.totalMinor &&
+  a.totalAedMinor === quote.totalAedMinor &&
+  (a.quoteId === quote.id || sameDeskTerms(a.snapshot as unknown as DeskTerms, deskTermsOf(quote)));
+
+/**
+ * The one approval rule (plan 2.8), for a payment at the desk and for a new payment link.
+ * Call it under `lockDeskFile`; the caller marks the approval used. Writes the approval row
+ * only for a manager's own sale.
+ */
+export async function saleApprovalFor(tx: Tx, input: Pick<DeskCommitInput, "actor" | "approveOwn">, file: DeskFile, quote: DeskQuoteFacts, limits: DeskLimits, now: Date): Promise<SaleApproval> {
+  if (!needsApproval(quote.totalAedMinor, limits)) return { kind: "direct", approvalId: null, use: false };
+
+  const fileId = file.inquiryId;
+  await tx.$queryRaw`SELECT "id" FROM "desk_sale_approvals" WHERE "inquiry_id" = ${fileId}::uuid ORDER BY "id" FOR UPDATE`;
+  const { requestOpen, live, latest } = await deskApprovalState(tx, file, now);
+  if (live && covers(live, quote)) {
+    // A manager who was switched off, or lost the role, approves nothing any more.
+    if (!(await staffStillMay(tx, live.approvedBy, "desk.approve"))) throw deskRefusal("approval_ended");
+    return { kind: live.selfApproved ? "self_approved" : "approved", approvalId: live.id, use: true };
+  }
+  if (!input.approveOwn) {
+    if (requestOpen) throw deskRefusal("needs_approval");
+    if (live) throw deskRefusal("approval_changed");
+    // One that an earlier link used did its work; it did not run out. The next sale asks for its own.
+    throw deskRefusal(latest && !latest.usedPayLinkId ? "approval_ended" : "needs_approval");
+  }
+
+  requirePermission(input.actor, "desk.approve");
+  if (requestOpen) throw deskRefusal("approval_request_open");
+  const terms = deskTermsOf(quote);
+  if (file.approvalBaseline && file.changeReviewedQuoteId !== quote.id && !sameDeskTerms(file.approvalBaseline as unknown as DeskTerms, terms)) throw deskRefusal("change_not_reviewed");
+  const approvalId = uuidv7();
+  await tx.deskSaleApproval.create({
+    data: {
+      id: approvalId,
+      inquiryId: fileId,
+      quoteId: quote.id,
+      draftHash: quote.draftHash,
+      currency: quote.currency,
+      totalMinor: quote.totalMinor,
+      totalAedMinor: quote.totalAedMinor,
+      snapshot: terms as unknown as Prisma.InputJsonValue,
+      approvedBy: input.actor.id,
+      approvedAt: now,
+      sessionId: input.actor.sessionId,
+      expiresAt: new Date(now.getTime() + DESK_APPROVAL_TTL_MS),
+      selfApproved: true,
+      changeReviewedAt: file.changeReviewedAt,
+    },
+  });
+  await audit(input.actor, "desk.sale_self_approved", FILE(fileId), { after: { approvalId, quoteId: quote.id, currency: quote.currency, totalMinor: Number(quote.totalMinor) } }, tx);
+  return { kind: "self_approved", approvalId, use: true };
+}
+
+/**
+ * The approval behind a sale on a link. The link used it up when it was made, but sells on it
+ * only while the person who gave it may still approve.
+ */
+export async function linkApprovalFor(tx: Tx, link: Pick<DeskPayLink, "approvalId">): Promise<SaleApproval> {
+  if (!link.approvalId) return { kind: "direct", approvalId: null, use: false };
+  const a = await tx.deskSaleApproval.findUniqueOrThrow({ where: { id: link.approvalId }, select: { selfApproved: true, approvedBy: true } });
+  if (!(await staffStillMay(tx, a.approvedBy, "desk.approve"))) throw deskRefusal("approval_ended");
+  return { kind: a.selfApproved ? "self_approved" : "approved", approvalId: link.approvalId, use: false };
 }
 
 /* ------------------------------------------------------------ dependencies */
@@ -560,72 +645,6 @@ export function createDeskCommit(deps: DeskCommitDeps) {
   const valuedBy = (quote: DeskQuoteFacts, link: DeskPayLink | null): DeskQuoteFacts =>
     link ? { ...quote, totalAedMinor: link.totalAedMinor, fx: link.fxInrPerAed ? { inrPerAed: link.fxInrPerAed, version: link.fxVersion } : null } : quote;
 
-  /* --------------------------------------------------------------- approval */
-
-  interface SaleApproval {
-    kind: "direct" | "approved" | "self_approved";
-    approvalId: string | null;
-    /** Mark it used by the order. Not for a link: the link used it when it was made. */
-    use: boolean;
-  }
-
-  /** Whether this live approval covers this quote: the same draft, currency, amounts and terms. */
-  const covers = (a: DeskSaleApproval, quote: DeskQuoteFacts) =>
-    a.draftHash === quote.draftHash &&
-    a.currency === quote.currency &&
-    a.totalMinor === quote.totalMinor &&
-    a.totalAedMinor === quote.totalAedMinor &&
-    (a.quoteId === quote.id || sameDeskTerms(a.snapshot as unknown as DeskTerms, deskTermsOf(quote)));
-
-  /** The approval rule (plan 2.8), under the file lock. Writes the approval row only for a manager's own sale. */
-  async function approvalFor(tx: Tx, input: DeskCommitInput, file: DeskFile, quote: DeskQuoteFacts, link: DeskPayLink | null, limits: DeskLimits, now: Date): Promise<SaleApproval> {
-    if (link) {
-      if (!link.approvalId) return { kind: "direct", approvalId: null, use: false };
-      const a = await tx.deskSaleApproval.findUniqueOrThrow({ where: { id: link.approvalId }, select: { selfApproved: true } });
-      return { kind: a.selfApproved ? "self_approved" : "approved", approvalId: link.approvalId, use: false };
-    }
-    if (!needsApproval(quote.totalAedMinor, limits)) return { kind: "direct", approvalId: null, use: false };
-
-    await tx.$queryRaw`SELECT "id" FROM "desk_sale_approvals" WHERE "inquiry_id" = ${input.fileId}::uuid ORDER BY "id" FOR UPDATE`;
-    const { requestOpen, live, latest } = await deskApprovalState(tx, file, now);
-    if (live && covers(live, quote)) {
-      // A manager who was switched off, or lost the role, approves nothing any more.
-      const approver = await adminRepo.findById(live.approvedBy, tx);
-      if (!approver || approver.status !== "active" || !approver.permissions.includes("desk.approve")) throw deskRefusal("approval_ended");
-      return { kind: live.selfApproved ? "self_approved" : "approved", approvalId: live.id, use: true };
-    }
-    if (!input.approveOwn) {
-      if (requestOpen) throw deskRefusal("needs_approval");
-      throw deskRefusal(live ? "approval_changed" : latest ? "approval_ended" : "needs_approval");
-    }
-
-    requirePermission(input.actor, "desk.approve");
-    if (requestOpen) throw deskRefusal("approval_request_open");
-    const terms = deskTermsOf(quote);
-    if (file.approvalBaseline && file.changeReviewedQuoteId !== quote.id && !sameDeskTerms(file.approvalBaseline as unknown as DeskTerms, terms)) throw deskRefusal("change_not_reviewed");
-    const approvalId = uuidv7();
-    await tx.deskSaleApproval.create({
-      data: {
-        id: approvalId,
-        inquiryId: input.fileId,
-        quoteId: quote.id,
-        draftHash: quote.draftHash,
-        currency: quote.currency,
-        totalMinor: quote.totalMinor,
-        totalAedMinor: quote.totalAedMinor,
-        snapshot: terms as unknown as Prisma.InputJsonValue,
-        approvedBy: input.actor.id,
-        approvedAt: now,
-        sessionId: input.actor.sessionId,
-        expiresAt: new Date(now.getTime() + DESK_APPROVAL_TTL_MS),
-        selfApproved: true,
-        changeReviewedAt: file.changeReviewedAt,
-      },
-    });
-    await audit(input.actor, "desk.sale_self_approved", FILE(input.fileId), { after: { approvalId, quoteId: quote.id, currency: quote.currency, totalMinor: quote.totalMinor } }, tx);
-    return { kind: "self_approved", approvalId, use: true };
-  }
-
   /* ----------------------------------------------------------------- writes */
 
   /**
@@ -710,7 +729,7 @@ export function createDeskCommit(deps: DeskCommitDeps) {
       const delivery = deliveryFor(file, lead.leadEmail, link !== null, now);
       const limits = await deps.limits(tx);
       if (!limits) throw deskRefusal("limits_missing");
-      const approval = await approvalFor(tx, input, file, quote, link, limits, now);
+      const approval = link ? await linkApprovalFor(tx, link) : await saleApprovalFor(tx, input, file, quote, limits, now);
 
       await lockStaffUser(tx, actor.id);
       await assertDailyLimit(tx, { staffId: actor.id, netAedMinor: quote.netAedMinor, limits, now, exceptPayLinkId: payLinkId });
@@ -833,6 +852,8 @@ export function createDeskCommit(deps: DeskCommitDeps) {
         },
         tx,
       );
+      // Pilot: the owner hears of every sale. In this transaction, so no order exists without its alert queued.
+      await queueDeskSaleAlertInTx(tx, { orderId: order.id, reference: order.reference, currency: quote.currency, totalMinor: quote.totalMinor, viaLink: link !== null, sellerId: actor.id, approvalId: approval.approvalId, at: now });
       return order.id;
     }, TX_OPTIONS);
   }
@@ -875,7 +896,10 @@ export function createDeskCommit(deps: DeskCommitDeps) {
         idempotencyKey: p.idempotencyKey,
         returnUrl: deps.returnUrl(viaLink ? "link" : "desk"),
         method: p.method ?? CARD,
-        expiresAt: quote.expiresAt.toISOString(),
+        // Stripe wants a page of 30 minutes or more, and answers a repeated key only when every value is the same.
+        // Counted from the quote's end, the time is long enough at any press and the same at every "Try again".
+        // The saga still closes the page when the quote ends, so only a gateway that can close a page gets it.
+        expiresAt: new Date(quote.expiresAt.getTime() + (gateway.expireSession ? CHECKOUT_REQUESTED_MIN_LIFETIME_MS : 0)).toISOString(),
       });
     } catch (error) {
       // The page may exist without us knowing. The order stays, and "Try again" asks with the same key.
@@ -930,12 +954,25 @@ export function createDeskCommit(deps: DeskCommitDeps) {
   /* ----------------------------------------------------------------- commit */
 
   async function sell(input: DeskCommitInput, limits: DeskLimits): Promise<DeskCommitResult> {
+    // Before the owner check: the same press again, from anyone who may open the file, gets the same page.
+    let orderId = await sameSale(prisma, input);
+    if (!orderId) {
+      try {
+        orderId = await newOrder(input, limits);
+      } catch (e) {
+        // A second press that ran beside the first finds the quote used, or the day full, by its own twin.
+        const twin = await sameSale(prisma, input).catch(() => null);
+        if (!twin) throw e;
+        orderId = twin;
+      }
+    }
+    return openPage(orderId, input.payLinkId !== null);
+  }
+
+  /** Every gate, then the transaction. Answers the order. */
+  async function newOrder(input: DeskCommitInput, limits: DeskLimits): Promise<string> {
     const { actor, fileId, quoteId, payLinkId } = input;
     const viaLink = payLinkId !== null;
-    // Before the owner check: the same press again, from anyone who may open the file, gets the same page.
-    const open = await sameSale(prisma, input);
-    if (open) return openPage(open, viaLink);
-
     const now = deps.now();
     const stored = await readDeskQuote(prisma, quoteId);
     if (!stored || stored.fileId !== fileId) throw deskRefusal("quote_mismatch");
@@ -954,16 +991,15 @@ export function createDeskCommit(deps: DeskCommitDeps) {
     const { rail, gateway } = cardGateway(quote.currency);
     const items = await orderItems(quote);
 
-    let orderId: string;
     try {
-      orderId = await write(input, items, rail, gateway);
+      const orderId = await write(input, items, rail, gateway);
+      log.info("desk.order_created", { orderId, rail, viaLink });
+      return orderId;
     } catch (e) {
       // The index is the last line of defence: one open Desk payment per file, whatever the code above missed.
       if (isOpenPaymentConflict(e)) throw deskRefusal("payment_open");
       throw e;
     }
-    log.info("desk.order_created", { orderId, rail, viaLink });
-    return openPage(orderId, viaLink);
   }
 
   async function commit(input: DeskCommitInput): Promise<DeskCommitResult> {
@@ -1014,7 +1050,7 @@ export function createDeskCommit(deps: DeskCommitDeps) {
       if (refuseOpenLink && (await freeEndedLink(tx, fileId, deps.now()))) throw deskRefusal("link_open");
       const order = await tx.order.findFirst({
         where: { sourceInquiryId: fileId, rail: "assisted", paymentCollection: "gateway" },
-        orderBy: { createdAt: "desc" },
+        orderBy: { placedAt: "desc" },
         select: { id: true, status: true, paymentSaga: { select: { id: true } } },
       });
       // Nothing was opened, or the last page ended with nothing paid.

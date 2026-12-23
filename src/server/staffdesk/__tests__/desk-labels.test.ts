@@ -217,7 +217,7 @@ describe("ticket ready", () => {
 
   it("asks for a print, or for the chat after a link", () => {
     expect(read(f()).label).toMatchObject({ text: "Ticket ready", next: "Print the ticket" });
-    expect(read({ ...f({}, { viaLink: true }), link: link({ closedAt: at(-2), closeReason: "paid" }) }).label.next).toBe("Send it in the chat");
+    expect(read({ ...f({}, { viaLink: true }), link: link({ closedAt: at(-2), closeReason: "spent" }) }).label.next).toBe("Send it in the chat");
   });
 
   it("says opened, chat opened or emailed, never given or sent by chat", () => {

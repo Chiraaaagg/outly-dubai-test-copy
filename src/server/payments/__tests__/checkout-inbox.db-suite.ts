@@ -174,7 +174,8 @@ describe.skipIf(!dbEnabled)("B3 checkout and payment inbox (disposable database)
 
     it("stops new sessions at the uncaptured-hold cap (F29) and at the Outly-funded cap (F52)", async () => {
       const x = await h();
-      const holds = await prisma.paymentSaga.count({ where: { rail: "aed_card", state: { in: ["authorized", "reserve_pending", "reserved", "capture_unknown"] } } });
+      // Website orders only, as the cap counts them: staff payments have their own limits.
+      const holds = await prisma.paymentSaga.count({ where: { rail: "aed_card", state: { in: ["authorized", "reserve_pending", "reserved", "capture_unknown"] }, order: { rail: "self_serve" } } });
       x.gates.limits = { ...x.gates.limits, maxUncapturedHolds: holds };
       const q = await quoteFixture(x, run, "AED");
       expect(await x.checkout.start(startInput(q, "card"))).toEqual({ ok: false, reason: "exposure_cap" });

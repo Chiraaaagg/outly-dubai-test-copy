@@ -82,7 +82,7 @@ describe.skipIf(!dbEnabled)("Desk contact check and delivery choice", () => {
     await expect(contact.checkCode(agent.actor, id, sent[0].code)).rejects.toMatchObject({ code: "code_expired" });
     expect(await auditActions(id)).toEqual(["desk.file_created", "desk.email_code_sent", "desk.email_checked"]);
     const audits = await prisma.auditLog.findMany({ where: { entityId: id } });
-    expect(JSON.stringify(audits)).not.toMatch(new RegExp(`${email}|${sent[0].code}`));
+    expect(JSON.stringify(audits, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v))).not.toMatch(new RegExp(`${email}|${sent[0].code}`));
   });
 
   it("a code for the old address does not check the new one", async () => {

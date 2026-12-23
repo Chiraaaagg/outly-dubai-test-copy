@@ -1,6 +1,6 @@
 import type { NextRequest } from "next/server";
 import { handle, json, requireCron } from "@/server/lib/http";
-import { runBookingTick } from "@/server/jobs/booking-tick";
+import { deskUpkeep, runBookingTick } from "@/server/jobs/booking-tick";
 import { PAYMENTS_STEP_CAP_MS, runPaymentsJob } from "@/server/jobs/payments-job";
 import { scheduledBookingJobsOff } from "@/server/jobs/schedule-switch";
 import { runSupplierWorker } from "@/server/jobs/supplier-worker-job";
@@ -48,6 +48,7 @@ async function run(req: NextRequest) {
       payments: (capMs) => runPaymentsJob({ capMs }),
       // Doc 29 Batch 6 (owner decision c): up to three in-run waits for external polls, so they are read every 15 s.
       supplier: (budget) => runSupplierWorker("scheduled", { ...budget, documentsAfterConfirm: true, externalPollWaits: EXTERNAL_POLL_WAITS_PER_RUN }),
+      desk: () => deskUpkeep(),
     },
     {
       budgetMs: (maxDuration - 30) * 1000,

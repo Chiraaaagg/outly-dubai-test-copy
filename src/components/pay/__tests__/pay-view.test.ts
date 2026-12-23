@@ -146,7 +146,7 @@ describe("announcements", () => {
 describe("email code", () => {
   const code = (checked: boolean) =>
     renderToStaticMarkup(
-      h(EmailCode, { email: { masked: "a***@example.test", checked }, onSend: async () => ({ ok: true }), onCheck: async () => ({ ok: true }), onChecked: () => {} }),
+      h(EmailCode, { email: { masked: "a***@example.test", checked }, onSend: async () => ({ ok: true as const }), onCheck: async () => ({ ok: true as const }), onChecked: () => {} }),
     );
 
   it("is optional, shows the masked address and stands below the pay button", () => {

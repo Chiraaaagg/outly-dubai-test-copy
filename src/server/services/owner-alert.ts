@@ -5,7 +5,8 @@ import { prisma, type Tx } from "../lib/db";
 import { env } from "../lib/env";
 import { uuidv7 } from "../lib/ids";
 import { emitEvent } from "../lib/structured-events";
-import type { OwnerAlertContext } from "../notifications/templates";
+import { log } from "../lib/logger";
+import { DESK_SALE_OPERATION, type DeskSaleAlertContext, type OwnerAlertContext } from "../notifications/templates";
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import type { OpsIncident } from "./ops-alert.service";
 
@@ -29,6 +30,10 @@ import type { OpsIncident } from "./ops-alert.service";
  *
  * The row holds ids, codes and short facts only (`OwnerAlertContext`); for a
  * supplier limit raise, the per-booking cap and funds floor before and after.
+ *
+ * A Desk sale uses the same event, address and outbox (doc 31, pilot: one
+ * owner alert per commit, `queueDeskSaleAlertInTx`). It differs in one way:
+ * without an address the sale still goes through, with a warning in the log.
  */
 
 export const OWNER_ALERT_EVENT = "OWNER_ACTION_ALERT";
@@ -152,6 +157,69 @@ export async function queueOwnerAlertInTx(tx: Tx, input: OwnerAlertInput): Promi
   return id;
 }
 
+export interface DeskSaleAlertInput {
+  orderId: string;
+  reference: string;
+  currency: string;
+  totalMinor: bigint;
+  /** The client pressed a payment link; otherwise staff pressed "Take payment". */
+  viaLink: boolean;
+  sellerId: string;
+  approvalId: string | null;
+  at: Date;
+}
+
+const personName = (name: string | null | undefined) => (name ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+
+/** The stored context of a Desk sale alert. Pure, for tests: no client, cost or margin has a field here. */
+export function deskSaleAlertContext(input: Omit<DeskSaleAlertInput, "sellerId" | "approvalId"> & { sellerName: string; approverName: string | null }, siteUrl: string): DeskSaleAlertContext {
+  return {
+    operation: DESK_SALE_OPERATION,
+    orderId: input.orderId,
+    orderReference: input.reference,
+    total: `${input.currency} ${(Number(input.totalMinor) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+    soldThrough: input.viaLink ? "link" : "take_payment",
+    sellerName: personName(input.sellerName) || "Unknown",
+    approverName: input.approverName === null ? null : personName(input.approverName) || "Unknown",
+    openedAt: input.at.toISOString(),
+    adminUrl: `${siteUrl.replace(/\/+$/, "")}/admin/bookings/${encodeURIComponent(input.reference)}`,
+  };
+}
+
+/**
+ * Queue the owner alert of a Desk sale inside the sale's transaction, so the
+ * order and its alert stand or fall together. The outbox sweep sends it. An
+ * approval by the seller is no second person. Null when no address is set.
+ */
+export async function queueDeskSaleAlertInTx(tx: Tx, input: DeskSaleAlertInput): Promise<string | null> {
+  const recipient = ownerAlertRecipient();
+  if (!recipient) {
+    log.warn("desk.owner_alert_unset", { orderId: input.orderId });
+    return null;
+  }
+  const seller = await tx.adminUser.findUniqueOrThrow({ where: { id: input.sellerId }, select: { fullName: true } });
+  const approval = input.approvalId ? await tx.deskSaleApproval.findUniqueOrThrow({ where: { id: input.approvalId }, select: { approvedBy: true, approver: { select: { fullName: true } } } }) : null;
+  const approverName = approval && approval.approvedBy !== input.sellerId ? approval.approver.fullName : null;
+  const id = uuidv7();
+  const context = deskSaleAlertContext({ ...input, sellerName: seller.fullName, approverName }, env().NEXT_PUBLIC_SITE_URL);
+  await tx.notification.create({
+    data: {
+      id,
+      event: OWNER_ALERT_EVENT,
+      channel: "email",
+      // `order_id` stays empty: this is not a message of the order, and its page must not list the owner's address.
+      recipient,
+      payload: context as unknown as Prisma.InputJsonValue,
+      status: "queued",
+      attempt: 1,
+      lockedUntil: null,
+      dedupKey: `owner_alert:desk_sale:${input.orderId}`,
+      createdAt: input.at,
+    },
+  });
+  return id;
+}
+
 /**
  * After the commit: try the queued alert once now. Never throws; the outbox
  * sweep retries, and a failure becomes an ops alert (`ownerAlertIncidents`).
@@ -194,6 +262,13 @@ function approvalIdOf(payload: unknown): string | null {
   return typeof v === "string" && /^[0-9a-f-]{36}$/.test(v) ? v : null;
 }
 
+/** The order of a Desk sale alert, for its incident; null for every other owner alert. */
+function deskSaleOf(payload: unknown): { orderId: string; reference: string } | null {
+  const p = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
+  if (p.operation !== DESK_SALE_OPERATION || typeof p.orderId !== "string" || typeof p.orderReference !== "string") return null;
+  return { orderId: p.orderId, reference: p.orderReference };
+}
+
 /** Ops incidents for owner alerts that failed, need a human, were suppressed, or are late. Ids only. */
 export async function ownerAlertIncidents(since: Date, now: Date, limit = 100): Promise<OpsIncident[]> {
   const rows = await prisma.notification.findMany({
@@ -206,17 +281,18 @@ export async function ownerAlertIncidents(since: Date, now: Date, limit = 100): 
   for (const r of rows) {
     const problem = ownerAlertProblem(r, now);
     if (!problem || problem.raisedAt.getTime() < since.getTime()) continue;
+    const sale = deskSaleOf(r.payload);
     out.push({
-      kind: "owner_alert_failed",
+      kind: sale ? "desk_owner_alert_failed" : "owner_alert_failed",
       entityKind: "privileged_approval",
       entityId: approvalIdOf(r.payload) ?? r.id,
       reason: problem.reason,
       raisedAt: problem.raisedAt,
-      orderId: null,
-      orderReference: null,
+      orderId: sale?.orderId ?? null,
+      orderReference: sale?.reference ?? null,
       bookingId: null,
       supplierBookingRef: null,
-      adminPath: "/admin/audit",
+      adminPath: sale ? `/admin/bookings/${encodeURIComponent(sale.reference)}` : "/admin/audit",
     });
   }
   return out;

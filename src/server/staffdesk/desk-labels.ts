@@ -132,7 +132,7 @@ const ms = (iso: string) => Date.parse(iso);
 const stage = (phase: DeskPhase, twist: DeskTwist | null = null, at: string | null = null, booked: DeskStage["booked"] = null): DeskStage => ({ phase, twist, at, booked });
 
 /** A link that can still be pressed. */
-export function linkOpen(link: DeskLinkFacts | null, now: number): link is DeskLinkFacts {
+export function linkOpen(link: DeskLinkFacts | null, now: number): boolean {
   return link !== null && link.closedAt === null && ms(link.expiresAt) > now;
 }
 

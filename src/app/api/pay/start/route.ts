@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /**
- * POST /api/pay/start — `{ token }` → `PayLinkStart`: the payment company's
+ * POST /api/pay/start: `{ token }` → `PayLinkStart`: the payment company's
  * page, or why not, with the state to show instead. Price and seats are
  * checked again first; the amount comes from the link, never from the request.
  */

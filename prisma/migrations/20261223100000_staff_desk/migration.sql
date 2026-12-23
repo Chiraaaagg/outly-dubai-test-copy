@@ -673,3 +673,24 @@ BEGIN
     END IF;
   END LOOP;
 END $$;
+
+-- 17. The new trigger functions are not callable by PUBLIC or the API roles
+-- (same rule as migration 20261130120000).
+DO $$
+DECLARE f text; r text;
+BEGIN
+  FOREACH f IN ARRAY ARRAY[
+    'outly_desk_sale_approvals_guard()',
+    'outly_desk_pay_links_guard()',
+    'outly_staff_authorisations_match()',
+    'outly_staff_authorisations_guard()',
+    'outly_supplier_bookings_staff_basis()'
+  ] LOOP
+    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', f);
+    FOREACH r IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM %I', f, r);
+      END IF;
+    END LOOP;
+  END LOOP;
+END $$;

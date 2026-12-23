@@ -211,7 +211,8 @@ describe.skipIf(!dbEnabled)("migration 20261101120000: B2 quotes, verification a
   });
 
   it("no existing order item has a charged amount; mappings have the nullable approved_offer_hash", async () => {
-    const [r] = await prisma.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM order_items WHERE charged_amount_minor IS NOT NULL AND quote_id IS NULL`;
+    // The staff Desk came later; its suites write their own items here. In the app a Desk item without a quote is refused (order.service).
+    const [r] = await prisma.$queryRaw<Array<{ n: bigint }>>`SELECT count(*) AS n FROM order_items WHERE charged_amount_minor IS NOT NULL AND quote_id IS NULL AND fulfilment_origin <> 'staff_desk'`;
     expect(r.n).toBe(0n);
     const [col] = await prisma.$queryRaw<Array<{ is_nullable: string; data_type: string }>>`
       SELECT is_nullable::text, data_type::text FROM information_schema.columns

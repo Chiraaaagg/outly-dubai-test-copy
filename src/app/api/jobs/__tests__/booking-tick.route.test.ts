@@ -21,6 +21,7 @@ const state = vi.hoisted(() => ({
   paymentsTakeMs: 0,
   documentRuns: 0,
   reconciles: 0,
+  deskAfter: [] as string[][],
   control: { explicit: false, control: { paused: false, scope: "new_sales" } } as { explicit: boolean; control: { paused: boolean; scope: string } },
 }));
 
@@ -68,6 +69,15 @@ vi.mock("@/server/services/document.service", () => ({
     runForBooking: vi.fn(),
   },
 }));
+vi.mock("@/server/staffdesk/desk-pay-link.service", () => ({
+  deskPayLinkService: {
+    closeEnded: vi.fn(async () => {
+      state.deskAfter.push([...state.order]);
+      return 2;
+    }),
+  },
+}));
+vi.mock("@/server/staffdesk/desk-status.service", () => ({ deskStatusService: { sweepAlerts: vi.fn(async () => 1) } }));
 vi.mock("@/server/services/key-rewrap.service", () => ({
   REWRAP_BUDGET_PER_TICK: 1,
   keyRewrapService: {
@@ -102,6 +112,7 @@ describe("booking-tick job route", () => {
     state.paymentsTakeMs = 0;
     state.documentRuns = 0;
     state.reconciles = 0;
+    state.deskAfter = [];
     state.control = { explicit: false, control: { paused: false, scope: "new_sales" } };
     vi.stubEnv("CRON_SECRET", CRON);
     vi.stubEnv("SCHEDULED_BOOKING_JOBS_ENABLED", "true");
@@ -125,6 +136,7 @@ describe("booking-tick job route", () => {
     const { GET } = await import("../booking-tick/route");
     expect((await GET(req(headers), undefined as never)).status).toBe(401);
     expect(state.order).toEqual([]);
+    expect(state.deskAfter).toEqual([]);
   });
 
   it("GET only: no manual POST that could widen the supplier step", async () => {
@@ -142,7 +154,9 @@ describe("booking-tick job route", () => {
     expect(state.budgets[0].budgetMs).toBeLessThanOrEqual((maxDuration - 30) * 1000);
     expect(state.budgets[0].mutationBudgetMs).toBe((maxDuration - 30) * 1000);
     const body = await res.json();
-    expect(body).toMatchObject({ ok: true, payments: { ok: true, processed: 1 }, supplier: { ok: true, environment: "test", mutations: false } });
+    expect(body).toMatchObject({ ok: true, payments: { ok: true, processed: 1 }, supplier: { ok: true, environment: "test", mutations: false }, desk: { linksClosed: 2, alertsRaised: 1 } });
+    // The staff Desk's upkeep comes last.
+    expect(state.deskAfter).toEqual([["payments", "supplier"]]);
   });
 
   it("a payments step that throws still runs the worker, with every one of its guards, and answers 500 with a code", async () => {

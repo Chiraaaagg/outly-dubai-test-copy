@@ -43,7 +43,7 @@ describe("ticket ready", () => {
 });
 
 describe("price facts", () => {
-  const check = { quoteId: "q2", currency: "AED", totalMinor: 70_000 } as DeskCheck;
+  const check = { quoteId: "q2", currency: "AED", totalMinor: 70_000, draftHash: "h" } as DeskCheck;
   const checked = (quoteId: string, totalMinor: number, draftHash = "h", via?: string) => ({ action: "desk.price_checked", after: { draftHash, via, quotes: [{ quoteId, currency: "AED", totalMinor }] } });
   it("names the earlier total of the same booking only", () => {
     expect(previousTotal([checked("q1", 62_500), checked("q2", 70_000)], check)).toBe(62_500);

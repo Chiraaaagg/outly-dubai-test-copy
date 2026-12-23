@@ -107,7 +107,7 @@ function jobRouteProblems(root: string, listedGets: Map<string, string>): string
 }
 
 /** API directories whose every route is a private customer route. */
-const PRIVATE_API_DIRS = ["orders", "recovery", "tickets"];
+const PRIVATE_API_DIRS = ["orders", "pay", "recovery", "tickets"];
 const NO_STORE = "private, no-store";
 const NO_REFERRER = "no-referrer";
 

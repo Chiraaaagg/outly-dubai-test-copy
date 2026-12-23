@@ -417,7 +417,7 @@ describe.skipIf(!dbEnabled)("B3 multi-item payment saga (disposable database)", 
       const svc = createCancellationService({ requestCancel: async () => {}, driveRefund: (id) => x.saga.refunds.drive(id), now: x.clock.now });
       const row = await prisma.cancellationRequest.findUniqueOrThrow({
         where: { id: requestId },
-        select: { id: true, orderId: true, orderItemId: true, supplierBookingId: true, status: true, refundId: true, attentionRequiredAt: true, reasonCode: true, createdAt: true, eligibility: true },
+        select: { id: true, orderId: true, orderItemId: true, supplierBookingId: true, status: true, refundId: true, attentionRequiredAt: true, reasonCode: true, createdAt: true, eligibility: true, requestedVia: true },
       });
       expect(await svc.advance(row)).toBe("refunded");
       expect(await refundsOf(c.paymentId)).toEqual([{ orderItemId: c.itemIds[1], amountMinor: alloc[1], status: "succeeded" }]);

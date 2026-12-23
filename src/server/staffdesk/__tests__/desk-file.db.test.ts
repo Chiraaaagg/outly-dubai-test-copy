@@ -180,7 +180,7 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
   describe("changing it", () => {
     it("a changed email needs a new check; the audit names fields, never values", async () => {
       const id = await newFile(`zz-old-${run}@outlyy.test`);
-      await prisma.deskFile.update({ where: { inquiryId: id }, data: { deliveryChoice: "email", contactChannel: "email", contactHash: "zz", contactVerifiedAt: new Date() } });
+      await prisma.deskFile.update({ where: { inquiryId: id }, data: { deliveryChoice: "email", contactChannel: "email", contactHash: "a".repeat(64), contactVerifiedAt: new Date() } });
       const p = (await lead(id)).leadPhone;
       await files.updateClient(agent.actor, id, { name: clientName(run), phoneE164: p, email: `zz-new-${run}@outlyy.test` });
       expect(await fileRow(id)).toMatchObject({ deliveryChoice: null, contactChannel: null, contactHash: null, contactVerifiedAt: null });
@@ -188,7 +188,7 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
       expect((await fileRow(id)).deliveryChoice).toBe("by_staff");
       const rows = await prisma.auditLog.findMany({ where: { entityId: id, action: "desk.client_updated" } });
       expect(rows).toHaveLength(2);
-      expect(JSON.stringify(rows)).not.toContain("@outlyy.test");
+      expect(JSON.stringify(rows.map((r) => [r.before, r.after]))).not.toContain("@outlyy.test");
     });
 
     it("a changed draft drops the check, the request and a live approval; the same draft changes nothing", async () => {

@@ -36,9 +36,10 @@ export type OpsEntityKind = (typeof OPS_ENTITY_KINDS)[number];
  * A booking whose outcome is unknown, and a confirmed one without its ticket,
  * raise `booking_attention` and `document_attention` as for the website.
  *
- * All are raised by the Desk's own sweep (`deskStatusService.sweepAlerts`),
- * which works out the first two itself and reads the rest through
- * `deskEventIncidents` (src/server/staffdesk/desk-alerts.ts).
+ * All but the last are raised by the Desk's own sweep
+ * (`deskStatusService.sweepAlerts`), which works out the first two itself and
+ * reads the rest through `deskEventIncidents`
+ * (src/server/staffdesk/desk-alerts.ts).
  */
 export const DESK_INCIDENT_TITLES = {
   /** The file can take no other payment meanwhile. */
@@ -47,9 +48,17 @@ export const DESK_INCIDENT_TITLES = {
   desk_ticket_unopened: "Desk ticket ready, not opened for 15 minutes",
   /** The card was approved, and our own last checks then stopped the booking. */
   desk_commit_refused: "Desk payment approved, but the booking was refused",
-  desk_delivery_failed: "Desk ticket email was not delivered: give the client the ticket another way",
+  desk_delivery_failed: "Desk ticket email not delivered: give the ticket another way",
   /** Still queued. One that gave up is `crm_sync_dead`. */
   desk_crm_pending: "Desk lead is still not in Bitrix24",
+  /** The client pressed pay, and the check found another price or no seats. */
+  desk_link_changed: "Desk link closed, price or seats changed: send a new link",
+  /** The client pressed pay and our own state stopped it. The reason code says what to fix; the link is still open. */
+  desk_link_blocked: "Desk client cannot pay by link: fix the reason, tell the client",
+  /** The client pressed pay, but the person who sent or approved the link may no longer do so. That link is closed. */
+  desk_link_stopped: "Desk link closed, seller or approver lost access: send a new one",
+  /** Raised with the other owner alerts (`ownerAlertIncidents`). */
+  desk_owner_alert_failed: "Desk sale: the owner alert was not delivered",
 } as const;
 export type DeskIncidentKind = keyof typeof DESK_INCIDENT_TITLES;
 

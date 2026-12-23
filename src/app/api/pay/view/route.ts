@@ -8,7 +8,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * POST /api/pay/view — `{ token }` → `PayLinkView` (src/lib/pay-link.ts), always 200.
+ * POST /api/pay/view: `{ token }` → `PayLinkView` (src/lib/pay-link.ts), always 200.
  *
  * A read: it writes no row, so a link preview that runs scripts changes
  * nothing (the per-IP limit is in memory for the same reason). An unknown, a

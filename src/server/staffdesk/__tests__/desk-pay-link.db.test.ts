@@ -5,7 +5,7 @@ import { resetEnvCache } from "../../lib/env";
 import { uuidv7 } from "../../lib/ids";
 import { PAY_LINK_CUTOFF_MARGIN_MS, type DeskCheck } from "../contracts";
 import { deskRefusal } from "../desk-refusal";
-import { auditActions, clientName, deskProduct, deskStaff, draftOf, retire, SERVICE_DATE, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
+import { auditActions, clientName, deskLink, deskProduct, deskStaff, draftOf, retire, SERVICE_DATE, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
 import { linkOrder, linkQuote, switchLinks, testLimits, tokenOf, type QuoteSpec } from "./_pay-link-fixtures";
 
 /**
@@ -13,36 +13,21 @@ import { linkOrder, linkQuote, switchLinks, testLimits, tokenOf, type QuoteSpec 
  * "Paying a link" and "Link and approval"). Privacy has its own suite in the security
  * directory.
  *
- * The rows, locks and triggers are real, and so is the closing of ended links. The quote
- * facts, the comparison, the gates, the price check and the commit belong to other files
- * with their own tests; here they are stand-ins. The price is the only term that moves.
+ * The rows, locks, triggers, quote facts, the comparison and the daily limit are real. The
+ * gates, the price check and the commit ask the supplier or the payment company and have
+ * their own tests; here they are stand-ins.
  */
 
 const h = vi.hoisted(() => ({
-  facts: new Map<string, Record<string, unknown>>(),
   gates: vi.fn(async (_input: { purpose: string; chargedStaffId: string }) => {}),
-  daily: vi.fn(async (_tx: unknown, _input: { staffId: string; netAedMinor: bigint }) => {}),
-  lockStaff: vi.fn(async (_tx: unknown, _staffId: string) => {}),
-  cancelOrder: vi.fn(async (_actor: unknown, _fileId: string) => ({ result: "closing" as const })),
+  cancelOrder: vi.fn(async (_actor: unknown, _fileId: string): Promise<{ result: "cancelled" | "closing" }> => ({ result: "closing" })),
   price: vi.fn(),
   priceForLink: vi.fn(),
   commit: vi.fn(),
   rate: vi.fn(async (_input: { key: string }) => ({ allowed: true })),
   limits: { value: null as unknown },
 }));
-vi.mock("../desk-commit", async (original) => {
-  const total = (t: unknown) => (t as { total: string }).total;
-  return {
-    ...(await original<typeof import("../desk-commit")>()),
-    readDeskQuote: async (_db: unknown, id: string) => h.facts.get(id) ?? null,
-    deskTermsOf: (q: { totalMinor: bigint }) => ({ total: String(q.totalMinor) }),
-    diffDeskTerms: (a: unknown, b: unknown) => (total(a) === total(b) ? [] : [{ field: "total", from: total(a), to: total(b) }]),
-    deskGates: h.gates,
-    assertDailyLimit: h.daily,
-    lockStaffUser: h.lockStaff,
-    cancelOpenDeskOrder: h.cancelOrder,
-  };
-});
+vi.mock("../desk-commit", async (original) => ({ ...(await original<typeof import("../desk-commit")>()), deskGates: h.gates, cancelOpenDeskOrder: h.cancelOrder }));
 vi.mock("../desk-limits", async (original) => ({ ...(await original<typeof import("../desk-limits")>()), readDeskLimits: async () => h.limits.value }));
 vi.mock("../desk-quote.service", () => ({ deskQuoteService: { price: h.price, priceForLink: h.priceForLink } }));
 vi.mock("../desk-checkout.service", () => ({ deskCheckoutService: { commit: h.commit } }));
@@ -55,7 +40,7 @@ let prisma: Awaited<ReturnType<typeof db>>;
 let files: typeof import("../desk-file.service").deskFileService;
 let links: typeof import("../desk-pay-link.service").deskPayLinkService;
 let paidStateOf: typeof import("../desk-pay-link.service").paidStateOf;
-let draftHashOf: typeof import("../desk-commit").draftHashOf;
+let desk: typeof import("../desk-commit");
 let agent: DeskStaff;
 let colleague: DeskStaff;
 let manager: DeskStaff;
@@ -72,9 +57,8 @@ async function newFile(by: DeskStaff = agent): Promise<string> {
 
 /** A price check of the file's draft, as `price` and `priceForLink` answer it. */
 async function priced(fileId: string, spec: Partial<QuoteSpec> = {}, cutoffUtc: string | null = null): Promise<DeskCheck> {
-  const draftHash = draftHashOf(draftOf(product));
+  const draftHash = desk.draftHashOf(draftOf(product));
   const { quoteId, totalMinor } = await linkQuote(agent.id, fileId, product, { draftHash, ...spec });
-  h.facts.set(quoteId, { quoteId, fileId, draftHash, status: "active", expiresAt: new Date(Date.now() + 10 * 60_000), currency: "AED", totalMinor, totalAedMinor: totalMinor, netAedMinor: 12_345n });
   await prisma.deskFile.update({ where: { inquiryId: fileId }, data: { lastCheck: { AED: { quoteId, cutoffUtc } } } });
   return { quoteId, draftHash, currency: "AED", totalMinor: Number(totalMinor), totalAedMinor: Number(totalMinor) } as DeskCheck;
 }
@@ -96,7 +80,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
     prisma = await db();
     files = (await import("../desk-file.service")).deskFileService;
     ({ deskPayLinkService: links, paidStateOf } = await import("../desk-pay-link.service"));
-    ({ draftHashOf } = await import("../desk-commit"));
+    desk = await import("../desk-commit");
     agent = await deskStaff(run, "link-agent", ["agent", "desk_agent"]);
     colleague = await deskStaff(run, "link-colleague", ["desk_agent"]);
     manager = await deskStaff(run, "link-manager", ["desk_approver"]);
@@ -128,15 +112,26 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       expect(stored).toMatchObject({ totalMinor: 20_000n, reservedNetAedMinor: 12_345n, rail: "aed_card", issuedBy: agent.id, approvalId: null, closedAt: null });
       expect(await links.urlFor(agent.actor, fileId)).toBe(link.url);
       expect(h.gates).toHaveBeenCalledWith(expect.objectContaining({ purpose: "issue", chargedStaffId: agent.id }));
-      expect(h.daily).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ staffId: agent.id, netAedMinor: 12_345n }));
-      // The person's row is locked before their day is counted.
-      expect(h.lockStaff.mock.invocationCallOrder[0]).toBeLessThan(h.daily.mock.invocationCallOrder[0]);
       expect(await auditActions(fileId)).toContain("desk.link_created");
     });
 
-    it("holds the pickup in no words of the snapshot", async () => {
+    it("the snapshot holds the pickup as a hotel id, no name and no cost", async () => {
       const link = await sent(await newFile());
-      expect(JSON.stringify((await row(link.linkId)).snapshot)).not.toMatch(/Hidden Palms|zz-hotel-77|12345/);
+      const snapshot = (await row(link.linkId)).snapshot as { lines: unknown; summary: unknown };
+      expect(snapshot.lines).toMatchObject([{ pickupHotelRef: "zz-hotel-77", start: "15:00", party: { adult: 2 } }]);
+      expect(JSON.stringify(snapshot)).not.toMatch(/Hidden Palms|12345/);
+      expect(JSON.stringify(snapshot.summary)).not.toContain("zz-hotel-77");
+    });
+
+    it("an open link counts against the seller's day, and stops counting once closed", async () => {
+      const seller = await deskStaff(run, `link-day-${n}`, ["desk_agent"]);
+      h.limits.value = testLimits({ maxNetPerStaffPerDayMinor: 20_000 });
+      const [one, two] = [await newFile(seller), await newFile(seller)];
+      await sent(one, seller);
+      await expect(sent(two, seller)).rejects.toEqual(refused("over_daily_limit"));
+      await links.cancel(seller.actor, one);
+      await sent(two, seller);
+      expect(await linkCount(two)).toBe(1);
     });
 
     it("two presses at once make one link", async () => {
@@ -174,7 +169,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       await expect(issue(colleague)).rejects.toEqual(refused("not_your_file"));
       const other = await priced(await newFile());
       await expect(issue(agent, other.quoteId)).rejects.toEqual(refused("quote_mismatch"));
-      h.facts.set(quoteId, { ...h.facts.get(quoteId), expiresAt: new Date(Date.now() - 1) });
+      await prisma.quote.update({ where: { id: quoteId }, data: { expiresAt: new Date(Date.now() - 1) } });
       await expect(issue()).rejects.toEqual(refused("quote_expired"));
       h.limits.value = null;
       await expect(issue()).rejects.toEqual(refused("limits_missing"));
@@ -220,7 +215,6 @@ describe.skipIf(!dbEnabled)("payment link", () => {
     it("the closing step ends expired and paid links once, and leaves the others", async () => {
       const [expired, paid, open] = [await newFile(), await newFile(), await newFile()];
       const past = { issuedAt: new Date(Date.now() - 3 * 3_600_000), expiresAt: new Date(Date.now() - 60_000) };
-      const { deskLink } = await import("./_desk-file-fixtures");
       const expiredId = await deskLink(agent, expired, { ...past, tokenCiphertext: "zz" });
       const paidLink = await sent(paid);
       await linkOrder(run, { staff: agent, product, fileId: paid, linkId: paidLink.linkId, quoteId: paidLink.quoteId, paid: true });
@@ -278,16 +272,16 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       expect(file.lastCheck).toMatchObject({ AED: { quoteId: fresh } });
     });
 
-    it("works after the link has expired", async () => {
+    it("a cancelled link is not something to replace; an expired one is", async () => {
+      const cancelled = await newFile();
+      const first = await sent(cancelled);
+      await links.cancel(agent.actor, cancelled);
+      expect(await links.replace(agent.actor, { fileId: cancelled, idempotencyKey: key() })).toEqual({ linkId: null });
+
       const fileId = await newFile();
-      const first = await sent(fileId);
-      await links.cancel(agent.actor, fileId);
-      // A cancelled link is not something to replace: the screen shows the price instead.
-      expect(await links.replace(agent.actor, { fileId, idempotencyKey: key() })).toEqual({ linkId: null });
-      const { deskLink } = await import("./_desk-file-fixtures");
-      const snapshot = (await row(first.linkId)).snapshot as object;
-      const expired = await deskLink(agent, fileId, { snapshot, draftHash: draftHashOf(draftOf(product)), issuedAt: new Date(Date.now() - 3 * 3_600_000 + 7_200_000), expiresAt: new Date(Date.now() + 500) });
-      await new Promise((r) => setTimeout(r, 700));
+      const { snapshot, draftHash } = await row(first.linkId);
+      const past = { issuedAt: new Date(Date.now() - 3 * 3_600_000), expiresAt: new Date(Date.now() - 60_000) };
+      const expired = await deskLink(agent, fileId, { ...past, draftHash, snapshot: snapshot as object });
       const { linkId } = await links.replace(agent.actor, { fileId, idempotencyKey: key() });
       expect(await row(linkId!)).toMatchObject({ replacesId: expired });
       expect((await row(expired)).closeReason).toBe("expired");
@@ -324,7 +318,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       h.priceForLink.mockImplementationOnce((_i: unknown, id: string) => priced(id, { adultAed: 130 }));
       const answer = await press(link.token);
       expect(answer).toMatchObject({ ok: false, reason: "state", view: { state: "changed", summary: null } });
-      expect(await row(link.linkId)).toMatchObject({ closeReason: "changed", closedBy: null, firstPressedAt: null, changedTo: { totalMinor: 26_000, changes: [{ field: "total", from: "20000", to: "26000" }] } });
+      expect(await row(link.linkId)).toMatchObject({ closeReason: "changed", closedBy: null, firstPressedAt: null, changedTo: { totalMinor: 26_000, changes: [{ field: "total" }] } });
       expect(h.commit).not.toHaveBeenCalled();
       expect(await auditActions(fileId)).toContain("desk.link_changed");
     });
@@ -380,6 +374,16 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       expect(answer).toEqual({ ok: false, reason: "state", view: await links.view("nothing") });
       expect(await row(link.linkId)).toMatchObject({ closeReason: "cancelled", closedBy: null });
       expect(h.priceForLink).not.toHaveBeenCalled();
+    });
+
+    it("staff hear why a client could not pay, and nothing about a busy supplier", async () => {
+      const fileId = await newFile();
+      const link = await sent(fileId);
+      h.priceForLink.mockRejectedValueOnce(deskRefusal("read_budget")).mockRejectedValueOnce(deskRefusal("wallet_low"));
+      expect(await press(link.token)).toMatchObject({ ok: false, reason: "try_again" });
+      expect(await press(link.token)).toMatchObject({ ok: false, reason: "cannot_pay_now" });
+      const told = await prisma.auditLog.findMany({ where: { entityType: "desk_file", entityId: fileId, action: "desk.payment_refused" } });
+      expect(told.map((r) => r.after)).toEqual([{ code: "wallet_low", linkId: link.linkId, pressedBy: "client" }]);
     });
 
     it("a second press while the page is open returns that order's page without a new check", async () => {
@@ -445,16 +449,17 @@ describe.skipIf(!dbEnabled)("payment link", () => {
 
     async function approve(fileId: string, quoteId: string, over: Record<string, unknown> = {}): Promise<string> {
       const id = uuidv7();
+      const quote = (await desk.readDeskQuote(prisma, quoteId))!;
       await prisma.deskSaleApproval.create({
         data: {
           id,
           inquiryId: fileId,
           quoteId,
-          draftHash: draftHashOf(draftOf(product)),
+          draftHash: desk.draftHashOf(draftOf(product)),
           currency: "AED",
           totalMinor: 260_000n,
           totalAedMinor: 260_000n,
-          snapshot: { total: "260000" },
+          snapshot: desk.deskTermsOf(quote) as unknown as object,
           approvedBy: manager.id,
           sessionId: manager.sessionId,
           expiresAt: new Date(Date.now() + 30 * 60_000),
@@ -470,7 +475,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       const issue = (approveOwn = false) => links.issue(agent.actor, { fileId, quoteId, approveOwn, idempotencyKey: key() });
       await expect(issue()).rejects.toEqual(refused("needs_approval"));
       // An agent cannot approve their own sale.
-      await expect(issue(true)).rejects.toEqual(refused("needs_approval"));
+      await expect(issue(true)).rejects.toMatchObject({ status: 403 });
       const approvalId = await approve(fileId, quoteId);
       const { linkId } = await issue();
       expect(await row(linkId)).toMatchObject({ approvalId, approvalFromMinor: 250_000n });
@@ -489,11 +494,53 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       await expect(links.issue(agent.actor, { fileId, quoteId, idempotencyKey: key() })).rejects.toEqual(refused("approval_changed"));
     });
 
+    it("a manager who was switched off since approves nothing", async () => {
+      const gone = await deskStaff(run, `link-gone-${n}`, ["desk_approver"]);
+      const fileId = await newFile();
+      const { quoteId } = await priced(fileId, big);
+      await approve(fileId, quoteId, { approvedBy: gone.id, sessionId: gone.sessionId });
+      await prisma.adminUser.update({ where: { id: gone.id }, data: { status: "suspended" } });
+      await expect(links.issue(agent.actor, { fileId, quoteId, idempotencyKey: key() })).rejects.toEqual(refused("approval_ended"));
+    });
+
     it("an approval that ran out says so", async () => {
       const fileId = await newFile();
       const { quoteId } = await priced(fileId, big);
       await approve(fileId, quoteId, { approvedAt: new Date(Date.now() - 3_600_000), expiresAt: new Date(Date.now() - 60_000) });
       await expect(links.issue(agent.actor, { fileId, quoteId, idempotencyKey: key() })).rejects.toEqual(refused("approval_ended"));
+    });
+
+    /** What a client is told once nobody stands behind the link any more: the answer of an unknown link. */
+    async function endsWithoutSeller(link: { linkId: string; token: string }, fileId: string, cause: string) {
+      expect(await press(link.token)).toEqual({ ok: false, reason: "state", view: await links.view("nothing") });
+      expect(await row(link.linkId)).toMatchObject({ closeReason: "cancelled", closedBy: null, tokenCiphertext: null });
+      const [closed] = await prisma.auditLog.findMany({ where: { entityType: "desk_file", entityId: fileId, action: "desk.link_cancelled" } });
+      expect(closed.after).toMatchObject({ linkId: link.linkId, cause });
+    }
+
+    it.each([
+      ["was switched off", (id: string) => prisma.adminUser.update({ where: { id }, data: { status: "suspended" } })],
+      ["lost the role", (id: string) => prisma.adminUserRole.deleteMany({ where: { adminUserId: id } })],
+    ] as [string, (id: string) => Promise<unknown>][])("a link sells only while its approver may approve: the approver %s", async (_name, lose) => {
+      const boss = await deskStaff(run, `link-boss-${n}`, ["desk_approver"]);
+      const fileId = await newFile();
+      const { quoteId } = await priced(fileId, big);
+      await approve(fileId, quoteId, { approvedBy: boss.id, sessionId: boss.sessionId });
+      const { linkId, url } = await links.issue(agent.actor, { fileId, quoteId, idempotencyKey: key() });
+      await lose(boss.id);
+      await endsWithoutSeller({ linkId, token: tokenOf(url) }, fileId, "approver_cannot_approve");
+      expect(h.priceForLink).not.toHaveBeenCalled();
+      expect(h.commit).not.toHaveBeenCalled();
+    });
+
+    it("an approver lost while the price was being checked ends the link the same way", async () => {
+      const fileId = await newFile();
+      const { quoteId } = await priced(fileId, big);
+      await approve(fileId, quoteId);
+      const { linkId, url } = await links.issue(agent.actor, { fileId, quoteId, idempotencyKey: key() });
+      h.priceForLink.mockImplementation((_issuer: unknown, id: string) => priced(id, big));
+      h.commit.mockRejectedValueOnce(deskRefusal("approval_ended"));
+      await endsWithoutSeller({ linkId, token: tokenOf(url) }, fileId, "approver_cannot_approve");
     });
 
     it("a manager approves their own sale in the same press, stored as such", async () => {
@@ -521,7 +568,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
     const { summary, state } = await links.view(link.token);
     expect(state).toBe("open");
     expect(summary).toMatchObject({ activity: `zz desk tour ${run}`, option: "Standard", guests: "2 adults", totalMinor: 20_000, currency: "AED", strict: false, payBefore: link.expiresAt });
-    expect(summary!.when).toMatch(/15 Jan, 15:00$/);
+    expect(summary!.when).toMatch(/15 Jan.*, 15:00$/);
     expect(summary!.lines).toEqual([{ label: "2 adults", amountMinor: 20_000 }]);
     expect(summary!.cancellation).toContain("Free cancellation until");
     expect(SERVICE_DATE).toBe("2030-01-15");

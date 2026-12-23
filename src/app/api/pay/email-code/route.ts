@@ -10,7 +10,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * POST /api/pay/email-code — `{ token }` → `PayLinkCodeResult`. Sends a code to
+ * POST /api/pay/email-code: `{ token }` → `PayLinkCodeResult`. Sends a code to
  * the address staff typed. The request cannot name another one, so whoever
  * holds a forwarded link cannot have the ticket sent to themselves.
  */

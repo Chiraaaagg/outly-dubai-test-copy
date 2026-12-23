@@ -363,7 +363,7 @@ export const inquiryRepo = {
     const order = await db.order.findFirst({
       where: { sourceInquiryId: id, rail: "assisted", paymentCollection: "gateway", status: { notIn: ["payment_failed", "cancelled", "refunded"] } },
       // A new Desk order is possible only after the one before it is settled, so the newest is the one that may be open.
-      orderBy: { createdAt: "desc" },
+      orderBy: { placedAt: "desc" },
       select: { id: true, status: true },
     });
     const link = await db.deskPayLink.findFirst({ where: { inquiryId: id, closedAt: null }, select: { id: true } });

@@ -503,8 +503,50 @@ export interface OwnerAlertContext {
 
 const OWNER_SUBJECT_PREFIX = "[OUTLY OWNER ALERT]";
 
+export const DESK_SALE_OPERATION = "desk.sale";
+
+/**
+ * The owner alert of a Desk sale (doc 31, pilot: one per commit). Written when
+ * the payment page is opened, so it never says that money came in or that the
+ * activity is reserved. Staff names only: no client, cost or margin.
+ */
+export interface DeskSaleAlertContext {
+  operation: typeof DESK_SALE_OPERATION;
+  orderId: string;
+  orderReference: string;
+  /** In the charged currency, e.g. "AED 625.00". */
+  total: string;
+  soldThrough: "take_payment" | "link";
+  sellerName: string;
+  /** Null when nobody but the seller agreed to it. */
+  approverName: string | null;
+  openedAt: string;
+  adminUrl: string;
+}
+
+function renderDeskSaleAlert(ctx: Record<string, unknown>): Rendered {
+  const reference = opsField(ctx, "orderReference");
+  const total = opsField(ctx, "total");
+  const adminUrl = opsField(ctx, "adminUrl");
+  const title = `Desk sale started: ${reference}, ${total}`;
+  const text = [
+    `Order: ${reference}`,
+    `Total: ${total}`,
+    `Sold through: ${ctx.soldThrough === "link" ? "payment link" : "take payment"}`,
+    `Sold by: ${opsField(ctx, "sellerName")}`,
+    `Approved by: ${ctx.approverName === null ? "no second person" : opsField(ctx, "approverName")}`,
+    `Payment page opened: ${opsField(ctx, "openedAt")}`,
+    ``,
+    `Nothing is charged yet. The client still has to pay on the payment page. Open the order to see where it stands.`,
+    ``,
+    `Admin: ${adminUrl}`,
+  ].join("\n");
+  return { subject: clampSubject(`${OWNER_SUBJECT_PREFIX} ${title}`), text, html: opsShell(title, text, adminUrl) };
+}
+
 function renderOwnerActionAlert(raw: TemplateContext): Rendered {
   const ctx = raw as Record<string, unknown>;
+  if (ctx.operation === DESK_SALE_OPERATION) return renderDeskSaleAlert(ctx);
   const title = opsField(ctx, "title");
   const adminUrl = opsField(ctx, "adminUrl");
   const facts = Array.isArray(ctx.facts) ? ctx.facts.filter((f): f is string => typeof f === "string").slice(0, 12).map((f) => f.replace(/\s+/g, " ").slice(0, 200)) : [];

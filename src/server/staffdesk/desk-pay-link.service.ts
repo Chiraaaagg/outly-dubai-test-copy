@@ -21,7 +21,6 @@ import { documentService } from "../services/document.service";
 import { FX_INR_PER_AED_SETTING_KEY, fxInputSchema } from "../services/margin.service";
 import { maskEmail, paxLabel } from "../services/order-status.service";
 import {
-  DESK_APPROVAL_TTL_MS,
   PAY_LINK_CUTOFF_MARGIN_MS,
   PAY_LINK_MAX_HOURS,
   PAY_LINK_MIN_LIFE_MS,
@@ -32,8 +31,9 @@ import {
   type DeskRefusalCode,
   type PayLinkCloseReason,
 } from "./contracts";
-import { deskApprovalState, deskDraftOf, deskEmailChecked, loadDeskFile, lockDeskFile, type DeskDb } from "./desk-access";
+import { deskDraftOf, deskEmailChecked, loadDeskFile, lockDeskFile, type DeskDb } from "./desk-access";
 import { loadDeskActor } from "./desk-actor";
+import { recordLinkBlocked } from "./desk-alerts";
 import { deskCheckoutService } from "./desk-checkout.service";
 import {
   assertDailyLimit,
@@ -45,6 +45,9 @@ import {
   lockStaffUser,
   needsApproval,
   readDeskQuote,
+  saleApprovalFor,
+  sameDeskTerms,
+  staffStillMay,
   type DeskQuoteFacts,
   type DeskTerms,
 } from "./desk-commit";
@@ -69,8 +72,9 @@ import { deskRefusal, deskRefusalCode } from "./desk-refusal";
  *    company. Rows are named by link id.
  *  - Unknown, malformed and cancelled links get one identical answer (`NEUTRAL`).
  *  - `view` only reads: a preview robot that runs scripts changes nothing.
- *  - The sale limits are part 4's `deskGates` and `assertDailyLimit`, the comparison is
- *    `diffDeskTerms`. Neither is repeated here.
+ *  - The sale limits are part 4's `deskGates` and `assertDailyLimit`, the approval rule is
+ *    `saleApprovalFor`, the comparison is `diffDeskTerms`. None is repeated here.
+ *  - A link sells only while its issuer may still sell and its approver may still approve.
  *  - An erasure may close an open link with nobody named: `closed_by` null is normal.
  */
 
@@ -325,12 +329,16 @@ async function closeRow(tx: Tx, link: Pick<DeskPayLink, "id" | "inquiryId">, now
   return true;
 }
 
-/** Closes after a press, unless a parallel press opened a payment meanwhile: that payment needs the link open. */
+/** Closes the row, unless a parallel press opened a payment meanwhile: that payment needs the link open. Call under `lockDeskFile`. */
+async function closeUnlessPaying(tx: Tx, link: DeskPayLink, input: CloseInput): Promise<void> {
+  const { bound, open } = await ordersOf(tx, link.id);
+  if (!bound && !open) await closeRow(tx, link, new Date(), input);
+}
+
 async function closeAfterPress(link: DeskPayLink, input: CloseInput): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await lockDeskFile(tx, link.inquiryId);
-    const { bound, open } = await ordersOf(tx, link.id);
-    if (!bound && !open) await closeRow(tx, link, new Date(), input);
+    await closeUnlessPaying(tx, link, input);
   }, TX_OPTIONS);
 }
 
@@ -379,9 +387,9 @@ async function usableQuote(db: DeskDb, file: DeskFile, quoteId: string, now: Dat
  * When the link ends: at most 24 hours, and 15 minutes before the supplier's cut-off.
  * Without a cut-off the activity's own start is the bound; an open-dated ticket has none.
  */
-function expiryOf(file: DeskFile, quoteId: string, currency: Currency, lines: StoredLine[], limits: DeskLimits, now: Date): Date {
-  const check = (file.lastCheck as Record<string, { quoteId?: string; cutoffUtc?: string | null }> | null)?.[currency];
-  const cutoff = check?.quoteId === quoteId && check.cutoffUtc ? Date.parse(check.cutoffUtc) : NaN;
+function expiryOf(file: DeskFile, quote: DeskQuoteFacts, lines: StoredLine[], limits: DeskLimits, now: Date): Date {
+  const check = (file.lastCheck as Record<string, { quoteId?: string; cutoffUtc?: string | null }> | null)?.[quote.currency];
+  const cutoff = check?.quoteId === quote.id && check.cutoffUtc ? Date.parse(check.cutoffUtc) : NaN;
   const starts = lines
     .filter((l) => !l.openDatedTicket)
     .map((l) => {
@@ -403,43 +411,6 @@ async function rateOf(db: DeskDb, currency: Currency, lines: StoredLine[]) {
   if (!fx) throw deskRefusal("fx_missing");
   const row = fxInputSchema.safeParse((await db.setting.findUnique({ where: { key: FX_INR_PER_AED_SETTING_KEY } }))?.value ?? null);
   return { fxInrPerAed: fx.inrPerAed, fxVersion: fx.version, fxRecordedAt: row.success && row.data.version === fx.version ? new Date(row.data.recordedAt) : null };
-}
-
-/** The approval this link will use up, or null below the limit. A manager may approve their own sale in the same press. */
-async function approvalFor(tx: Tx, actor: DeskActor, file: DeskFile, quoteId: string, quote: DeskQuoteFacts, limits: DeskLimits, approveOwn: boolean, now: Date): Promise<string | null> {
-  if (!needsApproval(quote.totalAedMinor, limits)) return null;
-  const { requestOpen, live, latest } = await deskApprovalState(tx, file, now);
-  const terms = deskTermsOf(quote);
-  if (live) {
-    const same = live.draftHash === quote.draftHash && live.currency === quote.currency && live.totalMinor === quote.totalMinor && live.totalAedMinor === quote.totalAedMinor;
-    if (!same || diffDeskTerms(live.snapshot as unknown as DeskTerms, terms).length > 0) throw deskRefusal("approval_changed");
-    return live.id;
-  }
-  if (requestOpen) throw deskRefusal("approval_request_open");
-  if (!approveOwn || !hasPermission(actor, "desk.approve")) {
-    const ranOut = latest !== null && !latest.usedOrderId && !latest.usedPayLinkId && !latest.withdrawnAt;
-    throw deskRefusal(ranOut ? "approval_ended" : "needs_approval");
-  }
-  const id = uuidv7();
-  await tx.deskSaleApproval.create({
-    data: {
-      id,
-      inquiryId: file.inquiryId,
-      quoteId,
-      draftHash: quote.draftHash,
-      currency: quote.currency,
-      totalMinor: quote.totalMinor,
-      totalAedMinor: quote.totalAedMinor,
-      snapshot: terms as unknown as Prisma.InputJsonValue,
-      approvedBy: actor.id,
-      approvedAt: now,
-      sessionId: actor.sessionId,
-      expiresAt: new Date(now.getTime() + DESK_APPROVAL_TTL_MS),
-      selfApproved: true,
-    },
-  });
-  await audit(actor, "desk.sale_self_approved", FILE(file.inquiryId), { after: { approvalId: id, quoteId, currency: quote.currency, totalMinor: quote.totalMinor } }, tx);
-  return id;
 }
 
 /** Refused while an order of the file may still take money, or has taken it. */
@@ -480,8 +451,9 @@ async function issueLink(actor: DeskActor, input: IssueInput): Promise<Issued> {
     const rail = railForCurrency(quote.currency);
     if (!rail) throw deskRefusal("currency_off");
     const lines = await storedLines(tx, quoteId);
-    const expiresAt = expiryOf(file, quoteId, quote.currency, lines, limits, now);
-    const approvalId = await approvalFor(tx, actor, file, quoteId, quote, limits, approveOwn, now);
+    const expiresAt = expiryOf(file, quote, lines, limits, now);
+    // The same rule as for a payment at the desk; a manager may approve their own sale in the same press.
+    const { approvalId } = await saleApprovalFor(tx, { actor, approveOwn }, file, quote, limits, now);
     await lockStaffUser(tx, actor.id);
     await assertDailyLimit(tx, { staffId: actor.id, netAedMinor: quote.netAedMinor, limits, now });
 
@@ -560,6 +532,27 @@ function goneAs(code: DeskRefusalCode): DeskChangedField[] {
   return [{ field: "terms", from: "on sale", to: "not on sale" }];
 }
 
+type NoSeller = "issuer_cannot_sell" | "approver_cannot_approve";
+
+/** How a link ends when the people behind it lost the right to sell or to approve. Staff are alerted by the `cause`. */
+const noSellerClose = (link: DeskPayLink, cause: NoSeller): CloseInput => ({ reason: "cancelled", action: "desk.link_cancelled", actor: SYSTEM_ACTOR, after: { cause, issuedBy: link.issuedBy } });
+
+/**
+ * The sale is in the issuer's name and, from the limit up, on a manager's approval, so both
+ * must still hold their right at the press. Closes the link and answers why when one does not.
+ */
+async function lostSeller(link: DeskPayLink, issuer: DeskActor | null): Promise<NoSeller | null> {
+  return prisma.$transaction(async (tx) => {
+    await lockDeskFile(tx, link.inquiryId);
+    const approval = link.approvalId ? await tx.deskSaleApproval.findUniqueOrThrow({ where: { id: link.approvalId }, select: { approvedBy: true } }) : null;
+    let cause: NoSeller | null = null;
+    if (!issuer || !(await staffStillMay(tx, link.issuedBy, "desk.commit"))) cause = "issuer_cannot_sell";
+    else if (approval && !(await staffStillMay(tx, approval.approvedBy, "desk.approve"))) cause = "approver_cannot_approve";
+    if (cause) await closeUnlessPaying(tx, link, noSellerClose(link, cause));
+    return cause;
+  }, TX_OPTIONS);
+}
+
 /** The press and the accepted terms, before the order exists. False when the link closed meanwhile. */
 async function recordPress(link: DeskPayLink, client: Actor): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
@@ -606,11 +599,11 @@ async function press(link: DeskPayLink, ctx: { ipHash?: string; userAgent?: stri
   if (bound || link.closedAt || link.expiresAt.getTime() <= now.getTime()) return answer("state");
   if (!env().STAFF_DESK_ENABLED || !env().STAFF_DESK_LINKS_ENABLED) return answer("cannot_pay_now");
 
-  // The sale is in the issuer's name, so they must still be allowed to sell. Their session may have ended.
+  // The issuer's session may have ended; their right to sell may not.
   const issuer = await loadDeskActor(link.issuedBy, link.sessionId, ctx);
-  if (!issuer || !hasPermission(issuer, "desk.commit")) {
-    await closeAfterPress(link, { reason: "cancelled", action: "desk.link_cancelled", actor: SYSTEM_ACTOR, after: { cause: "issuer_cannot_sell", issuedBy: link.issuedBy } });
-    log.warn("pay_link.issuer_cannot_sell", { linkId: link.id });
+  const lost = await lostSeller(link, issuer);
+  if (!issuer || lost) {
+    log.warn("pay_link.no_seller", { linkId: link.id, cause: lost });
     return answer("cannot_pay_now");
   }
 
@@ -640,6 +633,7 @@ async function press(link: DeskPayLink, ctx: { ipHash?: string; userAgent?: stri
     if (changes.length > 0) return gone(changes, check.totalMinor);
     quoteId = check.quoteId;
   } catch (error) {
+    await recordLinkBlocked(link, error, client);
     return refused(error, GONE_AT_CHECK);
   }
 
@@ -648,6 +642,8 @@ async function press(link: DeskPayLink, ctx: { ipHash?: string; userAgent?: stri
     const { url } = await deskCheckoutService.commit({ actor: issuer, fileId: link.inquiryId, quoteId, approveOwn: false, payLinkId: link.id });
     return { ok: true, redirectUrl: url };
   } catch (error) {
+    // The approver lost the right while the price was being checked: the commit asks again, in the transaction that sells.
+    if (deskRefusalCode(error) === "approval_ended") await closeAfterPress(link, noSellerClose(link, "approver_cannot_approve"));
     return refused(error, GONE);
   }
 }
@@ -693,7 +689,7 @@ export const deskPayLinkService: DeskPayLinkService = {
     const file = await loadDeskFile(prisma, actor, fileId, "act");
     const quoteId = old.currency === "AED" ? aed.quoteId : (file.lastCheck as Record<string, { quoteId?: string }> | null)?.[old.currency]?.quoteId;
     const quote = quoteId ? await readDeskQuote(prisma, quoteId) : null;
-    if (!quoteId || !quote || quote.draftHash !== old.draftHash || diffDeskTerms(snapshotOf(old).terms, deskTermsOf(quote)).length > 0) return { linkId: null };
+    if (!quoteId || !quote || quote.draftHash !== old.draftHash || !sameDeskTerms(snapshotOf(old).terms, deskTermsOf(quote))) return { linkId: null };
 
     const limits = await readDeskLimits();
     if (!limits) throw deskRefusal("limits_missing");

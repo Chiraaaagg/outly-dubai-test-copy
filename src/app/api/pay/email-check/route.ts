@@ -9,7 +9,7 @@ import { codeFailure, PAY_CODE_RATE, PAY_HEADERS, readCodeBody } from "../shared
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** POST /api/pay/email-check — `{ token, code }` → `PayLinkCodeResult`. */
+/** POST /api/pay/email-check: `{ token, code }` → `PayLinkCodeResult`. */
 export const POST = handle(async (req: NextRequest) => {
   assertSameOrigin(req);
   await publicRateLimitDb(req, "pay.code", PAY_CODE_RATE);

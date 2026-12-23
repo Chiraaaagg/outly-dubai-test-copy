@@ -165,7 +165,7 @@ describe("browse read class (doc 29 §6.3, Batch 2)", () => {
       }
       const play = (sequence: ReadClass[]) => {
         let w = FRESH;
-        const admitted = { engine: 0, quote: 0, browse: 0 };
+        const admitted: Record<ReadClass, number> = { engine: 0, quote: 0, browse: 0, staff: 0 };
         for (const cls of sequence) {
           const next = admitRead(w, cls, limits);
           if (cls === "engine" && !next) {
