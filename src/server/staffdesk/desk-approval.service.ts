@@ -109,7 +109,14 @@ export const deskApprovalService: DeskApprovalService = {
 
     // The gates read the supplier control and the wallet, so they run before the lock is taken. The person whose
     // day the sale counts against is the one who asked, because they will take the payment.
-    await openBaseline(prisma, seen, new Date());
+    try {
+      await openBaseline(prisma, seen, new Date());
+    } catch (e) {
+      // The other of two presses may have been stored between the two reads: then the answer is that approval.
+      const other = await again(prisma, seen, new Date());
+      if (other) return other;
+      throw e;
+    }
     const seller = seen.approvalRequestedBy ?? seen.createdBy;
     const limits = await readDeskLimits(prisma);
     if (!limits) throw deskRefusal("limits_missing");

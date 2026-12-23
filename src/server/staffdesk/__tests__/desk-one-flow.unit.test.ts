@@ -33,7 +33,7 @@ const FOLDERS = [
   "src/app/api/pay",
   "src/components/pay",
 ];
-const FILES = ["src/app/admin/_components/desk/format.ts", "src/app/admin/_actions/desk.ts", "src/app/admin/_actions/desk-limits.ts", "src/app/admin/(console)/settings/desk-limits-form.tsx", "src/lib/pay-link.ts"];
+const FILES = ["src/app/admin/_components/desk/format.ts", "src/app/admin/_components/desk/sell-stop.tsx", "src/app/admin/_actions/desk.ts", "src/app/admin/_actions/desk-limits.ts", "src/app/admin/(console)/settings/desk-limits-form.tsx", "src/lib/pay-link.ts"];
 
 /** Words that sort clients, or sales, by where the client is. */
 const CLIENT_TYPE = [

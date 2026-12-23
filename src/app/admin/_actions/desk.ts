@@ -1,5 +1,6 @@
 "use server";
 
+import "@/server/wiring";
 import { z } from "zod";
 import type { Permission } from "@/server/lib/permissions";
 import { parseWith } from "@/server/lib/http";

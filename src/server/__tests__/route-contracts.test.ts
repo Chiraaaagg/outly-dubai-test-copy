@@ -273,10 +273,15 @@ describe("API route contracts (no database)", () => {
   });
 
   it("routes that read payment gateways load the composition root (review 102c D5: the sweep's duplicate alerts)", () => {
-    for (const rel of ["jobs/inquiry-sweep", "jobs/payments-tick", "jobs/booking-tick", "checkout"]) {
+    for (const rel of ["jobs/inquiry-sweep", "jobs/payments-tick", "jobs/booking-tick", "checkout", "pay/start"]) {
       const src = readFileSync(path.join(API_ROOT, rel, "route.ts"), "utf8");
       expect(src, rel).toMatch(/^import "@\/server\/wiring";$/m);
     }
+  });
+
+  it("the staff Desk's actions load the composition root: without it no payment and no link can start", () => {
+    const src = readFileSync(path.join(API_ROOT, "../admin/_actions/desk.ts"), "utf8");
+    expect(src).toMatch(/^import "@\/server\/wiring";$/m);
   });
 
   it("every private customer API route answers with private, no-store and no-referrer", () => {

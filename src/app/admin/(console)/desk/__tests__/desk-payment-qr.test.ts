@@ -88,7 +88,7 @@ describe("the payment QR code on the booking page", () => {
   ])("reads as exactly the payment page's address: %s", async (_label, url) => {
     const drawings = drawingsIn(await page(qrPayment({ url })));
     expect(drawings).toHaveLength(1);
-    expect(await read(drawings[0])).toEqual([url]);
+    expect(await read(drawings[0]!)).toEqual([url]);
   }, 60_000);
 
   it("is drawn for an open QR payment only: not for a link, and not once the address is gone", async () => {

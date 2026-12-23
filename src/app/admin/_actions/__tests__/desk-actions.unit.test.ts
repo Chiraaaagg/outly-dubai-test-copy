@@ -20,6 +20,7 @@ const h = vi.hoisted(() => {
   const service = () => new Proxy({}, { get: (_target, method) => answer(String(method)) });
   return { calls, answers, service, requireCookies: vi.fn(), stepUp: vi.fn() };
 });
+vi.mock("@/server/wiring", () => ({}));
 vi.mock("@/server/services/auth.service", () => ({ authService: { requireCookies: h.requireCookies }, requireFreshTotp: h.stepUp }));
 vi.mock("@/server/services/approval.service", () => ({ approvalService: {}, verifyStepUp: h.stepUp, hasFullRights: () => true }));
 vi.mock("@/server/repositories/admin.repo", () => ({ adminRepo: {} }));

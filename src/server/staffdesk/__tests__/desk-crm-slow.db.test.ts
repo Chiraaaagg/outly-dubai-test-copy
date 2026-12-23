@@ -223,6 +223,8 @@ describe.skipIf(!dbEnabled)("Desk steps while the CRM is slow or down", () => {
     // Wide on purpose: other suites leave remedies behind.
     await setSetting(EXPOSURE_LIMITS_SETTING_KEY, { maxInstantOrderAedMinor: 50_000, outlyFundedCapMinor: { INR: 0, AED: 1_000_000_000 } });
 
+    // Loaded before the stand-in is set: the first cancel loads it, and it would put the real set-up (none) back.
+    await import("../../wiring");
     client = new FakeStripe();
     configurePaymentGateways(() => ({ gateways: [new StripeGateway({ config: testConfig({ rails: ["aed_card"] }), client })], production: false }));
 
