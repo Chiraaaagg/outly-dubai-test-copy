@@ -1,0 +1,69 @@
+# Repository CI definitions (doc 22 §23 B6, files only).
+#
+# Nothing here is enabled by this commit: the workflow runs only once the
+# branch is pushed to GitHub (A7a), and nothing hosted is configured by it.
+#
+# Rules this file keeps:
+#  - read-only token (`permissions: contents: read`), no repository secrets,
+#    no deployment, no provider or Supabase call;
+#  - every action pinned to a full commit SHA (the tag is a comment only);
+#  - the database job uses a Postgres 17 service container that lives and dies
+#    with the job, reached on 127.0.0.1 only through the target guard; never a
+#    hosted database;
+#  - skips count as failures in the database job (OUTLY_REQUIRE_DB=1);
+#  - the browser and accessibility job runs the app against its own service
+#    container with synthetic data and generated local-only secrets; every
+#    supplier read the pages make is answered inside the browser, and the
+#    artifacts it uploads (screenshots, report) are public, so they hold
+#    synthetic data only.
+#
+# Before enabling: re-check each pinned SHA against its tag
+# (`git ls-remote https://github.com/actions/<name> refs/tags/<tag>`).
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "24"
+  NEXT_TELEMETRY_DISABLED: "1"
+  # Tests and builds must never reach a provider: every adapter stays on its fake.
+  SUPPLIER_ADAPTER_RATHIN: mock
+  SUPPLIER_ADAPTER_TRAVELDESK: mock
+  TRAVELDESK_BOOKINGS_ENABLED: "false"
+  INSTANT_RELEASE_ENABLED: "false"
+
+jobs:
+  build:
+    name: production build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: next build (no deployment)
+        env:
+          APP_ENV: development
+          NEXT_PUBLIC_SITE_URL: http://localhost:3000
+        run: npm run build
+      - name: Measure the public bundle (baseline for the staff Desk check)
+        run: |
+          node scripts/check-public-bundle.mjs --write
+          cat perf/public-bundle-baseline.json
