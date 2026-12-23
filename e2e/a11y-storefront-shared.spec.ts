@@ -101,7 +101,7 @@ test.describe("a button's icon sits beside its label", () => {
           const label = range.getBoundingClientRect();
           return { middle: icon.top + icon.height / 2, right: icon.right, top: label.top, bottom: label.bottom, left: label.left };
         });
-        expect(at.right, `${b.name}: the icon ends before the label starts`).toBeLessThanOrEqual(at.left);
+        expect(at.left - at.right, `${b.name}: a gap between the icon and the label`).toBeGreaterThanOrEqual(6);
         expect(at.middle, `${b.name}: the icon is not above the label`).toBeGreaterThan(at.top);
         expect(at.middle, `${b.name}: the icon is not below the label`).toBeLessThan(at.bottom);
       }

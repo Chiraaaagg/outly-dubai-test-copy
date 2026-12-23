@@ -10,10 +10,10 @@ import { Button } from "@/components/ui/button";
  */
 
 const icon = h("svg", { key: "icon", "aria-hidden": true, className: "h-4 w-4" });
-const ROW = /<span class="inline-flex items-center justify-center gap-\[inherit\] \[&amp;&gt;svg\]:shrink-0( opacity-90)?">/;
+const ROW = /<span class="inline-flex items-center justify-center gap-2 \[&amp;&gt;svg\]:shrink-0( opacity-90)?">/;
 
 describe("Button markup", () => {
-  it("keeps an icon and its label in one row, with the button's own gap", () => {
+  it("keeps an icon and its label in one row, with a gap", () => {
     const html = renderToStaticMarkup(h(Button, { children: [icon, "Search"] }));
     expect(html).toMatch(ROW);
     expect(html).toMatch(/<svg[^>]*><\/svg>Search<\/span><\/button>$/);
