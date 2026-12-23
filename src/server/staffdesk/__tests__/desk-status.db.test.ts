@@ -178,7 +178,8 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
     expect(await ids(boss())).toContain(s.fileId);
     expect(await ids(other())).toEqual([]);
     expect(await desk.unread(other())).toBe(0);
-    for (const read of [desk.view(other(), s.fileId), desk.status(other(), s.fileId)]) await expect(read).rejects.toMatchObject({ code: "not_your_file" });
+    // One after the other: a refusal nobody waits for yet counts as an unhandled error.
+    for (const read of [desk.view, desk.status]) await expect(read(other(), s.fileId)).rejects.toMatchObject({ code: "not_your_file" });
 
     await prisma.deskFileHandler.create({ data: { id: uuidv7(), inquiryId: s.fileId, staffUserId: colleague.id, addedBy: manager.id } });
     const [row] = (await desk.list(other())).filter((r) => r.id === s.fileId);
