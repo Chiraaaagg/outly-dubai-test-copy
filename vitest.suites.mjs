@@ -17,6 +17,7 @@ export const DB_SUITES = [
   "src/server/__tests__/supplier-guard-states.test.ts",
   // Staff Desk (plan 31 §2.18).
   "src/server/__tests__/staff-desk-migration.test.ts",
+  "src/server/payments/__tests__/desk-finish.db.test.ts",
   "src/server/payments/__tests__/desk-saga.db.test.ts",
   "src/server/services/__tests__/staff-booking-engine.db.test.ts",
   "src/server/staffdesk/__tests__/desk-quote.db.test.ts",
@@ -32,6 +33,7 @@ export const DB_SUITES = [
   "src/server/staffdesk/__tests__/desk-commit.db.test.ts",
   "src/server/staffdesk/__tests__/desk-pay-link-commit.db.test.ts",
   "src/server/staffdesk/__tests__/desk-access.db.test.ts",
+  "src/server/staffdesk/__tests__/desk-crm-slow.db.test.ts",
   "src/server/staffdesk/__tests__/desk-switch-way-to-pay.db.test.ts",
   "src/server/staffdesk/__tests__/desk-pilot-alerts.db.test.ts",
   // Migration safety (doc 27 §3): scratch databases next to the guarded one.
