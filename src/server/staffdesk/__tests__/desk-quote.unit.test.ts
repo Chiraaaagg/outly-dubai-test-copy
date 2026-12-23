@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import type { DeskFile } from "@prisma/client";
 import type { Activity } from "@/lib/types";
 import type { Permission } from "../../lib/permissions";
 import { QUOTE_TTL_MS, type SupplierQuoteResult } from "../../quotes/contracts";
@@ -16,6 +15,8 @@ import type { DeskActor, DeskDraft, DeskLimits, DeskLineDraft } from "../contrac
  * The Desk's price check (plan 2.3 step 1, 2.8, 2.9, 2.12, 2.18). The real readiness, line
  * and floor rules; fakes for the supplier, the rate and the database. Synthetic figures only.
  */
+
+type DeskFile = Awaited<ReturnType<DeskQuoteStore["file"]>>;
 
 const NOW = new Date("2026-11-01T08:00:00Z"); // 12:00 in Dubai
 const DATE = "2026-11-05";

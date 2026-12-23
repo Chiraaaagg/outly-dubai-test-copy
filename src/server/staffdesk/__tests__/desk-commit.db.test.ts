@@ -220,7 +220,7 @@ const take = (w: World, fileId: string, quoteId: string, by: DeskStaff = agent, 
 const ordersOf = (fileId: string) =>
   prisma.order.findMany({
     where: { sourceInquiryId: fileId },
-    orderBy: { createdAt: "asc" },
+    orderBy: { placedAt: "asc" },
     include: { items: true, payments: true, paymentSaga: true, staffAuthorisations: true, deskReview: true, verifications: true },
   });
 const auditOf = async (fileId: string) => prisma.auditLog.findMany({ where: { entityType: "desk_file", entityId: fileId }, orderBy: { id: "asc" }, select: { action: true, actorId: true, after: true } });
@@ -345,11 +345,11 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
     });
 
     it.each([
-      ["not_bookable", (w: World) => (w.state.bookable = false)],
-      ["supplier_paused", (w: World) => (w.state.paused = true)],
-      ["queue_busy", (w: World) => (w.state.queue = false)],
-      ["queue_busy", (w: World) => (w.state.limits!.maxDeskUncapturedHolds = 0)],
-      ["over_cost_limit", (w: World) => (w.state.controlCapMinor = NET - 1)],
+      ["not_bookable", (w: World): void => void (w.state.bookable = false)],
+      ["supplier_paused", (w: World): void => void (w.state.paused = true)],
+      ["queue_busy", (w: World): void => void (w.state.queue = false)],
+      ["queue_busy", (w: World): void => void (w.state.limits!.maxDeskUncapturedHolds = 0)],
+      ["over_cost_limit", (w: World): void => void (w.state.controlCapMinor = NET - 1)],
     ] as const)("%s when the outside world says no (%#)", async (code, change) => {
       const w = deskWorld();
       change(w);

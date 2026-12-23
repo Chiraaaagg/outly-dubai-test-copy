@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import type { SupplierBooking } from "@prisma/client";
 import type { PaymentEvidence, StaffAuthorisation, StaffAuthorisationPort } from "../../suppliers/booking-port";
 import { isSagaBookedOrigin } from "../../suppliers/booking-port";
 
@@ -46,7 +45,7 @@ function staffPort(auth: StaffAuthorisation | null, paid: PaymentEvidence | null
   } satisfies StaffAuthorisationPort;
 }
 
-const booking = (commitBasis: string | null) => ({ id: "sb-1", orderId: "order-1", orderItemId: "item-1", commitBasis }) as SupplierBooking;
+const booking = (commitBasis: string | null) => ({ id: "sb-1", orderId: "order-1", orderItemId: "item-1", commitBasis }) as Parameters<typeof reserveBackedBy>[0];
 
 describe("paymentEvidence by commit basis", () => {
   it.each([null, "gateway_evidence"])("basis %s asks the public port only", async (basis) => {
