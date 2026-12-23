@@ -115,6 +115,10 @@ describe("CopyLinkButton markup", () => {
     expect(html).toMatch(/data-slot="copy-button-stack"[^>]*aria-hidden="true"/);
   });
 
+  it("keeps the icon and the label side by side in one row", () => {
+    expect(html).toMatch(/<span class="inline-flex items-center justify-center gap-2"><span data-slot="copy-button-stack"[\s\S]*<\/span><\/span>Share this list<\/span>/);
+  });
+
   it("starts idle: no failure box, not disabled", () => {
     expect(html).not.toContain("copy-link-fallback");
     expect(html).not.toContain("aria-disabled");

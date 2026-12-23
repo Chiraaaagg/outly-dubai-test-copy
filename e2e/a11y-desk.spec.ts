@@ -69,6 +69,22 @@ test.describe("Desk agent", () => {
     await expect(page.getByRole("link", { name: /Zz Test Client/ }).first()).toBeVisible();
   });
 
+  test("activity search marks the first result, and Enter never takes one that cannot be booked", async ({ page }) => {
+    await startBooking(page, "Zz Search Client", "500000143");
+    const search = page.getByRole("combobox", { name: "Search activities" });
+    await search.click();
+    await page.keyboard.type("aquarium");
+    const first = page.getByRole("option").first();
+    // No supplier here, so nothing in this run can be booked.
+    await expect(first).toBeVisible();
+    await expect(first).toHaveAttribute("aria-disabled", "true");
+    await expect(first).toHaveAttribute("data-highlighted", "");
+    await page.keyboard.press("Enter");
+    await expect(search).toHaveValue("aquarium");
+    await expect(search).toHaveAttribute("aria-expanded", "true");
+    await expect(page.locator("main")).toContainText("Still needed: activity");
+  });
+
   test("the sales review is for managers", async ({ page }) => {
     await page.goto("/admin/desk/sales");
     await expect(page.getByRole("button", { name: "Mark reviewed" })).toHaveCount(0);

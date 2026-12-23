@@ -213,18 +213,21 @@ export function CopyLinkButton({
         aria-disabled={done || undefined}
         onClick={() => void onClick()}
       >
-        <span data-slot="copy-button-stack" className="grid place-items-center [grid-template-areas:'stack']" aria-hidden="true">
-          <span className={cn(ICON, done || state === "failed" ? "opacity-0 motion-safe:scale-50" : "opacity-100")}>
-            <Share2 className="h-4 w-4" />
+        {/* `Button` puts its children in one inline span, so the icon and the label need their own row. */}
+        <span className="inline-flex items-center justify-center gap-2">
+          <span data-slot="copy-button-stack" className="grid place-items-center [grid-template-areas:'stack']" aria-hidden="true">
+            <span className={cn(ICON, done || state === "failed" ? "opacity-0 motion-safe:scale-50" : "opacity-100")}>
+              <Share2 className="h-4 w-4" />
+            </span>
+            <span className={cn(ICON, done ? "opacity-100" : "opacity-0 motion-safe:scale-50")}>
+              <Check className="h-4 w-4 text-[var(--color-success)]" />
+            </span>
+            <span className={cn(ICON, state === "failed" ? "opacity-100" : "opacity-0 motion-safe:scale-50")}>
+              <X className="h-4 w-4 text-[var(--color-danger)]" />
+            </span>
           </span>
-          <span className={cn(ICON, done ? "opacity-100" : "opacity-0 motion-safe:scale-50")}>
-            <Check className="h-4 w-4 text-[var(--color-success)]" />
-          </span>
-          <span className={cn(ICON, state === "failed" ? "opacity-100" : "opacity-0 motion-safe:scale-50")}>
-            <X className="h-4 w-4 text-[var(--color-danger)]" />
-          </span>
+          {label}
         </span>
-        {label}
       </Button>
       {/* Mounted for the button's whole life and a sibling of it, so it is a live region that announces changes. */}
       <span role="status" className="sr-only">

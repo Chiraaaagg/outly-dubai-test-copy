@@ -77,7 +77,7 @@ export function AsyncSearch<T>({
   else status = items.length ? found(items) : `Nothing matches "${query}". Try a shorter word.`;
 
   return (
-    <Autocomplete filter={null} openOnInputClick open={open} onOpenChange={setOpen} items={items} itemToStringValue={(item: unknown) => textOf(item as T)} value={text} onValueChange={(v) => setText(v)}>
+    <Autocomplete filter={null} autoHighlight openOnInputClick open={open} onOpenChange={setOpen} items={items} itemToStringValue={(item: unknown) => textOf(item as T)} value={text} onValueChange={(v) => setText(v)}>
       <AutocompleteInput
         aria-label={label}
         placeholder={placeholder}
@@ -85,6 +85,11 @@ export function AsyncSearch<T>({
         onKeyDown={(e) => {
           // Escape closes the list. It never empties the field.
           if (e.key === "Escape" && !open) e.preventBaseUIHandler();
+          // Enter takes the first result. While a search is still running the rows belong to the last one, so it waits.
+          if (e.key === "Enter" && open && enough && answer?.query !== query) {
+            e.preventDefault();
+            e.preventBaseUIHandler();
+          }
         }}
       />
       <AutocompletePopup>
