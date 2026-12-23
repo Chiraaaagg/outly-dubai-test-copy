@@ -442,7 +442,9 @@ export const deskFileService: DeskFileService = {
     if (q.length < 2) return [];
     await limitLookups(actor);
     // The last four digits or a whole number, and a whole address: a masked contact cannot be guessed piece by piece.
-    const digits = q.replace(/\D/g, "").replace(/^0+/, "");
+    // A leading zero belongs to the last four digits, but not to a whole number typed the local way.
+    const typed = q.replace(/\D/g, "");
+    const digits = typed.length === 4 ? typed : typed.replace(/^0+/, "");
     const rows = await prisma.inquiry.findMany({
       where: {
         AND: [
@@ -452,7 +454,7 @@ export const deskFileService: DeskFileService = {
               { reference: { contains: q.toUpperCase() } },
               { leadName: { contains: q, mode: "insensitive" } },
               ...(q.includes("@") ? [{ leadEmail: { equals: q, mode: "insensitive" as const } }] : []),
-              ...(digits.length === 4 || digits.length >= 8 ? [{ leadPhone: { endsWith: digits } }] : []),
+              ...(typed.length === 4 || digits.length >= 8 ? [{ leadPhone: { endsWith: digits } }] : []),
             ],
           },
         ],

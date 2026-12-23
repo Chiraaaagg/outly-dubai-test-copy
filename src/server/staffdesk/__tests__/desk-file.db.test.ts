@@ -168,6 +168,16 @@ describe.skipIf(!dbEnabled)("Desk booking file", () => {
       expect(await found(q.leadPhone.slice(1, 7))).toBe(false);
     });
 
+    it("the last four digits find a client, a leading zero included", async () => {
+      const q = await websiteLead();
+      const leadPhone = `${q.leadPhone.slice(0, -5)}00407`;
+      await prisma.inquiry.update({ where: { id: q.id }, data: { leadPhone } });
+      const found = async (text: string) => (await files.searchLeads(agent.actor, text)).some((l) => l.id === q.id);
+      expect(await found("0407")).toBe(true);
+      expect(await found("00407")).toBe(false);
+      expect(await found(`0${leadPhone.slice(-10)}`)).toBe(true);
+    });
+
     it("a number typed by staff never puts the booking in a customer's account", async () => {
       const { customerRepo } = await import("../../repositories/customer.repo");
       const { inquiryRepo } = await import("../../repositories/inquiry.repo");
