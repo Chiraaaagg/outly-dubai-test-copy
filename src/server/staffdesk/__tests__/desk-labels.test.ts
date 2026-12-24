@@ -181,6 +181,8 @@ describe("Pending is never booked and never free to book again", () => {
 
   it.each(["outcome_unknown", "not_found_unresolved", "manual_review", "cancel_unverified", "cancel_refused"])("attention: %s, whatever the money did", (booking) => {
     for (const saga of ["captured", "confirm_pending", "refund_pending", "released", "refunded", "fulfilled"]) {
+      // A refused cancellation of a confirmed booking is known: the booking stands (see "an open cancellation").
+      if (booking === "cancel_refused" && saga === "fulfilled") continue;
       const { stage, label } = read(paid({ saga, items: [item({ booking })] }));
       expect(stage.phase).toBe("attention");
       expect(label.text).toBe("Outcome unknown");
@@ -295,7 +297,26 @@ describe("an open cancellation (doc 32)", () => {
     expect(text(sale(item({ booking: "manual_review", cancel: waiting() })))).toBe("Outcome unknown");
   });
 
-  it("once it is refused the booking reads as before", () => {
+  it("TravelDesk refused it: the booking stands, a manager decides, and no ticket is offered", () => {
+    for (const cancel of [null, waiting(), waiting({ kind: "asked" })]) {
+      const f = sale(item({ booking: "cancel_refused", confirmedAt: at(-60), cancel }));
+      const { stage, ctx, label } = read(f, { manager: true });
+      expect(stage).toMatchObject({ phase: "attention", twist: "cancel_refused" });
+      expect(label).toEqual({ text: "Cancellation refused, booking stands", tone: "warning", next: "Decide the next step with operations. The ticket can't be opened here, ask operations for it", rank: 0 });
+      expect(read(f).label).toMatchObject({ next: "Call a manager. The ticket can't be opened here, ask operations for it", rank: 1 });
+      expect(ticketWaits(stage, ctx)).toBe(false);
+      expect(isWaiting(stage, f.order)).toBe(true);
+      expect(saleLabel(f.order!, NO_TICKET, NOW).text).toBe("Cancellation refused, booking stands");
+    }
+  });
+
+  it("a refusal proves nothing without the full charge, or beside an unclear item", () => {
+    const refused = item({ booking: "cancel_refused" });
+    expect(text(paid({ saga: "fulfilled", captured: false, items: [refused] }))).toBe("Outcome unknown");
+    expect(text(paid({ saga: "fulfilled", items: [refused, item({ booking: "cancel_unverified" })] }))).toBe("Outcome unknown");
+  });
+
+  it("once our team notes the refusal of a manual one, the booking reads as before", () => {
     expect(text(sale(ready()))).toBe("Ticket ready");
     expect(text(sale(booked()))).toBe("Booked, ticket pending");
   });

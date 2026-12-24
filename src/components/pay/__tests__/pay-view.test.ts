@@ -99,7 +99,7 @@ describe("paying", () => {
 describe("after paying", () => {
   it.each([
     ["paid", "Finishing your booking", "Payment approved : done", "Booking confirmed : in progress", "Ticket ready : not yet"],
-    ["booked", "You're booked", "Booking confirmed : done", "Ticket ready : in progress", "Your ticket is on its way."],
+    ["booked", "You're booked", "Booking confirmed : done", "Ticket ready : in progress", "We'll send your ticket in our WhatsApp chat."],
     ["ticket_ready", "You're booked", "Booking confirmed : done", "Ticket ready : done", "Your ticket is ready."],
   ] as const)("%s says each step in words, with no way to pay again", (state, ...parts) => {
     const html = render(view(state));

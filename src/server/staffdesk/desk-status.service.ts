@@ -698,7 +698,7 @@ function promisedRefund(l: LoadedFile, stage: DeskStage): DeskFileView["promised
 function eventsOf(l: LoadedFile, stage: DeskStage): DeskFileView["steps"] {
   const o = l.facts.order;
   if (!o || BEFORE_PAYMENT.has(stage.phase)) return { paidAt: null, confirmedAt: null, ticketReadyAt: null };
-  const booked = stage.phase === "confirmed" || stage.phase === "ticket_ready" || stage.phase === "cancel_waiting";
+  const booked = stage.phase === "confirmed" || stage.phase === "ticket_ready" || stage.phase === "cancel_waiting" || stage.twist === "cancel_refused";
   const last = (times: (string | null)[]) => times.filter((t): t is string => t !== null).sort().at(-1) ?? null;
   return {
     paidAt: o.captured ? iso(l.order?.paymentSaga?.payment?.capturedAt) : null,

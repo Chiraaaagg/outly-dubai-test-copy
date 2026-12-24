@@ -118,6 +118,7 @@ export type DeskTwist =
   | "cancelling"
   | "cancelled"
   | "cancelled_no_refund"
+  | "cancel_refused"
   | "client_asked"
   | "by_hand"
   | "stopped"
@@ -218,6 +219,12 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
   // The unknown here is the answer to our own cancellation, so it is told as one. Nothing can be booked or paid meanwhile.
   const cancelling = saga === "fulfilled" || saga === "confirm_pending" ? cancelWaiting(o) : null;
   if (cancelling && o.captured) return stage("cancel_waiting", cancelling.manual ? "by_hand" : cancelling.late ? "overdue" : null, cancelling.at);
+
+  // TravelDesk refused to cancel a booking it had confirmed: the booking stands. A read that shows it cancelled wins over the refusal.
+  // Before the saga is fulfilled a refusal is about a hold, and that stays unclear.
+  if (saga === "fulfilled" && o.captured && o.items.some((i) => i.booking === "cancel_refused") && o.items.every((i) => i.booking === "cancel_refused" || i.booking === "confirmed")) {
+    return stage("attention", "cancel_refused");
+  }
 
   // An unclear answer from TravelDesk wins over everything below, even over money that already went back:
   // the file must not read as free to book again while a booking may exist.
@@ -386,6 +393,8 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       return s.twist === "cancelled" ? say("Cancelled, refunded", "neutral", "Done", 9) : say("Not booked, refunded", "neutral", "Offer another time or activity", 5);
     case "attention":
       if (s.twist === "cancelled_no_refund") return say("Cancelled, no refund yet", "warning", "Ask operations about the refund", 1);
+      // Our ticket route serves confirmed bookings only, so the ticket is named here instead of a button.
+      if (s.twist === "cancel_refused") return say("Cancellation refused, booking stands", "warning", `${c.manager ? "Decide the next step with operations" : "Call a manager"}. The ticket can't be opened here, ask operations for it`, c.manager ? 0 : 1);
       if (s.twist === "stopped") return say("Payment stopped", "danger", c.manager ? "Open the booking and check it. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);
       return say("Outcome unknown", "danger", c.manager ? "Check with operations. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);
     case "manual":

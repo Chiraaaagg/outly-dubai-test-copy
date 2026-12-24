@@ -316,6 +316,14 @@ describe("after payment", () => {
     expect(html(viewOf("attention", { bookingHref: "/admin/bookings/OUT-TEST-1" }))).toMatch(/href="\/admin\/bookings\/OUT-TEST-1"[^>]*>Open the booking page/);
   });
 
+  it("a refused cancellation: the booking stands, no second sale, no ticket button, no words that we are still checking", () => {
+    const out = text(viewOf("attention", { label: { text: "Cancellation refused, booking stands", next: "Call a manager. The ticket can't be opened here, ask operations for it" } }));
+    expect(out).toContain("Cancellation refused, booking stands");
+    expect(out).toContain("ask operations for it.");
+    expect(out).toContain("Do not book again and do not take another payment.");
+    expect(out).not.toMatch(/Print ticket|checking your booking|Start another booking/);
+  });
+
   it("manual: points to the form", () => {
     expect(html(viewOf("manual"))).toContain(`href="/admin/inquiries/${viewOf("manual").id}"`);
   });

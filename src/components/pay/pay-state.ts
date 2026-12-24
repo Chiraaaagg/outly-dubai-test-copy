@@ -9,7 +9,7 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
   paying: { title: "Checking your payment", body: "This can take a minute. You don't need to pay again." },
   // True for a card that is approved and for one that is charged: this state covers both.
   paid: { title: "Finishing your booking", body: "Your payment is approved and we're confirming your booking." },
-  booked: { title: "You're booked", body: "Your ticket is on its way. We'll send it in our WhatsApp chat." },
+  booked: { title: "You're booked", body: "We'll send your ticket in our WhatsApp chat." },
   ticket_ready: { title: "You're booked", body: "Your ticket is ready. We'll send it in our WhatsApp chat." },
   cancelling: {
     title: "Your cancellation is in progress",
