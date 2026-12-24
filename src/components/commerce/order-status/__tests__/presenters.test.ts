@@ -186,6 +186,9 @@ describe("ticket list text", () => {
     for (const st of ["awaiting_payment", "payment_processing", "booking_processing"] as const) {
       expect(ticketStatusText({ fulfilment: "not_applicable", documents: [] }, st)).toBe("Your voucher will appear here once the operator confirms.");
     }
+    // The operator may have cancelled already, so an old copy is not to be used either.
+    expect(ticketStatusText({ fulfilment: "not_applicable", documents: [] }, "cancellation_processing")).toBe("We're checking your cancellation with the operator. A voucher downloaded earlier may no longer be valid, so please don't use it.");
+    expect(ticketStatusText({ fulfilment: "not_applicable", documents: [] }, "cancellation_processing", true, "tickets")).toBe("We're checking your cancellation with the operator. Tickets downloaded earlier may no longer be valid, so please don't use them.");
     expect(ticketStatusText({ fulfilment: "not_applicable", documents: [] }, "refunded")).toBe("There is no voucher for this activity.");
   });
 

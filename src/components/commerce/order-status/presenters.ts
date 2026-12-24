@@ -243,7 +243,8 @@ export function ticketStatusText(
     case "not_applicable":
     default:
       if (itemState && BEFORE_CONFIRMATION.includes(itemState)) return `Your ${noun} will appear here once the operator confirms.`;
-      if (itemState && !["confirmed", "paid_confirmed_by_team", "completed", "cancellation_processing"].includes(itemState)) return `There ${word === "tickets" ? "are no tickets" : "is no voucher"} for this activity.`;
+      if (itemState === "cancellation_processing") return `We're checking your cancellation with the operator. ${word === "tickets" ? "Tickets" : "A voucher"} downloaded earlier may no longer be valid, so please don't use ${it}.`;
+      if (itemState && !["confirmed", "paid_confirmed_by_team", "completed"].includes(itemState)) return `There ${word === "tickets" ? "are no tickets" : "is no voucher"} for this activity.`;
       return "There are no ticket files for this activity.";
   }
 }

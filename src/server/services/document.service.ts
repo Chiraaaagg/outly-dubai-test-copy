@@ -28,6 +28,7 @@ import type {
 } from "../documents/contracts";
 import { validatePdf, sha256Of } from "../documents/pdf";
 import { isCompleteTicketSet } from "../documents/ticket-completeness";
+import { cancelMayHaveLanded } from "./manual-cancellation";
 import { getDocumentStore, storageEnvironment } from "../documents/store";
 
 /**
@@ -82,7 +83,8 @@ import { getDocumentStore, storageEnvironment } from "../documents/store";
  *    valid complete code set AND a valid tickets PDF, or with a valid voucher
  *    and no incomplete code set; `attention` when a waiting
  *    row carries attention or a kind failed with nothing valid; otherwise
- *    `ticket_pending`; `not_applicable` without a confirmed booking.
+ *    `ticket_pending`; `not_applicable` without a confirmed booking, and while
+ *    TravelDesk may have cancelled it already (`cancelMayHaveLanded`).
  *
  * Logging: `emitEvent` only (SEC-18). No code, supplier text or storage key
  * ever reaches an event, an audit row or a DTO.
@@ -1118,10 +1120,11 @@ export const documentService = {
    * code) and the fulfilment state (rule in the header comment).
    */
   async listForOrder(orderId: string): Promise<OrderItemTickets[]> {
-    const [items, bookings] = await Promise.all([
+    const [items, confirmed] = await Promise.all([
       prisma.orderItem.findMany({ where: { orderId }, select: { id: true }, orderBy: { id: "asc" } }),
-      prisma.supplierBooking.findMany({ where: { orderId, state: "confirmed", orderItemId: { not: null } }, select: { id: true, orderItemId: true } }),
+      prisma.supplierBooking.findMany({ where: { orderId, state: "confirmed", orderItemId: { not: null } }, select: { id: true, orderItemId: true, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } } }),
     ]);
+    const bookings = confirmed.filter((b) => !b.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility)));
     const docs = bookings.length
       ? await prisma.supplierDocument.findMany({ where: { supplierBookingId: { in: bookings.map((b) => b.id) } }, orderBy: [{ kind: "asc" }, { version: "desc" }] })
       : [];

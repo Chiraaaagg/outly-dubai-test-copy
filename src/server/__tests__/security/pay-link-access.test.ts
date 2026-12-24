@@ -130,7 +130,7 @@ describe.skipIf(!dbEnabled)("payment link routes: privacy and separation from ti
     expect(res.headers.getSetCookie()).toEqual([]);
     const body = await res.json();
     expect(Object.keys(body).sort()).toEqual(["email", "reference", "state", "summary"]);
-    expect(Object.keys(body.summary).sort()).toEqual(["activity", "cancellation", "currency", "guests", "lines", "option", "payBefore", "seller", "strict", "totalMinor", "when"]);
+    expect(Object.keys(body.summary).sort()).toEqual(["activity", "cancellation", "currency", "guests", "lastDay", "lines", "option", "payBefore", "seller", "strict", "totalMinor", "when"]);
     expect(body).toMatchObject({ state: "open", reference: null, email: { checked: false }, summary: { totalMinor: 20_000, currency: "AED" } });
 
     const staff = await prisma.adminUser.findUniqueOrThrow({ where: { id: agent.id } });

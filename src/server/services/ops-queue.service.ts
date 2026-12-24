@@ -15,7 +15,7 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
-import { MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { CANCELLED_AFTER_END_REASON, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -514,7 +514,7 @@ function bookingSource(v: Viewer, where: Prisma.SupplierBookingWhereInput, since
         select: { id: true, state: true, errorCode: true, attentionRequiredAt: true, updatedAt: true, serviceDate: true, order: { select: orderSelect(v) }, orderItem: { select: ITEM_SELECT } },
       });
       return rows.map((b) =>
-        row(v, "supplier_booking", { id: b.id, state: b.state, since: (since === "attentionRequiredAt" ? b.attentionRequiredAt : null) ?? b.updatedAt, detail: b.errorCode, attentionAt: b.attentionRequiredAt, order: b.order, item: b.orderItem, serviceDate: b.serviceDate }),
+        row(v, "supplier_booking", { id: b.id, state: b.state, since: (since === "attentionRequiredAt" ? b.attentionRequiredAt : null) ?? b.updatedAt, detail: b.errorCode === SHORT_REFUND_REASON ? CANCELLATION_REASON_LABEL[SHORT_REFUND_REASON]! : b.errorCode, attentionAt: b.attentionRequiredAt, order: b.order, item: b.orderItem, serviceDate: b.serviceDate }),
       );
     },
   };
@@ -609,6 +609,9 @@ function notificationSource(v: Viewer, where: Prisma.NotificationWhereInput): So
 const CANCELLATION_REASON_LABEL: Record<string, string> = {
   [MANUAL_CANCEL_REASON]: "Ask TravelDesk to cancel it by hand",
   [MANUAL_REFUSED_REASON]: "TravelDesk refused to cancel",
+  [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Check with TravelDesk to start the refund",
+  [REPLACED_REASON]: "Replaced: TravelDesk made the full cancellation, so the request for the full refund goes on instead",
+  [SHORT_REFUND_REASON]: "Refund is lower than the full one. A cancellation with a full refund was sent first. Check if the client is owed the rest",
   [REFUND_OUTSIDE_REASON]: "Money was already refunded at the payment provider",
   cancel_near_deadline: "Cancellation deadline is close",
   cancel_near_start: "Activity starts soon",
@@ -622,11 +625,13 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
 };
 
 /** Codes that ask for something only while the request waits on TravelDesk. The code itself stays on the row for good. */
-const WAITING_REASONS: readonly string[] = [MANUAL_CANCEL_REASON, "cancel_near_deadline", "cancel_near_start"];
+const WAITING_REASONS: readonly string[] = [MANUAL_CANCEL_REASON, CANCELLED_AFTER_END_REASON, "cancel_near_deadline", "cancel_near_start"];
 
 /** The reason staff read beside a cancellation request, or null when there is none, or none that still counts. */
-export function cancellationReason(c: { status: string; reasonCode: string | null }, bookingState: string | undefined): string | null {
+export function cancellationReason(c: { status: string; reasonCode: string | null; eligibility?: unknown }, bookingState: string | undefined): string | null {
   if (!c.reasonCode) return null;
+  const percent = c.reasonCode === SHORT_REFUND_REASON ? readManualLock(c.eligibility)?.percent : null;
+  if (percent) return `Refund of ${percent}% only. A cancellation with a full refund was sent first. Check if the client is owed the other ${100 - percent}%`;
   const waiting = ["requested", "cancelling", "cancel_unverified"].includes(c.status) && bookingState !== "cancelled";
   if (!waiting && WAITING_REASONS.includes(c.reasonCode)) return null;
   return CANCELLATION_REASON_LABEL[c.reasonCode] ?? c.reasonCode;
@@ -921,7 +926,7 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   ]);
 
   const isDesk = items.some((i) => i.fulfilmentOrigin === "staff_desk");
-  const cancellations = requests.map(({ eligibility: _facts, ...c }) => ({ ...c, reason: cancellationReason(c, bookings.find((b) => b.id === c.supplierBookingId)?.state) }));
+  const cancellations = requests.map(({ eligibility, ...c }) => ({ ...c, reason: cancellationReason({ ...c, eligibility }, bookings.find((b) => b.id === c.supplierBookingId)?.state) }));
   const manual = await manualCancellations(order.id, requests, bookings, now);
   const openItemIds = new Set(cancellations.filter((c) => c.closedAt === null).map((c) => c.orderItemId));
   const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, now) : new Map<string, StaffCancellationOffer>();

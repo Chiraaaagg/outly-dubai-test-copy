@@ -521,6 +521,8 @@ function ticketsStepOf(item: StatusItemSnapshot | undefined, state: CustomerOrde
   }
   if (f === "ticket_pending") return step("in_progress", `${Noun} being prepared`);
   if (f === "attention") return step("in_progress", `Our team is getting your ${noun}`);
+  // The operator may have cancelled already: a voucher, if there was one, is not offered any more.
+  if (state === "cancellation_processing") return step("in_progress", "Cancellation being checked");
   if (item?.booking && BOOKING_HELD.includes(item.booking.state)) return step("done", "No voucher needed");
   if (["refunded", "payment_released", "payment_failed", "cancelled", "refund_processing"].includes(state)) return step("not_applicable", "Not needed");
   return step("not_started", "Follows the operator's confirmation");

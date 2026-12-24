@@ -17,7 +17,7 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import { isSagaBookedOrigin, type Tristate } from "../suppliers/booking-port";
 import { capabilityService } from "./capability.service";
 import { itemPayableMinor } from "./order.service";
-import { MANUAL_CANCEL_REASON, MANUAL_REFUSED_REASON, manualLockSnapshot, NOT_MANUAL_SQL, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_WAIT_REASONS, requestRefundMinor, type RefundWaitReason } from "./manual-cancellation";
+import { cancelMayHaveLanded, CANCELLED_AFTER_END_REASON, handedOverSnapshot, lateReadDue, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, manualLockSnapshot, NOT_MANUAL_SQL, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_WAIT_REASONS, REPLACED_REASON, requestRefundMinor, SHORT_REFUND_REASON, withoutLateReads, type RefundWaitReason } from "./manual-cancellation";
 import { bookingAccountId, supplierBookingService, type HandCancelCheck, type HandCancelDeps } from "./supplier-booking.service";
 import { currentRefundStep, partialRefundMinor, readRefundSteps, type RefundStep, type RefundSteps } from "@/lib/refund-steps";
 import type { CancellationIneligibleReason, CancellationRequestStatus, CancellationView } from "@/lib/customer-status";
@@ -88,6 +88,8 @@ import type { CancellationIneligibleReason, CancellationRequestStatus, Cancellat
  * A full cancellation the API could not make (the call failed and TravelDesk
  * still shows the booking confirmed) is never sent again by itself. It becomes
  * a manual request at 100% (`handToStaff`), so it ends the same three ways.
+ * That first cancel may still land later, so TravelDesk is read again a few
+ * times by itself (`lateReadDue`), also after our team ended the request.
  */
 
 type Db = Tx | typeof prisma;
@@ -112,6 +114,8 @@ export const CANCEL_HANDOVER_AFTER_MS = 30_000;
  */
 export const MANUAL_ADVANCE_MAX = 10;
 export const MANUAL_ADVANCE_MS = 15_000;
+/** Requests our team ended whose late read is due (`readEnded`): at most this many a run, inside the same time. */
+export const LATE_ENDED_MAX = 5;
 /** Settings row with the last manual request visited: the next run goes on after it, so each one gets its turn. */
 const MANUAL_CURSOR_KEY = "cancellation.manual_cursor";
 /**
@@ -589,7 +593,7 @@ function staffRequester(row: { requestedVia: string; eligibility: unknown }): st
   return typeof id === "string" && STAFF_ID.test(id) ? id : null;
 }
 
-type DeskFileAction = "desk.cancel_requested" | "desk.cancel_exception_requested" | "desk.refund_opened" | "desk.supplier_cancelled" | "desk.supplier_refused_cancel";
+type DeskFileAction = "desk.cancel_requested" | "desk.cancel_exception_requested" | "desk.refund_opened" | "desk.supplier_cancelled" | "desk.supplier_refused_cancel" | "desk.cancel_handed_to_staff" | "desk.cancelled_after_end";
 
 /**
  * The row on the booking file's history (doc 31 §2.13), next to the one on the
@@ -1116,6 +1120,10 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         // A flag that only said this refund was waiting is over, and so is its code: a mismatch seen from here on is a new one.
         const waited = (REFUND_WAIT_REASONS as readonly (string | null)[]).includes(locked.reason_code);
         await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refund_pending", refundId: result.refundId, updatedAt: now, ...(waited ? { attentionRequiredAt: null, reasonCode: null } : {}) } });
+        // Staff found it cancelled before a late read did: the first, full cancel may be the one that landed.
+        if (lock?.percent && lock.percent < 100 && row.supplierBookingId && (await fullCancelSentBefore(tx, row.supplierBookingId))) {
+          await flagShortRefund(tx, { ...row, supplierBookingId: row.supplierBookingId, eligibility: locked.eligibility }, now);
+        }
         // Staff requests only (doc 31 §2.13): the booking tick opens the refund; `requestedBy` says who asked.
         if (staffId) {
           await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_refund_opened", { type: "cancellation_request", id: row.id }, { fields: ["refundId", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, refundId: result.refundId, requestedBy: staffId } }, tx);
@@ -1237,14 +1245,156 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       const lock = manualLockSnapshot(100, typeof until === "string" ? until : null);
       await tx.cancellationRequest.update({
         where: { id: row.id },
-        data: { status: "requested", eligibility: { ...locked.eligibility, ...lock }, reasonCode: MANUAL_CANCEL_REASON, attentionRequiredAt: now, updatedAt: now },
+        data: { status: "requested", eligibility: { ...locked.eligibility, ...lock, ...handedOverSnapshot(now) }, reasonCode: MANUAL_CANCEL_REASON, attentionRequiredAt: now, updatedAt: now },
       });
       await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_handed_to_staff", { type: "cancellation_request", id: row.id }, { fields: ["attentionRequiredAt", "eligibility", "reasonCode", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, counts: { refundPercent: 100 } }, tx);
+      await auditDeskItem(tx, "desk.cancel_handed_to_staff", row);
       return true;
     }, TX_OPTIONS);
     if (!handed) return null;
     emitEvent("cancellation.stuck", { requestId: row.id, reason: MANUAL_CANCEL_REASON }, "warn");
     return "requested";
+  }
+
+  /** What the system did to a request, on the booking file of a Desk item. */
+  async function auditDeskItem(tx: Tx, action: DeskFileAction, row: { id: string; orderId: string; orderItemId: string }): Promise<void> {
+    const item = await tx.orderItem.findUniqueOrThrow({ where: { id: row.orderItemId }, select: { fulfilmentOrigin: true } });
+    if (isDeskItem(item)) await auditDeskFile(tx, SYSTEM_ACTOR, action, row.orderId, { orderItemId: row.orderItemId, requestId: row.id });
+  }
+
+  /** One late read (`lateReadDue`), kept so that it is not made twice. Null when none is due or TravelDesk cannot be asked now. */
+  async function lateRead(row: { id: string; supplierBookingId: string | null; eligibility: unknown; closedAt: Date | null }, now: Date, read: (engine: HandCancelDeps) => Promise<HandCancelCheck>): Promise<HandCancelCheck | null> {
+    // Most requests never have one: no query for those.
+    if (!row.supplierBookingId || !lateReadDue(row.eligibility, row.closedAt, [], now)) return null;
+    if (!lateReadDue(row.eligibility, row.closedAt, await supplierBookingService.lateCancelReads(row.supplierBookingId), now)) return null;
+    const engine = deps.handCancelDeps();
+    let outcome: HandCancelCheck;
+    try {
+      outcome = engine ? await read({ now: deps.now, ...engine }) : "busy";
+    } catch (error) {
+      // Kept too, so a row that always fails waits its turn and does not use up every run.
+      await supplierBookingService.recordLateCancelRead(row.supplierBookingId, "error", now);
+      throw error;
+    }
+    if (outcome === "busy") return null;
+    await supplierBookingService.recordLateCancelRead(row.supplierBookingId, outcome, now);
+    emitEvent("cancellation.manual_checked", { requestId: row.id, outcome });
+    return outcome;
+  }
+
+  /**
+   * The late reads of the requests our team ended (refused or closed) while the
+   * booking stood. When TravelDesk shows one cancelled, the first cancel landed
+   * after all: our team gets a new request (`openAfterEnd`).
+   */
+  async function readEnded(stop: () => boolean): Promise<void> {
+    const now = deps.now();
+    const rows = await prisma.$queryRaw<{ id: string; order_id: string; order_item_id: string; supplier_booking_id: string; eligibility: unknown; closed_at: Date }[]>`
+      SELECT cr."id", cr."order_id", cr."order_item_id", cr."supplier_booking_id", cr."eligibility", cr."closed_at"
+      FROM "cancellation_requests" cr JOIN "supplier_bookings" b ON b."id" = cr."supplier_booking_id" AND b."state" = 'confirmed'
+      WHERE cr."kind" = 'supported' AND cr."status" = 'refused' AND cr."reason_code" IN (${MANUAL_REFUSED_REASON}, ${MANUAL_CLOSED_REASON})
+        AND (cr."eligibility"->'handedOverAtUtc') IS NOT NULL
+        AND (cr."closed_at" > ${new Date(now.getTime() - 3 * 86_400_000)} OR cr."eligibility"->>'serviceStartUtc' > ${now.toISOString()})
+      ORDER BY cr."closed_at" ASC`;
+    let made = 0;
+    for (const r of rows) {
+      if (made >= LATE_ENDED_MAX || stop()) return;
+      const row = { id: r.id, orderId: r.order_id, orderItemId: r.order_item_id, supplierBookingId: r.supplier_booking_id, eligibility: r.eligibility, closedAt: r.closed_at };
+      try {
+        const outcome = await lateRead(row, now, async (engine) => {
+          const seen = await supplierBookingService.cancelledSinceEnd(row.supplierBookingId, engine);
+          // Before the read is kept: if this fails, the read is made again.
+          if (seen === "cancelled") await openAfterEnd(row, now);
+          return seen;
+        });
+        if (outcome) made++;
+      } catch (error) {
+        made++;
+        emitEvent("cancellation.advance_failed", { requestId: row.id, reason: errorCode(error) }, "error");
+      }
+    }
+  }
+
+  /**
+   * TravelDesk cancelled a booking after our team ended its request. The client
+   * may have been told that it stands, so no refund starts by itself. A closed
+   * request stays closed (the database refuses any change), so a new one is
+   * opened with the same locked percent, flagged: "Check with TravelDesk" marks
+   * the booking and lets the refund go. It has no late reads, or they would do
+   * that for staff.
+   *
+   * An item has one open request at a time, and TravelDesk made the full
+   * cancel. So another open one (a question to our team, a later refund step)
+   * is closed in the same transaction and gives way to the new one. Two stay:
+   * one that waits at 100% as well is only flagged, and one with a refund
+   * already opened, which `openItemRefund` flagged when it pays less.
+   */
+  async function openAfterEnd(row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string }, now: Date): Promise<void> {
+    const told = await prisma.$transaction(async (tx) => {
+      // The request before the booking, the order every other writer takes them in.
+      const [other] = await tx.$queryRaw<{ id: string; kind: string; refund_id: string | null; eligibility: unknown }[]>`
+        SELECT "id", "kind", "refund_id", "eligibility" FROM "cancellation_requests" WHERE "order_item_id" = ${row.orderItemId}::uuid AND "closed_at" IS NULL FOR UPDATE`;
+      if (other?.refund_id) return null;
+      if (other && cancelMayHaveLanded(other.eligibility)) {
+        await tx.cancellationRequest.updateMany({ where: { id: other.id, closedAt: null }, data: { attentionRequiredAt: now, reasonCode: CANCELLED_AFTER_END_REASON, updatedAt: now } });
+        return other.id;
+      }
+      if (!(await lockConfirmed(tx, row.supplierBookingId))) return null;
+      const ended = await tx.cancellationRequest.findUniqueOrThrow({ where: { id: row.id }, select: { requestedVia: true, eligibility: true } });
+      const id = uuidv7();
+      if (other) {
+        await tx.cancellationRequest.update({ where: { id: other.id }, data: { status: other.kind === "exception" ? "exception_closed" : "refused", reasonCode: REPLACED_REASON, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
+        await auditFieldChanges(
+          SYSTEM_ACTOR,
+          "order.cancel_replaced",
+          { type: "cancellation_request", id: other.id },
+          { fields: ["attentionRequiredAt", "closedAt", "reasonCode", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, replacedByRequestId: id }, codes: { reasonCode: REPLACED_REASON } },
+          tx,
+        );
+      }
+      await tx.cancellationRequest.create({
+        data: {
+          id,
+          orderId: row.orderId,
+          orderItemId: row.orderItemId,
+          supplierBookingId: row.supplierBookingId,
+          kind: "supported",
+          status: "requested",
+          requestedVia: ended.requestedVia,
+          eligibility: withoutLateReads(ended.eligibility as Prisma.InputJsonObject),
+          reasonCode: CANCELLED_AFTER_END_REASON,
+          attentionRequiredAt: now,
+        },
+      });
+      await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_opened_after_end", { type: "cancellation_request", id }, { fields: ["status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId, endedRequestId: row.id } }, tx);
+      await auditDeskItem(tx, "desk.cancelled_after_end", { ...row, id });
+      return id;
+    }, TX_OPTIONS);
+    if (told) emitEvent("cancellation.stuck", { requestId: told, reason: CANCELLED_AFTER_END_REASON }, "warn");
+  }
+
+  /**
+   * The request pays a lower percent, but a full cancel of the same booking
+   * had been sent before it and may be the one TravelDesk made. Nothing more
+   * is paid by itself. The request says so, and the flag is on the booking:
+   * the request closes with its refund, and then nobody could clear it there.
+   */
+  async function flagShortRefund(tx: Tx, row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string; eligibility: unknown }, now: Date): Promise<void> {
+    await tx.cancellationRequest.updateMany({ where: { id: row.id, closedAt: null }, data: { reasonCode: SHORT_REFUND_REASON } });
+    await supplierBookingService.flagShortRefund(tx, row.supplierBookingId, now);
+    await auditFieldChanges(
+      SYSTEM_ACTOR,
+      "order.cancel_refund_short",
+      { type: "cancellation_request", id: row.id },
+      { fields: ["reasonCode"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, counts: { refundPercent: readManualLock(row.eligibility)?.percent ?? 0, fullPercent: 100 } },
+      tx,
+    );
+  }
+
+  /** Whether our team ended an earlier request of this booking whose full cancel had been sent to TravelDesk. */
+  async function fullCancelSentBefore(tx: Tx, supplierBookingId: string): Promise<boolean> {
+    const ended = await tx.cancellationRequest.findMany({ where: { supplierBookingId, kind: "supported", status: "refused", reasonCode: { in: [MANUAL_REFUSED_REASON, MANUAL_CLOSED_REASON] } }, select: { eligibility: true } });
+    return ended.some((r) => cancelMayHaveLanded(r.eligibility));
   }
 
   async function step(row: Row, state: string): Promise<CancellationRequestStatus> {
@@ -1264,6 +1414,12 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     if (readManualLock(row.eligibility)) {
       // Doc 32: never sent through the API. It waits for our team while the booking is live; any other state is for a human.
       if (state !== "confirmed") await flag(row, "cancel_needs_review", now, { status: row.status });
+      // One that had an API cancel sent before: found cancelled now, the refund goes ahead as after a staff check.
+      else
+        await lateRead({ ...row, closedAt: null }, now, async (engine) => {
+          const manual = await manualRequest({ orderId: row.orderId, requestId: row.id });
+          return manual ? supplierBookingService.checkCancelledByHand(row.id, engine, (tx) => auditManual(tx, SYSTEM_ACTOR, "order.cancel_supplier_cancelled", manual, ["attentionRequiredAt"])) : "not_open";
+        });
       return row.status as CancellationRequestStatus;
     }
     if (row.status === "requested") {
@@ -1299,7 +1455,8 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * Open manual requests (doc 32) come last, with a budget of their own in
    * rows and time (`manual`), so they never hold up the others. They take
    * turns by id from a stored cursor. Their `updatedAt` cannot give the turns:
-   * a staff approval waiting on the row is void once it changes.
+   * a staff approval waiting on the row is void once it changes. Late reads of
+   * requests our team ended (`readEnded`) use what is left of that time.
    */
   async function advanceOpen(opts: { max?: number; stop?: () => boolean; manual?: { max?: number; ms?: number } } = {}): Promise<{ visited: number; refunded: number; refused: number; failed: number }> {
     const select = { id: true, orderId: true, orderItemId: true, supplierBookingId: true, status: true, refundId: true, attentionRequiredAt: true, reasonCode: true, createdAt: true, updatedAt: true, eligibility: true, requestedVia: true } as const;
@@ -1346,6 +1503,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       const row = await prisma.cancellationRequest.findFirst({ where: { id, status: { in: OPEN_SUPPORTED } }, select });
       if (row) await visit(row);
     }
+    await readEnded(() => Boolean(opts.stop?.()) || performance.now() >= until);
     return summary;
   }
 

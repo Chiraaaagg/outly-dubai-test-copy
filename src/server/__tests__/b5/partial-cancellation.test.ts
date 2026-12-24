@@ -55,6 +55,8 @@ let ops: StaffFixture;
 let svc: typeof import("@/server/services/cancellation.service");
 let engine: typeof import("@/server/services/supplier-booking.service").supplierBookingService;
 let queue: typeof import("@/server/services/ops-queue.service").opsQueueService;
+/** The real list of an order's tickets; the suite puts an empty one in its place. */
+let ticketsOf: typeof import("@/server/services/document.service").documentService.listForOrder;
 
 const as = (role: RoleCode): Actor => ({ type: "admin", id: ops.id, roles: [role], permissions: new Set(ROLE_PERMISSIONS[role]) });
 
@@ -256,6 +258,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
     A = await createCustomer(run, syntheticPhone(run, 95));
     ops = await createStaff(run, "ops", ["ops"]);
     const { documentService } = await import("@/server/services/document.service");
+    ticketsOf = documentService.listForOrder.bind(documentService);
     vi.spyOn(documentService, "listForOrder").mockImplementation(async () => []);
   });
 
@@ -787,7 +790,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       const r = await cancel(o, 100);
       expect(r).toMatchObject({ ok: true, status: "cancelling" });
       const id = (r as { requestId: string }).requestId;
-      await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId! }, data: { status: "done" } });
+      await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId! }, data: { status: "succeeded" } });
       await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "outcome_unknown" } });
       await service().advance((await row(id)) as never);
       expect(await row(id)).toMatchObject({ status: "cancel_unverified", reasonCode: "cancel_outcome_unknown", attentionRequiredAt: expect.any(Date) });
@@ -814,7 +817,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
 
       await service({ now: LATER(120) }).advanceOpen(EVERY);
       await expect(engine.requestCancel(o.bookingId!)).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(await jobs(o)).toEqual([{ status: "done" }]);
+      expect(await jobs(o)).toEqual([{ status: "succeeded" }]);
       const td = travelDesk({ kind: "found", snapshot: await snapshot(o, { status: "CONFIRMED", rawStatus: 2 }) });
       expect(await check(o, id, td.overrides)).toMatchObject({ ok: true, outcome: "still_booked" });
       expect(td.cancelCall).not.toHaveBeenCalled();
@@ -845,7 +848,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         await service({ now: LATER(60) }).advance((await row(id)) as never);
         expect((await row(id)).eligibility, status).not.toHaveProperty("mode");
       }
-      await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId!, kind: "cancel" }, data: { status: "done" } });
+      await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId!, kind: "cancel" }, data: { status: "succeeded" } });
       for (const state of ["outcome_unknown", "cancel_unverified"] as const) {
         await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state } });
         await service({ now: LATER(60) }).advance((await row(id)) as never);
@@ -857,11 +860,254 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       await service().advance((await row(id)) as never);
       expect(await refunds(o)).toMatchObject([{ amountMinor: PAYABLE }]);
     });
+
+    const HOUR = 3_600;
+    const readsOf = (td: ReturnType<typeof travelDesk>, ref: string) => (td.readStatus.mock.calls as unknown as [{ supplierBookingId: string }][]).filter(([r]) => r.supplierBookingId === ref).length;
+    const refOf = async (o: InstantOrder) => (await booking(o)).supplierBookingId!;
+
+    it("the first cancel lands later: read again by itself after an hour, and the refund goes ahead", async () => {
+      const { o, id } = await handedOver("late-open");
+      const td = travelDesk({ kind: "found", snapshot: await snapshot(o) });
+      const at = async (s: number) => service({ ...td.overrides, now: LATER(s) }).advance((await row(id)) as never);
+      await at(50 * 60);
+      expect(td.readStatus).not.toHaveBeenCalled();
+      await at(1.1 * HOUR);
+      expect(td.readStatus).toHaveBeenCalledTimes(1);
+      expect((await booking(o)).state).toBe("cancelled");
+      expect(await prisma.auditLog.findFirstOrThrow({ where: { entityId: id, action: "order.cancel_supplier_cancelled" } })).toMatchObject({ actorType: "system" });
+      await at(1.2 * HOUR);
+      await at(1.3 * HOUR);
+      expect(td.readStatus).toHaveBeenCalledTimes(1);
+      expect(td.cancelCall).not.toHaveBeenCalled();
+      expect(await refunds(o)).toMatchObject([{ amountMinor: PAYABLE, currency: "AED" }]);
+    });
+
+    it("the late reads are few: one at each time, more only while TravelDesk does not answer, and they leave the row alone", async () => {
+      const { o, id } = await handedOver("late-few");
+      const before = await row(id);
+      let answer: ReadOutcome = { kind: "failed", reason: "timeout" };
+      const td = travelDesk(async () => answer);
+      const at = async (h: number) => {
+        await service({ ...td.overrides, now: LATER(h * HOUR) }).advance((await row(id)) as never);
+        return td.readStatus.mock.calls.length;
+      };
+      expect(await at(1.1)).toBe(1);
+      expect(await at(1.2)).toBe(1);
+      answer = { kind: "found", snapshot: await snapshot(o, { status: "CONFIRMED", rawStatus: 2 }) };
+      expect(await at(1.5)).toBe(2);
+      expect(await at(3)).toBe(2);
+      expect(await at(6.1)).toBe(3);
+      expect(await at(24.1)).toBe(4);
+      expect(await at(300)).toBe(4);
+      expect(await row(id)).toEqual(before);
+      // A request made by hand from the start never had a cancel that could land.
+      const partial = await asked("late-partial");
+      await service({ ...td.overrides, now: LATER(1.1 * HOUR) }).advance((await row(partial.id)) as never);
+      expect(td.readStatus).toHaveBeenCalledTimes(4);
+    });
+
+    it("lands after our team ended the request: staff get a new one, and nothing is refunded until they check", async () => {
+      const { o, id } = await handedOver("late-ended");
+      expect(await refuse(o, id)).toEqual(REFUSED);
+      const ended = await row(id);
+      const td = travelDesk({ kind: "found", snapshot: await snapshot(o) });
+      const ref = await refOf(o);
+      const run = (h: number) => service({ ...td.overrides, now: LATER(h * HOUR) }).advanceOpen({ max: 0, manual: { max: 0, ms: 60_000 } });
+      await run(0.5);
+      expect(readsOf(td, ref)).toBe(0);
+      await run(1.1);
+      expect(readsOf(td, ref)).toBe(1);
+      expect(await row(id)).toEqual(ended);
+      const all = await rows(o);
+      expect(all).toHaveLength(2);
+      const next = all.find((r) => r.id !== id)!;
+      expect(next).toMatchObject({ status: "requested", kind: "supported", closedAt: null, reasonCode: "cancelled_after_end", attentionRequiredAt: expect.any(Date), requestedVia: ended.requestedVia });
+      expect(next.eligibility).toMatchObject({ mode: "manual", lockedPercent: 100 });
+      expect(next.eligibility).not.toHaveProperty("handedOverAtUtc");
+      expect(await audits(next.id, "order.cancel_opened_after_end")).toBe(1);
+
+      // Neither read nor refunded by itself, however long it waits.
+      await run(7);
+      await run(25);
+      await service({ ...td.overrides, now: LATER(26 * HOUR) }).advance((await row(next.id)) as never);
+      expect(readsOf(td, ref)).toBe(1);
+      expect((await booking(o)).state).toBe("confirmed");
+      expect(await refunds(o)).toEqual([]);
+      expect(await rows(o)).toHaveLength(2);
+
+      expect(await check(o, next.id, td.overrides)).toEqual({ ok: true, outcome: "cancelled", refundMinor: "45000", currency: "AED" });
+      await service().advance((await row(next.id)) as never);
+      expect(await refunds(o)).toMatchObject([{ amountMinor: PAYABLE }]);
+      expect(td.cancelCall).not.toHaveBeenCalled();
+    });
+
+    /** Our team ended the request, the client asked something new, and TravelDesk now shows the first cancel made. */
+    async function landsWhile(label: string, ask: (o: InstantOrder) => Promise<unknown>) {
+      const { o, id } = await handedOver(label);
+      expect(await refuse(o, id)).toEqual(REFUSED);
+      const asked = (await ask(o)) as { requestId: string };
+      expect(asked).toMatchObject({ ok: true, created: true });
+      const td = travelDesk({ kind: "found", snapshot: await snapshot(o) });
+      const late = () => service({ ...td.overrides, now: LATER(1.1 * HOUR) }).advanceOpen({ max: 0, manual: { max: 0, ms: 60_000 } });
+      return { o, id, openId: asked.requestId, td, late };
+    }
+    const IN_75 = { now: () => new Date("2030-01-12T01:00:00.000Z") };
+
+    it("lands after the end while the client asks our team, or asks at 75%: the full request takes its place, and pays all of it", async () => {
+      const asks = [
+        ["ask-team", "exception", "exception_closed", (o: InstantOrder) => service().request({ orderId: o.id, orderItemId: o.itemId, kind: "exception", via: "customer" })],
+        ["ask-75", "supported", "refused", (o: InstantOrder) => cancel(o, 75, IN_75)],
+      ] as const;
+      for (const [label, kind, status, ask] of asks) {
+        const { o, id, openId, td, late } = await landsWhile(label, ask);
+        await late();
+        expect(await row(openId), label).toMatchObject({ kind, status, reasonCode: "replaced_by_full_cancel", closedAt: expect.any(Date), attentionRequiredAt: null, refundId: null });
+        const next = (await rows(o)).filter((r) => r.closedAt === null);
+        expect(next, label).toMatchObject([{ kind: "supported", status: "requested", reasonCode: "cancelled_after_end", attentionRequiredAt: expect.any(Date) }]);
+        expect(next[0].eligibility).toMatchObject({ mode: "manual", lockedPercent: 100 });
+        const audit = await prisma.auditLog.findFirstOrThrow({ where: { entityId: openId, action: "order.cancel_replaced" } });
+        expect(audit).toMatchObject({ actorType: "system", after: { ids: { orderId: o.id, orderItemId: o.itemId, replacedByRequestId: next[0].id }, codes: { reasonCode: "replaced_by_full_cancel" } } });
+        const detail = (await queue.orderDetail(as("ops"), o.reference))!;
+        expect(detail.cancellations.find((c) => c.id === openId)!.reason).toMatch(/^Replaced:/);
+        expect(detail.items[0].manualCancellation).toMatchObject({ requestId: next[0].id, percent: 100, refundMinor: "45000" });
+        expect(await refunds(o)).toEqual([]);
+
+        // Once: the next run finds nothing left to do.
+        await late();
+        expect(await rows(o), label).toHaveLength(3);
+        expect(await check(o, next[0].id, td.overrides)).toEqual({ ok: true, outcome: "cancelled", refundMinor: "45000", currency: "AED" });
+        await service().advance((await row(next[0].id)) as never);
+        expect(await refunds(o), label).toMatchObject([{ amountMinor: PAYABLE }]);
+        expect((await row(id)).status).toBe("refused");
+        expect(td.cancelCall).not.toHaveBeenCalled();
+      }
+    });
+
+    it("the 75% refund opened before that read: it is not replaced, and staff are told it is short", async () => {
+      const { o, openId, td, late } = await landsWhile("short", (order) => cancel(order, 75, IN_75));
+      expect(await check(o, openId, td.overrides)).toEqual(GOES_AHEAD);
+      await service().advance((await row(openId)) as never);
+      await late();
+      expect(await rows(o)).toHaveLength(2);
+      expect(await refunds(o)).toMatchObject([{ amountMinor: P75 }]);
+      expect(await row(openId)).toMatchObject({ status: "refund_pending", reasonCode: "refund_short_of_full_cancel" });
+      // On the booking, where staff can still clear it once the request has closed with its refund.
+      expect(await booking(o)).toMatchObject({ state: "cancelled", errorCode: "refund_short_of_full_cancel", attentionRequiredAt: expect.any(Date) });
+      expect(await audits(openId, "order.cancel_refund_short")).toBe(1);
+      expect((await queue.orderDetail(as("ops"), o.reference))!.cancellations.find((c) => c.id === openId)!.reason).toBe("Refund of 75% only. A cancellation with a full refund was sent first. Check if the client is owed the other 25%");
+
+      // An ordinary 75% refund, with no full cancel before it, is not flagged.
+      const plain = await asked("not-short");
+      await check(plain.o, plain.id, travelDesk({ kind: "found", snapshot: await snapshot(plain.o) }).overrides);
+      await service().advance((await row(plain.id)) as never);
+      expect(await refunds(plain.o)).toMatchObject([{ amountMinor: P75 }]);
+      expect(await booking(plain.o)).toMatchObject({ attentionRequiredAt: null, errorCode: null });
+    });
+
+    it("the ticket is not offered while TravelDesk may have cancelled it, and is back once it is clear that it stands", async () => {
+      const { ticketAccess } = await import("@/server/services/capability.service");
+      const { uuidv7 } = await import("@/server/lib/ids");
+      const ticketed = async (o: InstantOrder) => {
+        const id = uuidv7();
+        const hex = id.replaceAll("-", "");
+        await prisma.supplierDocument.create({
+          data: { id, supplierBookingId: o.bookingId!, orderId: o.id, orderItemId: o.itemId, kind: "voucher_pdf", version: 1, status: "valid", source: "pdf_download", storageKey: `test/${hex}`, contentType: "application/pdf", byteSize: 10, sha256: hex + hex, customerVisible: true },
+        });
+        return async () => {
+          const [listed] = await ticketsOf(o.id);
+          return { fulfilment: listed.fulfilment, files: listed.documents.length, opens: (await ticketAccess.documentOwner(id))!.customerVisible };
+        };
+      };
+      const OFFERED = { fulfilment: "issued", files: 1, opens: true };
+      const HIDDEN = { fulfilment: "not_applicable", files: 0, opens: false };
+
+      const { o, id } = await handedOver("ticket");
+      const seen = await ticketed(o);
+      expect(await seen()).toEqual(HIDDEN);
+      // Another flag on the same request changes nothing.
+      await prisma.cancellationRequest.update({ where: { id }, data: { reasonCode: "cancel_near_start" } });
+      expect(await seen()).toEqual(HIDDEN);
+      expect(await refuse(o, id)).toEqual(REFUSED);
+      expect(await seen()).toEqual(OFFERED);
+      await service({ ...travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides, now: LATER(1.1 * HOUR) }).advanceOpen({ max: 0, manual: { max: 0, ms: 60_000 } });
+      expect(await seen()).toEqual(HIDDEN);
+
+      // Asked by hand at 75%: nothing was sent, so the booking stands until TravelDesk operations cancel it.
+      const partial = await asked("ticket-75");
+      expect(await (await ticketed(partial.o))()).toEqual(OFFERED);
+    });
+
+    it("five ended requests whose read always fails do not keep a later one waiting", async () => {
+      const failing = new Set<string>();
+      for (let i = 0; i < svc.LATE_ENDED_MAX; i++) {
+        const { o, id } = await handedOver(`starve-${i}`);
+        expect(await refuse(o, id)).toEqual(REFUSED);
+        failing.add(await refOf(o));
+      }
+      const { o, id } = await handedOver("starved");
+      expect(await refuse(o, id)).toEqual(REFUSED);
+      const found: ReadOutcome = { kind: "found", snapshot: await snapshot(o) };
+      const td = travelDesk({ kind: "failed", reason: "timeout" });
+      // An answer the read cannot even look at: it throws, every time.
+      td.readStatus.mockImplementation((async (r: { supplierBookingId: string }) => (failing.has(r.supplierBookingId) ? { kind: "found" } : r.supplierBookingId === found.snapshot.ref ? found : { kind: "failed", reason: "timeout" })) as never);
+      const run = (h: number) => service({ ...td.overrides, now: LATER(h * HOUR) }).advanceOpen({ max: 0, manual: { max: 0, ms: 60_000 } });
+      // Other ended requests of this suite may take a turn as well.
+      for (let n = 0; n < 6; n++) await run(1.1);
+      expect((await rows(o)).filter((r) => r.closedAt === null)).toMatchObject([{ reasonCode: "cancelled_after_end" }]);
+      for (const ref of failing) expect(readsOf(td, ref)).toBe(1);
+      // They come round again: an error is never the last word on a refund.
+      for (let n = 0; n < 6; n++) await run(1.4);
+      for (const ref of failing) expect(readsOf(td, ref)).toBe(2);
+    });
+
+    it("lands after the end while a request already waits at 100%: that one is flagged, never a second open one", async () => {
+      const { o, id } = await handedOver("late-asked-again");
+      expect(await refuse(o, id)).toEqual(REFUSED);
+      // Asked again inside free cancellation, sent, failed and handed over as well.
+      const { uuidv7 } = await import("@/server/lib/ids");
+      const { id: openId } = await prisma.cancellationRequest.create({
+        data: { id: uuidv7(), orderId: o.id, orderItemId: o.itemId, supplierBookingId: o.bookingId, kind: "supported", status: "requested", requestedVia: "customer", eligibility: { mode: "manual", lockedPercent: 100, lockedStepUntilUtc: null } },
+      });
+      await service({ ...travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides, now: LATER(1.1 * HOUR) }).advanceOpen({ max: 0, manual: { max: 0, ms: 60_000 } });
+      expect(await rows(o)).toHaveLength(2);
+      expect(await row(openId)).toMatchObject({ status: "requested", closedAt: null, reasonCode: "cancelled_after_end", attentionRequiredAt: expect.any(Date) });
+      expect(await refunds(o)).toEqual([]);
+    });
+
+    it("TravelDesk accepted the cancel but still shows it booked: after 30 minutes it goes to our team too", async () => {
+      const { o, id } = await failedCancel("not-reflected");
+      const td = travelDesk({ kind: "found", snapshot: await snapshot(o, { status: "CONFIRMED", rawStatus: 2 }) });
+      const reread = async (minutes: number) => {
+        await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancel_unverified", attentionRequiredAt: null, requestSentAt: new Date(Date.now() - minutes * 60_000) } });
+        return engine.runJob("recover", o.bookingId!, { adapter: td.adapter, environment: "test", supplierCode: CODE, mutations: true, holder: `zz-${run}`, mutationTimeoutMs: 1_000, now: () => new Date(), readLimits: readLimits(1_000) });
+      };
+      expect(await reread(10)).toBe("cancel_unverified");
+      expect((await booking(o)).state).toBe("cancel_unverified");
+      // A cancel job a live worker still holds stops the move, and the next read tries again.
+      const job = (lockedForMs: number) => prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId!, kind: "cancel" }, data: { status: "running", lockedBy: "zz-worker", lockedUntil: new Date(Date.now() + lockedForMs) } });
+      await job(60_000);
+      await expect(reread(31)).rejects.toThrow("still running");
+      expect((await booking(o)).state).toBe("cancel_unverified");
+      // One left by a worker that died after sending goes with the move, so it never sends a second cancel.
+      await job(-60_000);
+      expect(await reread(31)).toBe("cancel_not_reflected");
+      expect(await jobs(o)).toEqual([{ status: "cancelled" }]);
+      expect(await booking(o)).toMatchObject({ state: "confirmed", errorCode: "cancel_not_reflected", attentionRequiredAt: expect.any(Date), closedAt: null });
+      await service({ now: LATER(60) }).advance((await row(id)) as never);
+      expect(await row(id)).toMatchObject({ status: "requested", reasonCode: "manual_supplier_cancel" });
+      expect((await row(id)).eligibility).toMatchObject({ mode: "manual", lockedPercent: 100 });
+      expect(td.cancelCall).not.toHaveBeenCalled();
+      expect(await refunds(o)).toEqual([]);
+
+      // Without a client's request nobody could settle it here, so the engine goes on reading as before.
+      await prisma.cancellationRequest.update({ where: { id }, data: { status: "refused", closedAt: new Date() } });
+      expect(await reread(31)).toBe("cancel_unverified");
+    });
   });
 
   describe("the refund and the alerts", () => {
     it("a lock that cannot be read refunds nothing and tells staff", async () => {
-      for (const [i, eligibility] of [{ mode: "manual" }, { mode: "manual", lockedPercent: "75" }, { mode: "manual", lockedPercent: 100 }, { lockedPercent: 75 }].entries()) {
+      for (const [i, eligibility] of [{ mode: "manual" }, { mode: "manual", lockedPercent: "75" }, { mode: "manual", lockedPercent: 101 }, { lockedPercent: 75 }].entries()) {
         const { o, id } = await asked(`bad-lock-${i}`);
         await prisma.cancellationRequest.update({ where: { id }, data: { eligibility } });
         await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides);

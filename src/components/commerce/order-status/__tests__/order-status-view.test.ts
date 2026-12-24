@@ -153,6 +153,7 @@ describe("OrderStatusView: while the operator is asked to cancel", () => {
   it("no voucher to open once the operator may have cancelled", () => {
     const html = page({ items: [cancelling({ tickets: { fulfilment: "not_applicable", documents: [] } })] });
     expect(html).not.toMatch(/Send me a code|stays valid/);
+    expect(html).toContain("We&#x27;re checking your cancellation with the operator.");
   });
 
   it("another booked activity keeps the main button, and the code is offered once", () => {

@@ -83,7 +83,7 @@ import {
   walletSpendable,
   type WalletFigures,
 } from "../suppliers/wallet-funds";
-import { NOT_MANUAL_SQL, readManualLock } from "./manual-cancellation";
+import { NOT_MANUAL_SQL, readManualLock, SHORT_REFUND_REASON } from "./manual-cancellation";
 import { APPROVAL_TTL_MS, canonicalPayload, OPERATION_PERMISSION, privilegedPayloadHash } from "./approval.service";
 
 /**
@@ -287,6 +287,18 @@ export interface EngineDeps {
    */
   afterConfirmed?: (booking: SupplierBooking) => Promise<unknown>;
 }
+
+/**
+ * TravelDesk answered a cancel but still shows the booking confirmed this long
+ * after it was sent: the wait ends and our team takes over (`verifyCancel`).
+ */
+export const CANCEL_NOT_REFLECTED_ENDS_AFTER_MS = 30 * 60_000;
+
+/** A cancel whose outcome was unknown, and a read that shows the booking still live (`doRecover`). */
+const CANCEL_NOT_TAKEN_CODE = "cancel_unknown_not_cancelled";
+
+/** The `operation` of the automatic reads after a cancel that did not show (doc 32, `lateReadDue`). */
+const LATE_CANCEL_READ = "late_cancel_read";
 
 /** What "Check with TravelDesk" reads through (`checkCancelledByHand`). */
 export type HandCancelDeps = Pick<EngineDeps, "adapter" | "environment" | "accountId" | "supplierCode" | "readLimits" | "holder" | "now">;
@@ -656,6 +668,19 @@ async function enqueue(db: Db, kind: string, bookingId: string, runAfter: Date, 
       WHERE supplier_jobs.status <> 'running' OR supplier_jobs.locked_by = ${holder ?? null}`;
 }
 
+/**
+ * A cancel was sent, and the booking goes back to `confirmed`: a job left by a
+ * worker that died after sending would now send it a second time. Dropped in
+ * the transaction that moves the booking. A job a live worker holds stops the
+ * move, and the read that asked for it runs again later.
+ */
+async function dropCancelJob(tx: Tx, bookingId: string): Promise<void> {
+  await tx.$executeRaw`
+    UPDATE supplier_jobs SET status = 'cancelled', locked_by = NULL, locked_until = NULL, updated_at = now()
+    WHERE supplier_booking_id = ${bookingId}::uuid AND kind = 'cancel' AND (status = 'queued' OR (status = 'running' AND locked_until < now()))`;
+  if (await tx.supplierJob.count({ where: { supplierBookingId: bookingId, kind: "cancel", status: "running" } })) throw new Error("Its cancel job is still running");
+}
+
 /** Time a worker run keeps free after an in-run wait for an external poll (doc 29 Batch 6): the read and its writes. */
 const EXTERNAL_POLL_RUN_MARGIN_MS = 30_000;
 
@@ -962,6 +987,11 @@ function isStaffBasis(b: Pick<SupplierBooking, "commitBasis">) {
 }
 
 /** Whether a supplier answer is about our booking, before it may release the order item (SUP-3). */
+/** TravelDesk clearly shows a live, confirmed booking. */
+function clearlyBooked(s: SupplierSnapshot) {
+  return s.status === "CONFIRMED" && s.externalInProgress !== true && !externalFailedSnapshot(s);
+}
+
 function isSameBooking(b: SupplierBooking, s: SupplierSnapshot) {
   if (b.supplierBookingId !== null && s.ref !== b.supplierBookingId) return false;
   return s.bookingReference === null || s.bookingReference === b.clientRef;
@@ -3221,7 +3251,7 @@ export const supplierBookingService = {
     // A cancel whose outcome was unknown and that did not take: the booking is live. No second
     // cancel is sent: an open cancellation request goes to our team (cancellation.service.ts, `handToStaff`).
     if (lastOp?.operation === OPERATION.cancel && found.status !== "CANCELLED" && found.status !== "EXPIRED") {
-      return this.applySupplierState(b, found, deps, "recovered", { errorCode: "cancel_unknown_not_cancelled", errorMessage: "Cancel outcome unknown; the booking is still live" });
+      return this.applySupplierState(b, found, deps, "recovered", { errorCode: CANCEL_NOT_TAKEN_CODE, errorMessage: "Cancel outcome unknown; the booking is still live" });
     }
     return this.applySupplierState(b, found, deps, "recovered");
   },
@@ -3258,7 +3288,15 @@ export const supplierBookingService = {
     return complete ? "searching" : "searching:list_incomplete";
   },
 
-  /** Re-read a cancel until the supplier shows it cancelled (SUP-3, SUP-13). Never resends the cancel. */
+  /**
+   * Re-read a cancel until the supplier shows it cancelled (SUP-3, SUP-13).
+   * Never resends the cancel. For a client's cancellation the wait has an end:
+   * TravelDesk still clearly shows the booking confirmed
+   * `CANCEL_NOT_REFLECTED_ENDS_AFTER_MS` after the send. The booking then goes
+   * back to `confirmed`, as it was, with its flag. The request goes to our team
+   * (cancellation.service.ts, `handToStaff`), and the late reads there still
+   * find a cancel that lands afterwards.
+   */
   async verifyCancel(b: SupplierBooking, deps: Deps) {
     const t = deps.now();
     const r = await deps.adapter.readStatus(refOf(b));
@@ -3267,6 +3305,15 @@ export const supplierBookingService = {
       return this.applySupplierState(b, r.snapshot, deps, "cancel_verified");
     }
     const next = new Date(t.getTime() + rereadBackoffMs(b, t, RECOVERY_DELAY_MS));
+    if (r.kind === "found" && b.confirmedAt && b.requestSentAt && t.getTime() - b.requestSentAt.getTime() >= CANCEL_NOT_REFLECTED_ENDS_AFTER_MS && clearlyBooked(r.snapshot) && isSameBooking(b, r.snapshot) && (await this.cancelRequested(b))) {
+      const back = await transitionWithEvent(
+        b,
+        "confirmed",
+        { ...responseData(r.snapshot), errorCode: "cancel_not_reflected", errorMessage: "Cancel answered; the supplier still shows the booking live", attentionRequiredAt: b.attentionRequiredAt ?? t, nextActionAt: null },
+        { detail: { via: "cancel_verify", reason: "cancel_not_reflected", supplierStatus: r.snapshot.status }, saga: deps.saga, afterWrite: (tx) => dropCancelJob(tx, b.id) },
+      );
+      return back ? "cancel_not_reflected" : "lost_race";
+    }
     if (r.kind === "found") {
       // Still live after the cancel answered: keep the order item, tell a human, keep reading.
       await prisma.supplierBooking.updateMany({
@@ -3306,22 +3353,13 @@ export const supplierBookingService = {
   async checkCancelledByHand(requestId: string, deps: HandCancelDeps, onCancelled?: (tx: Tx) => Promise<void>): Promise<HandCancelCheck> {
     const now = deps.now ?? (() => new Date());
     const code = deps.supplierCode ?? TRAVELDESK_SUPPLIER_CODE;
-    const holder = deps.holder ?? `check-${uuidv7().slice(-8)}`;
     const req = await prisma.cancellationRequest.findUnique({ where: { id: requestId }, select: { status: true, eligibility: true, supplierBookingId: true } });
     const b = req?.supplierBookingId ? await prisma.supplierBooking.findUnique({ where: { id: req.supplierBookingId } }) : null;
     if (!req || !b || !readManualLock(req.eligibility)) return "not_open";
     if (b.state === "cancelled") return "cancelled";
     if (req.status !== "requested" || b.state !== "confirmed" || !b.supplierBookingId || !b.orderId) return "not_open";
-    if (b.environment !== deps.environment || b.accountId !== engineAccount(deps) || b.supplierId !== (await supplierFor(code)).id) return "other_account";
-    if (await mutationInFlight(b.supplierId, b.environment, { accountId: b.accountId, except: holder })) return "busy";
-    if (!(await takeReadToken(code, b.environment, b.accountId, deps.readLimits))) return "busy";
-    const adapter = gated(deps.adapter, readGateFor({ ...b, laneAccountId: b.accountId }, { ...deps, holder }, "enforce", 1));
-    const r = await adapter.readStatus(refOf(b)).catch(() => null);
-    if (r?.kind === "failed" && r.reason === READ_BUDGET_REASON) return "busy";
-    if (!r || r.kind === "failed") return "read_failed";
-    if (r.kind !== "found" || r.snapshot.status === "UNKNOWN" || !isSameBooking(b, r.snapshot)) return "unknown";
-    const s = r.snapshot;
-    if (s.status !== "CANCELLED") return s.status === "CONFIRMED" && s.externalInProgress !== true && !externalFailedSnapshot(s) ? "still_booked" : "not_cancelled";
+    const s = await this.readForHandCancel(b, deps);
+    if (typeof s === "string") return s;
 
     return prisma.$transaction(async (tx): Promise<HandCancelCheck> => {
       const [saga] = await tx.$queryRaw<{ state: string }[]>`SELECT state::text AS state FROM payment_sagas WHERE order_id = ${b.orderId}::uuid FOR SHARE`;
@@ -3346,6 +3384,49 @@ export const supplierBookingService = {
       await onCancelled?.(tx);
       return "cancelled";
     }, TX_OPTIONS);
+  },
+
+  /** The one read behind `checkCancelledByHand` and `cancelledSinceEnd`: what TravelDesk shows when it is cancelled, else why not. Writes nothing. */
+  async readForHandCancel(b: SupplierBooking, deps: HandCancelDeps): Promise<SupplierSnapshot | Exclude<HandCancelCheck, "cancelled" | "payment_open" | "not_open">> {
+    const code = deps.supplierCode ?? TRAVELDESK_SUPPLIER_CODE;
+    const holder = deps.holder ?? `check-${uuidv7().slice(-8)}`;
+    if (b.environment !== deps.environment || b.accountId !== engineAccount(deps) || b.supplierId !== (await supplierFor(code)).id) return "other_account";
+    if (await mutationInFlight(b.supplierId, b.environment, { accountId: b.accountId, except: holder })) return "busy";
+    if (!(await takeReadToken(code, b.environment, b.accountId, deps.readLimits))) return "busy";
+    const adapter = gated(deps.adapter, readGateFor({ ...b, laneAccountId: b.accountId }, { ...deps, holder }, "enforce", 1));
+    const r = await adapter.readStatus(refOf(b)).catch(() => null);
+    if (r?.kind === "failed" && r.reason === READ_BUDGET_REASON) return "busy";
+    if (!r || r.kind === "failed") return "read_failed";
+    if (r.kind !== "found" || r.snapshot.status === "UNKNOWN" || !isSameBooking(b, r.snapshot)) return "unknown";
+    return r.snapshot.status === "CANCELLED" ? r.snapshot : clearlyBooked(r.snapshot) ? "still_booked" : "not_cancelled";
+  },
+
+  /**
+   * One read of a booking whose cancellation request our team has ended. It
+   * changes nothing on the booking: with no open request, a `cancelled` one
+   * would say that no refund is due. The caller opens a new request.
+   */
+  async cancelledSinceEnd(bookingId: string, deps: HandCancelDeps): Promise<HandCancelCheck> {
+    const b = await prisma.supplierBooking.findUnique({ where: { id: bookingId } });
+    if (!b || b.state !== "confirmed" || !b.supplierBookingId) return "not_open";
+    const s = await this.readForHandCancel(b, deps);
+    return typeof s === "string" ? s : "cancelled";
+  },
+
+  /** Tells staff that the refund under way may be too low (cancellation.service.ts, `flagShortRefund`). They clear it like any booking flag. */
+  async flagShortRefund(tx: Tx, bookingId: string, at: Date): Promise<void> {
+    await tx.supplierBooking.updateMany({ where: { id: bookingId }, data: { attentionRequiredAt: at, errorCode: SHORT_REFUND_REASON, errorMessage: "A full cancel was sent before the request that is being refunded" } });
+    await writeEvent(tx, bookingId, "attention", { detail: { reason: SHORT_REFUND_REASON } });
+  },
+
+  /** The automatic late reads of a booking (`lateReadDue`), kept as its events. */
+  async lateCancelReads(bookingId: string): Promise<{ at: Date; outcome: unknown }[]> {
+    const rows = await prisma.supplierBookingEvent.findMany({ where: { supplierBookingId: bookingId, kind: "response", operation: LATE_CANCEL_READ }, select: { at: true, detail: true } });
+    return rows.map((e) => ({ at: e.at, outcome: (e.detail as { outcome?: unknown } | null)?.outcome }));
+  },
+
+  async recordLateCancelRead(bookingId: string, outcome: HandCancelCheck | "error", at: Date): Promise<void> {
+    await prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: bookingId, at, kind: "response", operation: LATE_CANCEL_READ, actor: "system", detail: safeEventDetail({ outcome }) as Prisma.InputJsonValue } });
   },
 
   /** External-confirmation polling (with backoff, SUP-17) and the reservation watchdog. */
@@ -3704,7 +3785,7 @@ export const supplierBookingService = {
     }
     if (to === "awaiting_external") next.push({ kind: "poll", runAfter: new Date(t.getTime() + POLL_INTERVAL_MS) });
     const wallet = { snapshot: s, supplierCode: deps.supplierCode ?? TRAVELDESK_SUPPLIER_CODE, at: t };
-    const transition = { detail: { via, supplierStatus: s.status, rawStatus: s.rawStatus, reason: problem?.errorCode }, next, holder: deps.holder, saga: deps.saga, wallet };
+    const transition = { detail: { via, supplierStatus: s.status, rawStatus: s.rawStatus, reason: problem?.errorCode }, next, holder: deps.holder, saga: deps.saga, wallet, ...(to === "confirmed" && attention?.errorCode === CANCEL_NOT_TAKEN_CODE ? { afterWrite: (tx: Tx) => dropCancelJob(tx, b.id) } : {}) };
     // B4 (TKT-1): codes from the answer that confirms an order-item booking persist in the same transaction.
     const confirming = to === "confirmed" && b.state !== "confirmed" && b.orderItemId !== null;
     const issued = confirming && tickets?.kind === "issued" && tickets.set.count > 0 ? tickets.set : null;

@@ -121,6 +121,7 @@ export type DeskTwist =
   | "cancel_refused"
   | "client_asked"
   | "by_hand"
+  | "checking"
   | "stopped"
   | "overdue"
   | "partial";
@@ -218,7 +219,7 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
 
   // The unknown here is the answer to our own cancellation, so it is told as one. Nothing can be booked or paid meanwhile.
   const cancelling = saga === "fulfilled" || saga === "confirm_pending" ? cancelWaiting(o) : null;
-  if (cancelling && o.captured) return stage("cancel_waiting", cancelling.manual ? "by_hand" : cancelling.late ? "overdue" : null, cancelling.at);
+  if (cancelling && o.captured) return stage("cancel_waiting", cancelling.manual ? (cancelling.percent === 100 ? "checking" : "by_hand") : cancelling.late ? "overdue" : null, cancelling.at);
 
   // TravelDesk refused to cancel a booking it had confirmed: the booking stands. A read that shows it cancelled wins over the refusal.
   // Before the saga is fulfilled a refusal is about a hold, and that stays unclear.
@@ -376,6 +377,8 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
     case "ticket_ready":
       return s.twist === "client_asked" ? CLIENT_ASKED : ticketLabel(s, c);
     case "cancel_waiting":
+      // A full cancellation that was sent and did not show: TravelDesk may have made it, so the ticket is not offered.
+      if (s.twist === "checking") return say("Cancellation being checked", "info", "Do not use the ticket. Operations checks with TravelDesk if it is cancelled", 3);
       if (s.twist === "by_hand") return say("Cancellation waiting", "info", "Operations asks TravelDesk to cancel it. Wait for the answer", 3);
       return s.twist === "overdue" ? say("Cancellation waiting", "warning", "TravelDesk has not answered. Call operations", 1) : say("Cancellation waiting", "info", "TravelDesk answers next. Wait", 3);
     case "not_booked_released":
@@ -503,6 +506,8 @@ const HISTORY: Record<string, string> = {
   // The money is on its way, not back yet.
   "desk.supplier_cancelled": "TravelDesk cancelled the booking",
   "desk.supplier_refused_cancel": "TravelDesk refused the cancellation",
+  "desk.cancel_handed_to_staff": "TravelDesk did not cancel it online. Our team asks them to cancel it by hand",
+  "desk.cancelled_after_end": "TravelDesk cancelled it after the request was ended. A manager has to start the refund",
   "desk.refund_opened": "Refund started",
   "desk.lead_won": "Lead marked as won",
   "desk.delivery_chosen": "Changed how the ticket is given",

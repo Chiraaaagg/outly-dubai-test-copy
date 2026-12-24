@@ -246,6 +246,8 @@ describe("projectCustomerStatus: one honest state per saga state", () => {
     const asked = projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, partial } } }), NOW);
     expect(asked.state).toBe("cancellation_processing");
     expect(asked.items[0].cancellation).toMatchObject({ kind: "requested", status: "requested", partial });
+    // No ticket is offered once the operator may have cancelled, and the step does not say that none was needed.
+    expect(projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, tickets: { fulfilment: "not_applicable", documents: [] }, request: { ...request, partial: null } } }), NOW).steps.tickets).toEqual({ status: "in_progress", label: "Cancellation being checked", at: null });
     // A full one carries no such field.
     expect(projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, partial: null } } }), NOW).items[0].cancellation).not.toHaveProperty("partial");
   });

@@ -1450,6 +1450,24 @@ describe.skipIf(!enabled)("supplierBookingService (local DB, fake TravelDesk)", 
     expect(td.calls).toContain("list");
   });
 
+  it("a worker lost after it sent a cancel that did not take: the booking is confirmed again and its cancel job is dropped, never sent twice (doc 32)", async () => {
+    const td = new FakeTravelDesk(now);
+    const b = await create(intent());
+    await drain(td, 0);
+    expect((await booking(b.id)).state).toBe("confirmed");
+    await svc.requestCancel(b.id, { now });
+    await prisma.supplierBooking.update({ where: { id: b.id }, data: { state: "cancelling", requestSentAt: new Date(clock) } });
+    await prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: b.id, kind: "request_sent", operation: "bookings.cancel", actor: "system" } });
+    const cancelJob = { supplierBookingId: b.id, kind: "cancel" };
+    await prisma.supplierJob.updateMany({ where: cancelJob, data: { status: "running", lockedBy: "dead-worker", lockedUntil: new Date(Date.now() - 1_000) } });
+    td.calls = [];
+    clock += 62_000;
+    await drain(td);
+    expect(await booking(b.id)).toMatchObject({ state: "confirmed", errorCode: "cancel_unknown_not_cancelled" });
+    expect(td.calls).not.toContain("cancel");
+    expect(await prisma.supplierJob.findMany({ where: cancelJob, select: { status: true, lockedBy: true } })).toEqual([{ status: "cancelled", lockedBy: null }]);
+  });
+
   it("the sweep leaves a sending booking alone while a mutation lease on its account is live (SUP-11)", async () => {
     const td = new FakeTravelDesk(now);
     const b = await create(intent());

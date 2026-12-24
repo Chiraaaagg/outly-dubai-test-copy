@@ -276,6 +276,8 @@ describe("an open cancellation (doc 32)", () => {
   it("is told as one instead of the ticket, and says who acts next", () => {
     const label = (cancel: DeskCancelFacts) => read(sale({ ...ready(-20), cancel }), { manager: true }).label;
     expect(label(waiting({ manual: true, percent: 75 }))).toMatchObject({ text: "Cancellation waiting", next: "Operations asks TravelDesk to cancel it. Wait for the answer" });
+    // A full one that was sent and did not show: it may be cancelled already.
+    expect(label(waiting({ manual: true, percent: 100 }))).toMatchObject({ text: "Cancellation being checked", next: "Do not use the ticket. Operations checks with TravelDesk if it is cancelled" });
     expect(label(waiting())).toMatchObject({ text: "Cancellation waiting", next: "TravelDesk answers next. Wait" });
     expect(label(waiting({ late: true }))).toMatchObject({ tone: "warning", next: "TravelDesk has not answered. Call operations" });
   });
@@ -362,6 +364,8 @@ describe("words and pace", () => {
     expect(historyText("desk.cancel_requested", { orderId: "o1" })).toBe("Cancellation requested");
     expect(historyText("desk.cancel_exception_requested", { orderId: "o1" })).toBe("Cancellation requested outside the free period");
     expect(historyText("desk.refund_opened", { orderId: "o1" })).toBe("Refund started");
+    expect(historyText("desk.cancel_handed_to_staff", { orderId: "o1" })).toBe("TravelDesk did not cancel it online. Our team asks them to cancel it by hand");
+    expect(historyText("desk.cancelled_after_end", { orderId: "o1" })).toBe("TravelDesk cancelled it after the request was ended. A manager has to start the refund");
     expect(historyText("desk.something_new", null)).toBe("Something new");
   });
 

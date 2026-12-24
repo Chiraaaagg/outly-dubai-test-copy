@@ -69,7 +69,7 @@ export default async function VoucherPage({ params }: { params: Promise<{ refere
                   {formatDateLong(item.serviceDate)}
                   {item.timeslot ? ` · ${item.timeslot}` : ""} · {item.paxLabel}
                 </p>
-                <TicketList tickets={item.tickets} headingId={headingId} className="mt-3" />
+                <TicketList tickets={item.tickets} itemState={item.state} headingId={headingId} className="mt-3" />
               </Card>
             );
           })}

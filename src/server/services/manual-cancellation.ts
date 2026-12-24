@@ -42,6 +42,14 @@ export const REFUND_MISMATCH_REASON = "refund_provider_mismatch" satisfies Refun
 /** The provider holds two refunds with our reference, or one with another amount. Only a person can tell what happened. */
 export const REFUND_REFERENCE_REASON = "refund_reference_mismatch";
 
+/** Our team had ended a request, and TravelDesk shows the booking cancelled after all: a new one is open for them. */
+export const CANCELLED_AFTER_END_REASON = "cancelled_after_end";
+
+/** Another open request of the item that gave way to that new one: TravelDesk made the full cancel, so the full refund is due. */
+export const REPLACED_REASON = "replaced_by_full_cancel";
+/** A request that paid its lower percent, while a full cancel of the same booking had been sent before it. A person decides on the rest. */
+export const SHORT_REFUND_REASON = "refund_short_of_full_cancel";
+
 /** The snapshot keys of a request TravelDesk operations must make by hand. No amounts. */
 export function manualLockSnapshot(percent: number, stepUntilUtc: string | null) {
   return { mode: "manual", lockedPercent: percent, lockedStepUntilUtc: stepUntilUtc };
@@ -58,6 +66,14 @@ export function readManualLock(eligibility: unknown): ManualLock | null {
   };
 }
 
+/**
+ * Whether an open request says that TravelDesk may have cancelled the booking
+ * already, although it still reads `confirmed` here. A refund step is always
+ * below 100%, so a manual request at 100% is one whose API cancel was sent
+ * before (`handToStaff`, `openAfterEnd`). Its ticket is not offered meanwhile.
+ */
+export const cancelMayHaveLanded = (eligibility: unknown): boolean => readManualLock(eligibility)?.percent === 100;
+
 /** `readManualLock(...) === null` in SQL, for `cancellation_requests cr`: a JSON null still counts as a key. */
 export const NOT_MANUAL_SQL = Prisma.sql`(cr.eligibility->'mode') IS NULL AND (cr.eligibility->'lockedPercent') IS NULL AND (cr.eligibility->'lockedStepUntilUtc') IS NULL`;
 
@@ -72,4 +88,45 @@ export function requestRefundMinor(eligibility: unknown, payableMinor: bigint | 
   if (lock.percent === null) return null;
   const amount = partialRefundMinor(payableMinor, lock.percent);
   return amount > 0n ? amount : null;
+}
+
+/**
+ * Late cancels. A request handed to our team at 100% had an API cancel sent
+ * that did not show at TravelDesk. It may still land later, with nobody
+ * looking. So TravelDesk is read again by itself, a few times: this long after
+ * the hand-over, again this long after our team ended the request, and once
+ * this long before the start.
+ */
+export const LATE_READ_AFTER_MS = [1, 6, 24].map((h) => h * 3_600_000);
+export const LATE_READ_BEFORE_START_MS = 3 * 3_600_000;
+/** A read that settled nothing (no answer, or the payment was not at rest yet) is tried again this often, for this long. Then the next time above comes. */
+export const LATE_READ_RETRY_MS = 15 * 60_000;
+export const LATE_READ_RETRY_FOR_MS = 2 * 3_600_000;
+const LATE_READ_UNSETTLED: readonly unknown[] = ["read_failed", "payment_open", "error"];
+
+/** The snapshot key that says when a request was handed over, and so that these reads are due. */
+export const handedOverSnapshot = (at: Date) => ({ handedOverAtUtc: at.toISOString() });
+
+/** The snapshot for the new request of a late cancel: TravelDesk's answer is known, and the refund is for our team to start. */
+export function withoutLateReads<T extends object>(eligibility: T): Omit<T, "handedOverAtUtc"> {
+  const { handedOverAtUtc: _, ...rest } = eligibility as T & { handedOverAtUtc?: unknown };
+  return rest;
+}
+
+/** Whether such a read is due now. `reads`: the ones made so far, none after one that found it cancelled. */
+export function lateReadDue(eligibility: unknown, closedAt: Date | null, reads: readonly { at: Date; outcome: unknown }[], now: Date): boolean {
+  const e = (typeof eligibility === "object" && eligibility !== null ? eligibility : {}) as { handedOverAtUtc?: unknown; serviceStartUtc?: unknown };
+  const ms = (v: unknown) => (typeof v === "string" ? Date.parse(v) : Number.NaN);
+  const handed = ms(e.handedOverAtUtc);
+  if (!Number.isFinite(handed) || reads.some((r) => r.outcome === "cancelled")) return false;
+  const from = Math.max(handed, closedAt?.getTime() ?? 0);
+  const passed = [...LATE_READ_AFTER_MS.map((d) => from + d), ms(e.serviceStartUtc) - LATE_READ_BEFORE_START_MS].filter((t) => t > from && t <= now.getTime());
+  if (!passed.length) return false;
+  const due = Math.max(...passed);
+  const since = reads.filter((r) => r.at.getTime() >= due);
+  if (!since.length) return true;
+  if (since.some((r) => !LATE_READ_UNSETTLED.includes(r.outcome))) return false;
+  const last = since.reduce((a, b) => (b.at > a.at ? b : a));
+  // An error of our own proves nothing and may hide a due refund: that one is tried again for as long as the request is looked at.
+  return now.getTime() - last.at.getTime() >= LATE_READ_RETRY_MS && (last.outcome === "error" || now.getTime() - due < LATE_READ_RETRY_FOR_MS);
 }

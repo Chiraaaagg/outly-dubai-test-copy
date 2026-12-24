@@ -150,6 +150,15 @@ describe.skipIf(!dbEnabled)("Desk orders in the existing readers", () => {
       expect(opened.after).toMatchObject({ ids: { orderId: o.id, refundId: pending.refundId, requestedBy: ops.id } });
     });
 
+    it("the booking file says when a cancel that failed online went to our team", async () => {
+      const { o, fileId } = await deskOnFile("handed");
+      await cancel(o, as(ops, "ops"));
+      const [row] = await requests(o);
+      await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId! }, data: { status: "succeeded" } });
+      await cancellation.createCancellationService({ now: () => new Date(Date.now() + 60_000) }).advance((await prisma.cancellationRequest.findUniqueOrThrow({ where: { id: row.id } })) as never);
+      expect((await history(fileId))[1]).toEqual({ action: "desk.cancel_handed_to_staff", actorType: "system", actorId: null, after: { orderId: o.id, orderItemId: o.itemId, requestId: row.id } });
+    });
+
     it("the booking file's history has the request and the refund, with ids and codes only", async () => {
       const { o, fileId } = await deskOnFile("history");
       const actor = as(ops, "ops");
