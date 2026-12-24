@@ -1,4 +1,5 @@
 import "server-only";
+import { customerTimeslot } from "@/lib/timeslot";
 import type { NextRequest } from "next/server";
 import { prisma } from "../lib/db";
 import type { DocumentSummary, TicketFulfilment } from "../documents/contracts";
@@ -61,16 +62,7 @@ import { maskEmail as maskEmailShared } from "@/lib/mask-email";
 type Currency = "INR" | "AED";
 
 
-/**
- * The time a customer sees. An instant item stores the supplier slot
- * reference (`<timeSlotId>@HH:mm`, traveldesk.quote.ts `slotRefOf`); only its
- * time is shown. Any other stored text (an agent's "21:00 sailing") is shown
- * as it is.
- */
-export function customerTimeslot(timeslot: string | null): string | null {
-  if (!timeslot) return null;
-  return /^\d{1,9}@(\d{2}:\d{2})$/.exec(timeslot)?.[1] ?? timeslot;
-}
+export { customerTimeslot };
 
 /* ---------------------------------------------------------------------------
  * Snapshot: everything the projection reads, already loaded

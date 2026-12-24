@@ -8,6 +8,7 @@ import { CloseDeskOrder } from "@/app/admin/_components/desk/home/close-order";
 import { deskOrderCanClose, showsDesk } from "@/app/admin/_components/desk/home/desk-file-link";
 import { ButtonLink } from "@/components/ui/button";
 import { Alert } from "@/components/ui/primitives";
+import { customerTimeslot } from "@/lib/timeslot";
 import { hasPermission } from "@/server/lib/actor";
 import {
   CLEAR_REASON_LABELS,
@@ -212,7 +213,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
               </h2>
               <p className="mb-4 text-sm text-ink-600">
                 {fmtDate(item.serviceDate.slice(0, 10))}
-                {item.timeslot ? ` · ${item.timeslot}` : ""} · {item.status} · {order.desk ? item.originLabel : item.fulfilmentOrigin.replace(/_/g, " ")} · charged {money(item.chargedAmountMinor, item.chargedCurrency)}
+                {item.timeslot ? ` · ${customerTimeslot(item.timeslot)}` : ""} · {item.status} · {order.desk ? item.originLabel : item.fulfilmentOrigin.replace(/_/g, " ")} · charged {money(item.chargedAmountMinor, item.chargedCurrency)}
                 {"netCostAed" in item ? ` · net cost ${money(item.netCostAed as string, "AED")}` : ""}
               </p>
 
@@ -222,7 +223,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     orderId={order.id}
                     orderItemId={item.id}
                     reference={order.reference}
-                    booking={`${item.titleSnapshot}, ${fmtDate(item.serviceDate.slice(0, 10))}${item.timeslot ? `, ${item.timeslot}` : ""}`}
+                    booking={`${item.titleSnapshot}, ${fmtDate(item.serviceDate.slice(0, 10))}${item.timeslot ? `, ${customerTimeslot(item.timeslot)}` : ""}`}
                     offer={item.staffCancellation}
                   />
                 )}

@@ -1,4 +1,5 @@
 import "server-only";
+import { customerTimeslot } from "@/lib/timeslot";
 import type { Prisma } from "@prisma/client";
 import { prisma, type Tx } from "../lib/db";
 import { uuidv7 } from "../lib/ids";
@@ -138,7 +139,7 @@ function toOrderView(o: OrderRow): OrderCustomerView {
       title: i.titleSnapshot,
       image: i.imageSnapshot ?? undefined,
       date: dateKey(i.serviceDate),
-      time: i.timeslot ?? undefined,
+      time: customerTimeslot(i.timeslot) ?? undefined,
       pax: (i.pax as unknown as PaxCount | null) ?? undefined,
       total: minorToMoney(i.totalInr, i.totalAed),
       status: i.status,
