@@ -23,7 +23,7 @@ import {
   type OrderOpsDetail,
   type QueueSource,
 } from "@/server/services/ops-queue.service";
-import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseRefundFailedForm, DeliberateReadForm, ManualCancelPanel, RefetchForm, StaffCancelForm } from "./booking-actions";
+import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseManualRequestForm, CloseRefundFailedForm, DeliberateReadForm, ManualCancelPanel, RefetchForm, StaffCancelForm } from "./booking-actions";
 
 /**
  * /admin/bookings/[reference] — one order's instant booking, item by item
@@ -46,6 +46,13 @@ import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseRef
  * what was promised and, for staff who may cancel, how to finish it.
  */
 export const dynamic = "force-dynamic";
+
+const RESOLUTION_LABELS: Record<string, string> = {
+  clear_attention: "Clear attention flag",
+  close_exception: "Close exception request",
+  close_refund_failed: "Close as refunded at the provider",
+  close_manual_request: "Close cancellation request without a refund",
+};
 
 const REFETCH_LABELS: Record<(typeof REFETCH_REASONS)[number], string> = {
   customer_reported: "Customer reported a problem",
@@ -191,7 +198,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
             {detail.pendingResolutions.map((p) => (
               <li key={p.id} className="space-y-1 border-t border-ink-200 pt-3 first:border-t-0 first:pt-0">
                 <p className="text-sm text-ink-800">
-                  <strong>{p.action === "close_exception" ? "Close exception request" : "Clear attention flag"}</strong> on {p.target?.replace(/_/g, " ")} ·{" "}
+                  <strong>{(p.action && RESOLUTION_LABELS[p.action]) ?? "Unknown request"}</strong> on {p.target?.replace(/_/g, " ")} ·{" "}
                   <span className="font-mono text-2xs">{p.code}</span> · asked by {p.requesterName} at {fmtDateTime(p.requestedAt)}, expires {fmtDateTime(p.expiresAt)}
                 </p>
                 {canResolve && p.requestedBy !== actor.id ? <ApproveResolutionForm approvalId={p.id} reference={order.reference} /> : <p className="text-2xs text-ink-500">Another administrator must approve this.</p>}
@@ -308,6 +315,9 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                           )}
                           {canResolve && c.kind === "supported" && c.status === "refund_failed" && !c.closedAt && (
                             <CloseRefundFailedForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} />
+                          )}
+                          {canResolve && item.manualCancellation?.requestId === c.id && !item.manualCancellation.supplierCancelled && (
+                            <CloseManualRequestForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} />
                           )}
                           {c.attentionRequiredAt && !c.closedAt && clear("cancellation_request", c.id)}
                         </li>

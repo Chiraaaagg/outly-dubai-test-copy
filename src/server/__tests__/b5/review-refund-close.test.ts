@@ -4,6 +4,8 @@ import type { Actor } from "../../lib/actor";
 import { resetEnvCache } from "@/server/lib/env";
 import { uuidv7 } from "../../lib/ids";
 import { ROLE_PERMISSIONS } from "../../lib/permissions";
+import type { ManualCheckOutcome } from "@/server/services/cancellation.service";
+import type { ResolutionReads } from "@/server/services/ops-queue.service";
 import { assertDisposableDb, cleanupPeople, createCustomer, createStaff, dbEnabled, runId, syntheticPhone, type CustomerFixture, type StaffFixture } from "../helpers/fixtures";
 import { cleanupBusinessRows, db, forbidNetwork, publishedProduct } from "../security/_mercury-fixtures";
 import { cleanupCustomerRows, instantOrder, setupCustomerFixtures, type CustomerFixtures, type InstantOrder } from "./customer-fixtures";
@@ -19,6 +21,11 @@ import { cleanupCustomerRows, instantOrder, setupCustomerFixtures, type Customer
  *    `refund_failed`.
  *  - R-B5-17: a flag staff cleared is not raised again by the tick for the
  *    same reason; a new reason raises it.
+ *  - Doc 32: the privileged `close_manual_request` resolution, for a hand
+ *    cancellation TravelDesk never answers clearly. Same evidence, code and
+ *    second person; it refunds nothing. TravelDesk is read when it is
+ *    applied, and only an unclear answer lets it go on. A manual refund whose
+ *    payment cannot be matched at the provider closes on the evidence.
  *  - R-B5-18: the `refund_failed` recheck reads only rows whose refund changed
  *    since the request was last written.
  *
@@ -127,7 +134,7 @@ describe.skipIf(!dbEnabled)("B5 review fixes: refund_failed close, staff clears,
     A = await createCustomer(run, syntheticPhone(run, 71));
     const { encryptSecret, generateTotpSecret } = await import("@/server/lib/crypto");
     // One admin per concern: a step-up is limited to 8 per user per 10 minutes (approval.service.ts), shared with login.
-    for (const label of ["a", "b", "c"]) {
+    for (const label of ["a", "b", "c", "d", "e", "f", "g", "h", "i"]) {
       staff[label] = await createStaff(run, `rc-${label}`, ["admin"]);
       const secret = generateTotpSecret();
       secrets.set(label, secret);
@@ -303,6 +310,160 @@ describe.skipIf(!dbEnabled)("B5 review fixes: refund_failed close, staff clears,
       await expect(ops.approveResolution(admin("b"), (r as { approvalId: string }).approvalId, code("b", t), { now: t })).rejects.toMatchObject({ code: "CONFLICT" });
       expect(await prisma.cancellationRequest.findUniqueOrThrow({ where: { id } })).toMatchObject({ status: "refund_failed", closedAt: null });
       expect(await audits("booking.privileged_resolution.applied", id)).toEqual([]);
+    });
+  });
+
+  /* ---------------------------------------------------------------- doc 32 */
+
+  describe("doc 32: close_manual_request", () => {
+    const LOCK = { mode: "manual", lockedPercent: 75, lockedStepUntilUtc: "2030-01-12T06:00:00.000Z" };
+    async function waiting(label: string, over: Record<string, unknown> = {}) {
+      const o = await instantOrder(prisma, run, fx, { label, owner: { kind: "customer", customerId: A.id }, sagaState: "fulfilled", capturedMinor: PAYABLE, bookingState: "confirmed", issuesTicketsAtConfirm: "no" });
+      const id = uuidv7();
+      await prisma.cancellationRequest.create({
+        data: { id, orderId: o.id, orderItemId: o.itemId, supplierBookingId: o.bookingId, kind: "supported", status: "requested", requestedVia: "customer", reasonCode: "manual_supplier_cancel", attentionRequiredAt: new Date(), eligibility: LOCK, ...over },
+      });
+      return { o, id };
+    }
+    async function closeManual(label: string, targetId: string, environment: "test" | "production" = "test") {
+      const at = tick();
+      return ops.requestResolution(admin(label), closeInput(targetId, { action: "close_manual_request", outcome: "no_clear_answer" }), { environment, totpCode: code(label, at), now: at });
+    }
+    const request = (id: string) => prisma.cancellationRequest.findUniqueOrThrow({ where: { id } });
+
+    it("ends the request refused, leaves the booking and the money, and is audited without the evidence text", async () => {
+      const { o, id } = await waiting("cm-close");
+      const r = await closeManual("d", id);
+      expect(r.status).toBe("applied");
+      expect(await request(id)).toMatchObject({ status: "refused", reasonCode: "manual_closed_by_staff", closedAt: expect.any(Date), attentionRequiredAt: null, refundId: null });
+      expect((await prisma.supplierBooking.findUniqueOrThrow({ where: { id: o.bookingId! } })).state).toBe("confirmed");
+      const [applied] = await audits("booking.privileged_resolution.applied", id);
+      expect(applied).toMatchObject({ actorId: staff.d.id, after: { codes: { action: "close_manual_request", outcome: "no_clear_answer" }, hashes: { evidenceHash: expect.stringMatching(/^[0-9a-f]{64}$/) } } });
+      expect(JSON.stringify(applied.after)).not.toContain(EVIDENCE);
+      await svc.createCancellationService().advanceOpen({ max: 500, manual: { max: 500, ms: 60_000 } });
+      expect(await prisma.refund.count({ where: { orderItemId: o.itemId } })).toBe(0);
+      expect(await closeManual("d", id)).toEqual({ status: "refused", reason: "not_open_manual_request" });
+    });
+
+    it("refused once the booking is cancelled (its refund is due), and for any request that is not a waiting manual one", async () => {
+      const cancelled = await waiting("cm-cancelled");
+      await prisma.supplierBooking.update({ where: { id: cancelled.o.bookingId! }, data: { state: "cancelled", cancelledAt: new Date() } });
+      const api = await waiting("cm-api", { eligibility: {}, reasonCode: null });
+      const failed = await waiting("cm-failed", { status: "refund_failed", reasonCode: "refund_lock_unreadable" });
+      for (const { id } of [cancelled, api, failed]) {
+        const before = await request(id);
+        expect(await closeManual("d", id)).toEqual({ status: "refused", reason: "not_open_manual_request" });
+        expect(await reasons(id)).toEqual(["not_open_manual_request"]);
+        expect(await request(id)).toEqual(before);
+      }
+    });
+
+    it("needs the permission, evidence and a fresh code", async () => {
+      const { id } = await waiting("cm-who");
+      const at = tick();
+      const input = closeInput(id, { action: "close_manual_request", outcome: "no_clear_answer" });
+      const opsActor: Actor = { ...admin("e"), roles: ["ops"], permissions: new Set([...ROLE_PERMISSIONS.ops].filter((p) => p !== "bookings.privileged_resolution")) };
+      expect(await ops.requestResolution(opsActor, input, { environment: "test", totpCode: code("e", at), now: at })).toEqual({ status: "refused", reason: "forbidden" });
+      await expect(ops.requestResolution(admin("e"), { ...input, evidence: "" }, { environment: "test", totpCode: code("e", at), now: at })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+      const wrong = String((Number(code("e", at)) + 1) % 1_000_000).padStart(6, "0");
+      expect((await ops.requestResolution(admin("e"), input, { environment: "test", totpCode: wrong, now: at })).status).toBe("refused");
+      expect((await request(id)).status).toBe("requested");
+    });
+
+    it("production: a second person applies it, and not after TravelDesk showed the booking cancelled meanwhile", async () => {
+      const { o, id } = await waiting("cm-second");
+      const r = await closeManual("d", id, "production");
+      expect(r.status).toBe("pending");
+      expect((await request(id)).status).toBe("requested");
+      // Only the booking moved; the request row is as it was asked against.
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancelled", cancelledAt: new Date() } });
+      const approvalId = (r as { approvalId: string }).approvalId;
+      const t = tick();
+      await expect(ops.approveResolution(admin("e"), approvalId, code("e", t), { now: t })).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(await request(id)).toMatchObject({ status: "requested", closedAt: null });
+
+      const second = await waiting("cm-second-ok");
+      const asked = await closeManual("d", second.id, "production");
+      const t2 = tick();
+      expect(await ops.approveResolution(admin("e"), (asked as { approvalId: string }).approvalId, code("e", t2), { now: t2 })).toMatchObject({ status: "applied" });
+      expect((await request(second.id)).status).toBe("refused");
+    });
+  });
+
+  describe("doc 32: what is read when a resolution is applied", () => {
+    /** Fakes of the two reads; the real ones are tested in partial-cancellation.test.ts. */
+    const reads = (over: { travelDesk?: ManualCheckOutcome; proof?: Array<"provider" | "evidence" | null> }) => {
+      const readForClose = vi.fn(async () => ({ ok: true as const, outcome: over.travelDesk ?? "unknown", refundMinor: null, currency: "AED" as const }));
+      const refundCloseProof = vi.fn(async () => over.proof!.shift()!);
+      return { readForClose, refundCloseProof } as unknown as ResolutionReads & { readForClose: typeof readForClose; refundCloseProof: typeof refundCloseProof };
+    };
+    async function manual(label: string, over: Record<string, unknown> = {}) {
+      const o = await instantOrder(prisma, run, fx, { label, owner: { kind: "customer", customerId: A.id }, sagaState: "fulfilled", capturedMinor: PAYABLE, bookingState: "confirmed", issuesTicketsAtConfirm: "no" });
+      const id = uuidv7();
+      await prisma.cancellationRequest.create({
+        data: { id, orderId: o.id, orderItemId: o.itemId, supplierBookingId: o.bookingId, kind: "supported", status: "requested", requestedVia: "customer", reasonCode: "manual_supplier_cancel", attentionRequiredAt: new Date(), eligibility: { mode: "manual", lockedPercent: 50, lockedStepUntilUtc: "2030-01-14T06:00:00.000Z" }, ...over },
+      });
+      return id;
+    }
+    const request = (id: string) => prisma.cancellationRequest.findUniqueOrThrow({ where: { id } });
+    const ask = (label: string, id: string, action: "close_manual_request" | "close_refund_failed", r: ResolutionReads, environment: "test" | "production" = "test") => {
+      const at = tick();
+      return ops.requestResolution(admin(label), closeInput(id, action === "close_manual_request" ? { action, outcome: "no_clear_answer" } : {}), { environment, totpCode: code(label, at), now: at, reads: r });
+    };
+    const approve = (label: string, r: { status: string }, with_: ResolutionReads) => {
+      const at = tick();
+      return ops.approveResolution(admin(label), (r as unknown as { approvalId: string }).approvalId, code(label, at), { now: at, reads: with_ });
+    };
+
+    it("close_manual_request: a clear answer from TravelDesk stops it, an unclear one lets it go on", async () => {
+      for (const [outcome, reason] of [
+        ["cancelled", "supplier_shows_cancelled"],
+        ["still_booked", "supplier_shows_booked"],
+        ["busy", "supplier_busy"],
+        ["payment_open", "payment_open"],
+      ] as const) {
+        const id = await manual(`rd-${outcome}`);
+        const before = await request(id);
+        expect(await ask("f", id, "close_manual_request", reads({ travelDesk: outcome }))).toEqual({ status: "refused", reason });
+        expect(await reasons(id)).toEqual([reason]);
+        expect(await request(id)).toEqual(before);
+      }
+      for (const outcome of ["unknown", "not_cancelled", "other_account", "not_configured"] as const) {
+        const id = await manual(`rd-${outcome}`);
+        expect((await ask("g", id, "close_manual_request", reads({ travelDesk: outcome }))).status, outcome).toBe("applied");
+        expect(await request(id)).toMatchObject({ status: "refused", reasonCode: "manual_closed_by_staff" });
+      }
+    });
+
+    it("close_manual_request in production: read when the second person approves, not when it is asked", async () => {
+      const id = await manual("rd-second");
+      const first = reads({ travelDesk: "unknown" });
+      const asked = await ask("h", id, "close_manual_request", first, "production");
+      expect(asked.status).toBe("pending");
+      expect(first.readForClose).not.toHaveBeenCalled();
+      const second = reads({ travelDesk: "still_booked" });
+      expect(await approve("i", asked, second)).toEqual({ status: "refused", reason: "supplier_shows_booked" });
+      expect(second.readForClose).toHaveBeenCalledTimes(1);
+      expect(await request(id)).toMatchObject({ status: "requested", closedAt: null });
+    });
+
+    it("close_refund_failed: a payment that cannot be matched closes on the evidence, checked again when applied", async () => {
+      const failed = { status: "refund_failed", reasonCode: "refund_provider_mismatch" };
+      const refused = await manual("rd-proof-none", failed);
+      expect(await ask("h", refused, "close_refund_failed", reads({ proof: [null] }))).toEqual({ status: "refused", reason: "refund_not_shown_at_provider" });
+
+      const id = await manual("rd-proof", failed);
+      expect((await ask("h", id, "close_refund_failed", reads({ proof: ["evidence", "evidence"] }))).status).toBe("applied");
+      expect(await request(id)).toMatchObject({ status: "refunded", reasonCode: "resolved_refunded_at_provider", refundId: null, closedAt: expect.any(Date) });
+      const [applied] = await audits("booking.privileged_resolution.applied", id);
+      expect(applied.after).toMatchObject({ codes: { action: "close_refund_failed", proof: "evidence" } });
+
+      // Readable again by the time the second person approves, and it shows nothing refunded.
+      const late = await manual("rd-proof-late", failed);
+      const asked = await ask("h", late, "close_refund_failed", reads({ proof: ["evidence"] }), "production");
+      expect(asked.status).toBe("pending");
+      await expect(approve("i", asked, reads({ proof: [null] }))).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(await request(late)).toMatchObject({ status: "refund_failed", closedAt: null });
     });
   });
 

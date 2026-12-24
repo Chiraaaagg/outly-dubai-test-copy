@@ -105,5 +105,8 @@ describe("ops queue helpers", () => {
     expect(resolutionInputSchema.safeParse({ action: "close_exception", targetId: id, outcome: "declined", evidence: "CALL-42" }).success).toBe(true);
     expect(resolutionInputSchema.safeParse({ action: "close_exception", targetId: id, outcome: "refunded", evidence: "CALL-42" }).success).toBe(false);
     expect(resolutionInputSchema.safeParse({ action: "close_exception", targetId: id, outcome: "declined", evidence: "CALL-42", amount: 1 }).success).toBe(false);
+    expect(resolutionInputSchema.safeParse({ action: "close_manual_request", targetId: id, outcome: "no_clear_answer", evidence: "CALL-42" }).success).toBe(true);
+    expect(resolutionInputSchema.safeParse({ action: "close_manual_request", targetId: id, outcome: "refunded_at_provider", evidence: "CALL-42" }).success).toBe(false);
+    expect(resolutionInputSchema.safeParse({ action: "close_manual_request", targetId: id, outcome: "no_clear_answer", evidence: "" }).success).toBe(false);
   });
 });

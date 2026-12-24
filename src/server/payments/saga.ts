@@ -15,7 +15,6 @@ import {
   RESERVE_REQUIRES,
   sagaFor,
   type EngineSagaApi,
-  type GatewayAccount,
   type GatewayPaymentSnapshot,
   type MethodCapabilities,
   type PaymentGateway,
@@ -24,12 +23,15 @@ import {
   type SagaNotifier,
   type VerifiedGatewayEvent,
 } from "./contracts";
+import { bindingMismatch } from "./binding";
 import { appendOnce, lockPayment } from "./ledger";
 import { closeRelease, closeWaitingRemedies, createRefundDriver, isDisputeType, openPendingRefund, openRefund, openRelease, refundableMinor, refundedOutsideOutlyMinor, RefundRefused, type RefundDriver } from "./refunds";
 import { paymentGateways, type GatewayRegistry } from "./registry";
 import { cancelRequested, payLinkIdFor, PAYMENT_CANCELLED } from "./staff-authorisation";
 import { enqueueCrmSyncForOrders } from "../crm/crm.outbox";
 import { DUPLICATE_SCAN_PAGE, duplicatePage, duplicateProviders } from "./duplicate-scan";
+
+export { bindingMismatch };
 
 /**
  * Payment saga (doc 22 §22.1 item 6, §23 B3; PAY-1 to PAY-6, PAY-13; F1–F5,
@@ -384,23 +386,6 @@ function fullyCaptured(p: Pick<Payment, "amountMinor">, s: GatewayPaymentSnapsho
 /** An attempt that moved money (authorized, or captured at any point). Only such a payment is ever bound or counted as a duplicate. */
 export function successfulAttempt(s: Pick<GatewayPaymentSnapshot, "status" | "capturedMinor">): boolean {
   return s.status === "authorized" || s.capturedMinor > 0n;
-}
-
-/**
- * What the provider says against what Outly bound the payment to; null when
- * everything agrees. The environment is compared too: some providers use the
- * same account id in test and live mode (CR-B3-12).
- */
-export function bindingMismatch(p: Pick<Payment, "provider" | "providerAccountId" | "environment" | "currency" | "amountMinor" | "providerOrderId" | "gatewayOrderId">, s: GatewayPaymentSnapshot, a: GatewayAccount): string | null {
-  if (p.provider !== a.provider) return "provider_mismatch";
-  if (p.environment !== a.environment) return "environment_mismatch";
-  if (s.accountId !== a.accountId || p.providerAccountId !== a.accountId) return "account_mismatch";
-  if (s.currency !== p.currency) return "currency_mismatch";
-  if (s.amountMinor !== p.amountMinor) return "amount_mismatch";
-  const boundOrder = p.providerOrderId ?? p.gatewayOrderId;
-  if (!boundOrder || s.providerOrderId !== boundOrder) return "order_mismatch";
-  if (s.capturedMinor > s.amountMinor || s.refundedMinor > s.capturedMinor) return "amounts_inconsistent";
-  return null;
 }
 
 /**

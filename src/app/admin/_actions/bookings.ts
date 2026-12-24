@@ -1,5 +1,6 @@
 "use server";
 
+import "@/server/wiring";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { Errors } from "@/server/lib/errors";
@@ -86,7 +87,7 @@ export async function requestResolutionAction(_prev: ResolutionActionResult | nu
     const totpCode = parseWith(z.object({ totpCode: totp }), { totpCode: form.str(fd, "totpCode") ?? "" }).totpCode;
     const action = form.str(fd, "action");
     const raw =
-      action === "close_exception" || action === "close_refund_failed"
+      action === "close_exception" || action === "close_refund_failed" || action === "close_manual_request"
         ? { action, targetId: form.str(fd, "targetId"), outcome: form.str(fd, "outcome"), evidence: form.str(fd, "evidence") ?? "" }
         : { action, target: form.str(fd, "target"), targetId: form.str(fd, "targetId"), reasonCode: form.str(fd, "reasonCode"), evidence: form.str(fd, "evidence") ?? "" };
     const r = stepUpField(await opsQueueService.requestResolution(actor, raw, { environment: approvalEnvironment(), totpCode }));

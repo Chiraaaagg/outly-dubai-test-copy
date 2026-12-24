@@ -57,6 +57,13 @@ const REFUSED_TEXT: Record<string, string> = {
   no_order: "This row has no order.",
   closed: "This request is already closed.",
   not_open_exception: "This is not an open exception request.",
+  not_open_manual_request: "This request is not waiting for TravelDesk any more.",
+  not_refund_failed: "This request has no failed refund to close any more.",
+  refund_not_shown_at_provider: "The payment provider does not show this item refunded.",
+  supplier_shows_booked: "TravelDesk still shows it booked. Use TravelDesk refused instead.",
+  supplier_shows_cancelled: "TravelDesk shows it cancelled. The booking is marked cancelled and the client's refund goes ahead.",
+  supplier_busy: "TravelDesk could not be read just now. Try again in a minute.",
+  payment_open: "TravelDesk shows it cancelled, but the payment of this order is not finished. Try again later.",
 };
 
 function Problem({ result }: { result: { ok: false; message: string; fields?: Record<string, string> } }) {
@@ -81,7 +88,8 @@ function ResolutionFeedback({ result }: { result: ResolutionActionResult | null 
   if (r.status === "refused")
     return (
       <p className="text-xs font-semibold text-[var(--color-danger)]" role="alert">
-        Refused: {REFUSED_TEXT[r.reason] ?? r.reason}
+        {r.reason === "supplier_shows_cancelled" ? "" : "Refused: "}
+        {REFUSED_TEXT[r.reason] ?? r.reason}
       </p>
     );
   return (
@@ -250,7 +258,8 @@ export function CloseRefundFailedForm({ targetId, reference, evidenceMax }: { ta
       <p className="text-xs font-semibold text-ink-800">Close this failed refund</p>
       <p className="text-2xs text-ink-500">
         Only when the payment provider already shows this item refunded (for example from its dashboard). No refund is made from here; the request is refused if
-        the provider&apos;s refunded total does not cover the item.
+        the provider&apos;s refunded total does not cover the item. When this payment does not match our payment account, that total cannot be read: check the
+        provider&apos;s dashboard first, refund it there if it is not refunded, and give its reference.
       </p>
       <input type="hidden" name="action" value="close_refund_failed" />
       <input type="hidden" name="targetId" value={targetId} />
@@ -260,6 +269,31 @@ export function CloseRefundFailedForm({ targetId, reference, evidenceMax }: { ta
       <CodeField id={`${id}-code`} />
       <Button type="submit" size="sm" variant="secondary" disabled={pending}>
         {pending ? "Sending…" : "Close as refunded at the provider"}
+      </Button>
+      <ResolutionFeedback result={result} />
+    </form>
+  );
+}
+
+/** Doc 32: end a hand cancellation that TravelDesk never answers clearly. The booking stands and nothing is refunded. */
+export function CloseManualRequestForm({ targetId, reference, evidenceMax }: { targetId: string; reference: string; evidenceMax: number }) {
+  const [result, action, pending] = useActionState<ResolutionActionResult | null, FormData>(requestResolutionAction, null);
+  const id = `close-manual-${targetId}`;
+  return (
+    <form action={action} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
+      <p className="text-xs font-semibold text-ink-800">Close this cancellation request</p>
+      <p className="text-2xs text-ink-500">
+        Only when TravelDesk gives no clear answer here and their team told you how the booking stands. TravelDesk is checked once more before it closes. If it
+        shows the booking cancelled, the refund goes ahead instead. Otherwise the booking stays as it is and nothing is refunded.
+      </p>
+      <input type="hidden" name="action" value="close_manual_request" />
+      <input type="hidden" name="targetId" value={targetId} />
+      <input type="hidden" name="reference" value={reference} />
+      <input type="hidden" name="outcome" value="no_clear_answer" />
+      <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
+      <CodeField id={`${id}-code`} />
+      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
+        {pending ? "Sending…" : "Close without a refund"}
       </Button>
       <ResolutionFeedback result={result} />
     </form>

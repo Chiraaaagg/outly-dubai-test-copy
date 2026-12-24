@@ -26,6 +26,16 @@ export const MANUAL_CANCEL_REASON = "manual_supplier_cancel";
 export const MANUAL_REFUSED_REASON = "supplier_refused_manual";
 /** The refund was stopped because money already went back at the payment provider, outside Outly. */
 export const REFUND_OUTSIDE_REASON = "refund_made_outside_outly";
+/** Ended by a privileged staff resolution because TravelDesk never gave a clear answer. Nothing was refunded. */
+export const MANUAL_CLOSED_REASON = "manual_closed_by_staff";
+/** Why the refund of a booking already cancelled by hand is not opened yet. It is tried again on every tick. */
+export const REFUND_WAIT_REASONS = ["refund_waits_for_other", "refund_provider_unreadable", "refund_provider_mismatch"] as const;
+export type RefundWaitReason = (typeof REFUND_WAIT_REASONS)[number];
+/**
+ * The wait that trying again does not end: no gateway for the payment here, or the provider's answer is not about it.
+ * After a day the request ends `refund_failed` with this same code, and staff settle it (`close_refund_failed`).
+ */
+export const REFUND_MISMATCH_REASON = "refund_provider_mismatch" satisfies RefundWaitReason;
 
 /** The snapshot keys of a request made inside a partial refund step. No amounts. */
 export function manualLockSnapshot(percent: number, stepUntilUtc: string) {

@@ -202,8 +202,12 @@ describe.skipIf(!dbEnabled)("Desk orders in the existing readers", () => {
       const ask = (kind: "cancel" | "exception") => cancellation.cancellationService.request({ orderId: o.id, orderItemId: o.itemId, kind, via: "guest" });
       expect(await ask("cancel")).toEqual({ ok: false, reason: "not_eligible", ineligible: "not_supported" });
       expect(await ask("exception")).toMatchObject({ ok: true, status: "exception_open" });
-      // One open request per item: staff are told to close the client's first.
-      expect(await cancel(o, as(ops, "ops"))).toMatchObject({ ok: false, reason: "refused", refusal: "client_request_open" });
+      // One open request per item: the staff cancel handles the client's own request and takes its place.
+      expect(await cancel(o, as(ops, "ops"))).toMatchObject({ ok: true, created: true, manual: false });
+      expect((await requests(o)).map((r) => [r.kind, r.status, r.reasonCode]).sort()).toEqual([
+        ["exception", "exception_closed", "handled_by_staff_cancel"],
+        ["supported", "cancelling", null],
+      ]);
     });
 
     it("refused outside the policy and for tickets, with nothing written; a manager can be asked", async () => {

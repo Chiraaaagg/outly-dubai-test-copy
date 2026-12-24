@@ -14,8 +14,8 @@ import { TravelDeskDocumentSource } from "../suppliers/traveldesk/traveldesk.doc
 import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config";
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
-import { evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal } from "./cancellation.service";
-import { MANUAL_CANCEL_REASON, MANUAL_REFUSED_REASON, readManualLock, REFUND_OUTSIDE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
+import { MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -40,10 +40,14 @@ import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booki
  *  - `requestResolution` / `approveResolution`: the privileged resolution
  *    (`booking.privileged_resolution`, step-up TOTP and, in production, a
  *    second approver). It only clears one attention flag, closes an open
- *    exception cancellation request, or closes a `refund_failed` request
+ *    exception cancellation request, ends a manual cancellation request that
+ *    TravelDesk never answers clearly (doc 32; the booking stands and nothing
+ *    is refunded; TravelDesk is read once more right before, and a clear
+ *    answer stops the close), or closes a `refund_failed` request
  *    whose money the provider shows refunded another way (R-B5-2; it moves
  *    no money and is refused unless `refundSettledElsewhere` holds, checked
- *    again when applied). The evidence reference is kept only as
+ *    again when applied; for a manual request whose payment cannot be matched
+ *    at the provider at all, the evidence stands in, `refundCloseProof`). The evidence reference is kept only as
  *    a keyed hash: `privileged_approvals.payload` stores the payload as
  *    given, so the text itself never goes into it.
  *
@@ -278,6 +282,14 @@ export type ExceptionOutcome = (typeof EXCEPTION_OUTCOMES)[number];
 export const REFUND_FAILED_OUTCOMES = ["refunded_at_provider"] as const;
 export type RefundFailedOutcome = (typeof REFUND_FAILED_OUTCOMES)[number];
 
+/**
+ * Doc 32: how a manual cancellation request ends when TravelDesk gives no
+ * clear answer (gone from their list, expired, another account, not
+ * connected), so neither "Check with TravelDesk" nor "TravelDesk refused" can
+ * end it. It ends `refused`, never once the booking is cancelled.
+ */
+export const MANUAL_CLOSE_OUTCOMES = ["no_clear_answer"] as const;
+
 export const REFETCH_REASONS = ["customer_reported", "content_wrong", "missing_pages", "staff_check"] as const;
 export type RefetchReason = (typeof REFETCH_REASONS)[number];
 
@@ -341,6 +353,14 @@ export const resolutionInputSchema = z.discriminatedUnion("action", [
       evidence: z.string().trim().min(3, "Give an evidence reference").max(EVIDENCE_MAX, `At most ${EVIDENCE_MAX} characters`),
     })
     .strict(),
+  z
+    .object({
+      action: z.literal("close_manual_request"),
+      targetId: z.uuid(),
+      outcome: z.enum(MANUAL_CLOSE_OUTCOMES),
+      evidence: z.string().trim().min(3, "Give an evidence reference").max(EVIDENCE_MAX, `At most ${EVIDENCE_MAX} characters`),
+    })
+    .strict(),
 ]);
 export type ResolutionInput = z.infer<typeof resolutionInputSchema>;
 
@@ -378,6 +398,18 @@ const payloadSchema = z.discriminatedUnion("action", [
       evidenceHash: z.string().regex(/^[0-9a-f]{64}$/),
       status: z.literal("refund_failed"),
       /** The row as it was asked against: any later write (a recheck, a clear) makes the approval stale. */
+      updatedAt: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal("close_manual_request"),
+      target: z.literal("cancellation_request"),
+      targetId: z.uuid(),
+      orderId: z.uuid(),
+      outcome: z.enum(MANUAL_CLOSE_OUTCOMES),
+      evidenceHash: z.string().regex(/^[0-9a-f]{64}$/),
+      status: z.literal("requested"),
       updatedAt: z.string().min(1),
     })
     .strict(),
@@ -581,6 +613,11 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   cancel_near_deadline: "Cancellation deadline is close",
   cancel_near_start: "Activity starts soon",
   refund_lock_unreadable: "The promised refund cannot be read",
+  refund_waits_for_other: "Refund waits for another refund on this payment",
+  refund_provider_unreadable: "Refund waits: the payment provider cannot be read",
+  [REFUND_MISMATCH_REASON]: "This payment does not match our payment account. Look it up in the provider's dashboard",
+  handled_by_staff_cancel: "Our team cancelled it for the client",
+  [MANUAL_CLOSED_REASON]: "Closed by our team without a clear answer from TravelDesk",
 };
 
 function cancellationReasonLabel(code: string): string {
@@ -758,17 +795,20 @@ type StaffCancellationOffer =
 
 /**
  * The cancel offer of each Desk item that has no open request, for staff who
- * hold both permissions the cancel needs. Items sold any other way get none:
+ * hold both permissions the cancel needs. The client's own open request about
+ * the booking does not hide it: the staff cancel handles that request, with
+ * the step it fixed (`clientAskedAt`). Items sold any other way get none:
  * staff cannot cancel those here. `staffRequest` decides again on the press.
  */
 async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds: ReadonlySet<string>, now: Date): Promise<Map<string, StaffCancellationOffer>> {
   const out = new Map<string, StaffCancellationOffer>();
   if (!hasPermission(actor, "orders.cancel") || !hasPermission(actor, "refunds.initiate")) return out;
   for (const [itemId, facts] of await loadCancellationFacts(orderId)) {
-    if (!isDeskItem(facts) || openItemIds.has(itemId)) continue;
+    const open = openItemIds.has(itemId);
+    if (!isDeskItem(facts) || (open && !facts.clientAskedAt)) continue;
     const offer = evaluateCancellation(facts, now, "staff");
-    // Not confirmed (or cancelled already): there is nothing to offer.
-    if (offer.kind === "none") continue;
+    // Not confirmed (or cancelled already): there is nothing to offer. Nor to ask a manager, when the client asked already.
+    if (offer.kind === "none" || (open && offer.kind === "not_eligible")) continue;
     if (offer.kind === "eligible" || offer.kind === "partial") out.set(itemId, { allowed: true, percent: offer.kind === "partial" ? offer.percent : 100, refundMinor: offer.refundMinor, currency: offer.currency, untilUtc: offer.untilUtc, fixedByClient: Date.parse(offer.untilUtc) <= now.getTime() });
     else out.set(itemId, { allowed: false, message: STAFF_CANCELLATION_REFUSAL_TEXT[staffCancellationRefusal(offer) ?? "not_supported"], canAskManager: offer.exceptionAllowed });
   }
@@ -927,7 +967,7 @@ const RESOLUTION_PERMISSION = OPERATION_PERMISSION[RESOLUTION];
 async function loadTarget(
   target: AttentionTarget,
   id: string,
-): Promise<{ state: string; attentionAt: Date | null; orderId: string | null; closed?: boolean; kind?: string; lateAccepted?: boolean; lateSettled?: boolean; updatedAt?: Date } | null> {
+): Promise<{ state: string; attentionAt: Date | null; orderId: string | null; closed?: boolean; kind?: string; manualWaiting?: boolean; lateAccepted?: boolean; lateSettled?: boolean; updatedAt?: Date } | null> {
   switch (target) {
     case "supplier_booking": {
       const r = await prisma.supplierBooking.findUnique({ where: { id }, select: { state: true, attentionRequiredAt: true, orderId: true } });
@@ -948,8 +988,19 @@ async function loadTarget(
       return r && { state: r.status, attentionAt: r.attentionRequiredAt, orderId: r.orderId };
     }
     case "cancellation_request": {
-      const r = await prisma.cancellationRequest.findUnique({ where: { id }, select: { status: true, kind: true, attentionRequiredAt: true, orderId: true, closedAt: true, updatedAt: true } });
-      return r && { state: r.status, attentionAt: r.attentionRequiredAt, orderId: r.orderId, closed: r.closedAt !== null, kind: r.kind, updatedAt: r.updatedAt };
+      const r = await prisma.cancellationRequest.findUnique({ where: { id }, select: { status: true, kind: true, attentionRequiredAt: true, orderId: true, closedAt: true, updatedAt: true, eligibility: true, supplierBooking: { select: { state: true } } } });
+      return (
+        r && {
+          state: r.status,
+          attentionAt: r.attentionRequiredAt,
+          orderId: r.orderId,
+          closed: r.closedAt !== null,
+          kind: r.kind,
+          // Doc 32: waiting on TravelDesk operations. Once the booking is cancelled its refund is due, so it is not.
+          manualWaiting: r.status === "requested" && readManualLock(r.eligibility) !== null && r.supplierBooking?.state !== "cancelled",
+          updatedAt: r.updatedAt,
+        }
+      );
     }
   }
 }
@@ -991,8 +1042,39 @@ async function useResolutionApproval(tx: Tx, actor: Actor, approvalId: string, p
   return row.payloadHash;
 }
 
+/** What a resolution reads from TravelDesk or the payment provider before it is applied. Tests pass fakes. */
+export type ResolutionReads = Pick<CancellationService, "readForClose" | "refundCloseProof">;
+
+/** What TravelDesk says right now that must stop `close_manual_request`; null: nothing clear, so the close goes on. */
+async function manualCloseStop(actor: Actor, payload: ResolutionPayload, reads: ResolutionReads): Promise<string | null> {
+  const read = await reads.readForClose(actor, { orderId: payload.orderId, requestId: payload.targetId });
+  if (!read.ok) return "not_open_manual_request";
+  switch (read.outcome) {
+    // The booking is marked and its refund goes ahead, exactly as after "Check with TravelDesk".
+    case "cancelled":
+      return "supplier_shows_cancelled";
+    case "still_booked":
+      return "supplier_shows_booked";
+    // Nothing was read, or it is cancelled there while the order's payment is unfinished: ask again later.
+    case "busy":
+      return "supplier_busy";
+    case "payment_open":
+      return "payment_open";
+    // `not_open`: the booking is in a state of ours that no check reads; the locks below decide whether the row changed.
+    default:
+      return null;
+  }
+}
+
 /** Perform an approved resolution. The row must still be in the state the approval was asked against. */
-async function applyResolution(actor: Actor, approvalId: string, payload: ResolutionPayload, now: Date): Promise<ResolutionResult> {
+async function applyResolution(actor: Actor, approvalId: string, payload: ResolutionPayload, now: Date, reads: ResolutionReads): Promise<ResolutionResult> {
+  // Both read over the network, so before the transaction.
+  const stop = payload.action === "close_manual_request" ? await manualCloseStop(actor, payload, reads) : null;
+  if (stop) {
+    await auditResolution(actor, "booking.privileged_resolution.refused", payload, { approvalId, codes: { ...codesOf(payload), reason: stop } });
+    return { status: "refused", reason: stop };
+  }
+  const proof = payload.action === "close_refund_failed" ? await reads.refundCloseProof(payload.targetId) : null;
   return prisma.$transaction(async (tx) => {
     const payloadHash = await useResolutionApproval(tx, actor, approvalId, payload, now);
     const changed = () => Errors.conflict("This row changed since the request; look again and ask again", { approvalId });
@@ -1009,7 +1091,7 @@ async function applyResolution(actor: Actor, approvalId: string, payload: Resolu
       const [locked] = await tx.$queryRaw<{ status: string; updated_at: Date; closed_at: Date | null }[]>`
         SELECT "status", "updated_at", "closed_at" FROM "cancellation_requests" WHERE "id" = ${payload.targetId}::uuid AND "order_id" = ${payload.orderId}::uuid FOR UPDATE`;
       if (!locked || locked.status !== "refund_failed" || locked.closed_at !== null || locked.updated_at.toISOString() !== payload.updatedAt) throw changed();
-      if (!(await refundSettledElsewhere(tx, payload.targetId))) throw Errors.conflict("The provider does not show this item refunded; nothing was closed", { approvalId });
+      if (proof !== "evidence" && !(await refundSettledElsewhere(tx, payload.targetId))) throw Errors.conflict("The provider does not show this item refunded; nothing was closed", { approvalId });
       const r = await tx.cancellationRequest.updateMany({
         where: { id: payload.targetId, orderId: payload.orderId, kind: "supported", status: "refund_failed", closedAt: null },
         data: { status: "refunded", closedAt: now, reasonCode: "resolved_refunded_at_provider", attentionRequiredAt: null },
@@ -1017,6 +1099,15 @@ async function applyResolution(actor: Actor, approvalId: string, payload: Resolu
       if (r.count !== 1) throw changed();
       // Batch 3 review: a fully refunded order ends its checkout download grant, in this transaction.
       await revokeCheckoutAccessIfOrderEnded(tx, payload.orderId, now);
+      fields = ["attentionRequiredAt", "closedAt", "reasonCode", "status"];
+    } else if (payload.action === "close_manual_request") {
+      // Doc 32. The request, then its booking, as "Check with TravelDesk" locks them: a cancellation it finds first keeps its refund.
+      const [locked] = await tx.$queryRaw<{ status: string; updated_at: Date; eligibility: unknown; supplier_booking_id: string | null }[]>`
+        SELECT "status", "updated_at", "eligibility", "supplier_booking_id" FROM "cancellation_requests" WHERE "id" = ${payload.targetId}::uuid AND "order_id" = ${payload.orderId}::uuid FOR UPDATE`;
+      if (!locked || locked.status !== "requested" || !readManualLock(locked.eligibility) || locked.updated_at.toISOString() !== payload.updatedAt) throw changed();
+      const [booking] = await tx.$queryRaw<{ state: string }[]>`SELECT state::text AS state FROM supplier_bookings WHERE id = ${locked.supplier_booking_id}::uuid FOR UPDATE`;
+      if (booking?.state === "cancelled") throw changed();
+      await tx.cancellationRequest.update({ where: { id: payload.targetId }, data: { status: "refused", closedAt: now, reasonCode: MANUAL_CLOSED_REASON, attentionRequiredAt: null } });
       fields = ["attentionRequiredAt", "closedAt", "reasonCode", "status"];
     } else {
       const where = { id: payload.targetId, orderId: payload.orderId, attentionRequiredAt: new Date(payload.attentionAt) };
@@ -1053,7 +1144,7 @@ async function applyResolution(actor: Actor, approvalId: string, payload: Resolu
       if (count !== 1) throw changed();
       fields = ["attentionRequiredAt"];
     }
-    await auditResolution(actor, "booking.privileged_resolution.applied", payload, { approvalId, fields, codes: codesOf(payload), hashes: { evidenceHash: payload.evidenceHash, payloadHash } }, tx);
+    await auditResolution(actor, "booking.privileged_resolution.applied", payload, { approvalId, fields, codes: { ...codesOf(payload), ...(proof === "evidence" ? { proof } : {}) }, hashes: { evidenceHash: payload.evidenceHash, payloadHash } }, tx);
     return { status: "applied" as const, approvalId };
   }, TX_OPTIONS);
 }
@@ -1115,8 +1206,9 @@ export const opsQueueService = {
    * `pending` waits for a second approver; `refused` says why. Every outcome
    * is audited.
    */
-  async requestResolution(actor: Actor, raw: unknown, opts: { environment: ApprovalEnvironment; totpCode: string; now?: Date }): Promise<ResolutionResult> {
+  async requestResolution(actor: Actor, raw: unknown, opts: { environment: ApprovalEnvironment; totpCode: string; now?: Date; reads?: ResolutionReads }): Promise<ResolutionResult> {
     const now = opts.now ?? new Date();
+    const reads = opts.reads ?? cancellationService;
     const parsed = resolutionInputSchema.safeParse(raw);
     if (!parsed.success) {
       const fields: Record<string, string> = {};
@@ -1145,7 +1237,7 @@ export const opsQueueService = {
           ? "not_refund_failed"
           : !current.orderId
             ? "no_order"
-            : !(await refundSettledElsewhere(prisma, input.targetId))
+            : !(await reads.refundCloseProof(input.targetId))
               ? "refund_not_shown_at_provider"
               : null;
       if (!refusal) {
@@ -1157,6 +1249,20 @@ export const opsQueueService = {
           outcome: input.outcome,
           evidenceHash: evidenceHashOf(input.evidence),
           status: "refund_failed",
+          updatedAt: current.updatedAt!.toISOString(),
+        };
+      }
+    } else if (input.action === "close_manual_request") {
+      refusal = !current.manualWaiting || !current.updatedAt ? "not_open_manual_request" : !current.orderId ? "no_order" : null;
+      if (!refusal) {
+        payload = {
+          action: "close_manual_request",
+          target: "cancellation_request",
+          targetId: input.targetId,
+          orderId: current.orderId!,
+          outcome: input.outcome,
+          evidenceHash: evidenceHashOf(input.evidence),
+          status: "requested",
           updatedAt: current.updatedAt!.toISOString(),
         };
       }
@@ -1180,11 +1286,11 @@ export const opsQueueService = {
       await auditResolution(actor, "booking.privileged_resolution.pending", payload, { approvalId: r.approvalId, codes: codesOf(payload), hashes: { evidenceHash: payload.evidenceHash } });
       return { status: "pending", approvalId: r.approvalId };
     }
-    return applyResolution(actor, r.approvalId, payload, now);
+    return applyResolution(actor, r.approvalId, payload, now, reads);
   },
 
   /** A second staff member approves a pending resolution with their own code; it is then performed. */
-  async approveResolution(actor: Actor, approvalId: string, totpCode: string, opts: { now?: Date } = {}): Promise<ResolutionResult> {
+  async approveResolution(actor: Actor, approvalId: string, totpCode: string, opts: { now?: Date; reads?: ResolutionReads } = {}): Promise<ResolutionResult> {
     const now = opts.now ?? new Date();
     const row = await prisma.privilegedApproval.findUnique({ where: { id: approvalId } });
     if (!row || row.operation !== RESOLUTION) throw Errors.notFound("Approval request");
@@ -1197,6 +1303,6 @@ export const opsQueueService = {
       return { status: "refused", reason: r.reason };
     }
     if (r.status === "pending") return { status: "pending", approvalId };
-    return applyResolution(actor, approvalId, payload, now);
+    return applyResolution(actor, approvalId, payload, now, opts.reads ?? cancellationService);
   },
 };

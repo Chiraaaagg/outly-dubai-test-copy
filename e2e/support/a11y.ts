@@ -34,7 +34,16 @@ export const NARROW_320 = { viewport: { width: 320, height: 640 }, deviceScaleFa
 export const UNKNOWN_REFERENCE = "OUT-99999914";
 export const OTHER_UNKNOWN_REFERENCE = "OUT-99999922";
 
+/** Text halfway through a fade-in has a paler colour than the reader gets, so contrast is measured after it. Endless animations are not waited for. */
+async function settleAnimations(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const ending = document.getAnimations().filter((a) => Number.isFinite(Number(a.effect?.getComputedTiming().endTime ?? 0)) && a.playState === "running");
+    await Promise.all(ending.map((a) => a.finished.catch(() => undefined)));
+  });
+}
+
 export async function expectNoSeriousAxeViolations(page: Page): Promise<void> {
+  await settleAnimations(page);
   const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa"]).analyze();
   const serious = results.violations
     .filter((v) => v.impact === "serious" || v.impact === "critical")

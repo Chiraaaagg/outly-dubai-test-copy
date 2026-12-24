@@ -3,10 +3,12 @@ import { Prisma } from "@prisma/client";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
 import { uuidv7 } from "../lib/ids";
 import { log } from "../lib/logger";
+import { bindingMismatch } from "./binding";
 import { appendOnce, lockPayment } from "./ledger";
 import type { RemedyRequest } from "./contracts";
 import type { GatewayRegistry } from "./registry";
 import { enqueueCrmSyncForOrders } from "../crm/crm.outbox";
+import { NOT_MANUAL_SQL, readManualLock } from "../services/manual-cancellation";
 
 /**
  * Refunds and customer remedies (F5, F16, F45, F46, F56; SUP-20, TKT-8).
@@ -25,6 +27,11 @@ import { enqueueCrmSyncForOrders } from "../crm/crm.outbox";
  *    provider's own record of that refund, found by its reference (the
  *    idempotency key) and read by its provider refund id, never by the
  *    refusal alone or the payment's refunded total (CR-B3-15).
+ *  - The refund of a manual cancellation (doc 32) pays back a part only, so the
+ *    provider would accept it beside an equal refund made in its dashboard.
+ *    Right before it is sent, `drive` reads the payment and its refunds there
+ *    (`beforeSend`) and ends it `failed` when money already went back and this
+ *    refund is not there. Every other refund is sent as before.
  *  - A dispute or chargeback on the payment freezes refunds (F56): `open`
  *    refuses and `drive` sends nothing new while one is recorded. A refund
  *    already sent is still tracked. No dispute automation exists.
@@ -114,6 +121,48 @@ export async function refundedOutsideOutlyMinor(db: Db, paymentId: string): Prom
   const { succeeded, open } = await refundSums(db, paymentId);
   const outside = p.refundedMinor - succeeded - open;
   return outside > 0n ? outside : 0n;
+}
+
+/**
+ * How a payment reads at its provider. `mismatch`: this deployment cannot read
+ * it at all, or the answer is about something else (no gateway for the
+ * provider, another account, order or amount, a payment the provider does not
+ * know). Trying again does not help until somebody changes the setup.
+ */
+export type ProviderPaymentRead = { state: "ok"; refundedMinor: bigint } | { state: "unreadable" | "mismatch" };
+
+/** Reasons a gateway gives an `unknown` answer that waiting does not cure. */
+const LASTING_READ_REASONS: readonly string[] = ["account_mismatch", "livemode_mismatch", "currency_mismatch", "charge_mismatch"];
+
+/** A partial refund that was never sent, or a manual one never opened, ends for staff when its payment has not matched for this long. */
+export const REFUND_MISMATCH_ENDS_AFTER_MS = 24 * 60 * 60_000;
+
+/**
+ * Reads the payment at the provider and records a higher refunded total, as
+ * the payment saga does. Call it outside a transaction. Nothing may be decided
+ * about the payment's money unless the answer is `ok`.
+ */
+export async function syncRefundedAtProvider(gateways: Pick<GatewayRegistry, "forProvider">, paymentId: string, db: typeof prisma = prisma): Promise<ProviderPaymentRead> {
+  const p = await db.payment.findUniqueOrThrow({ where: { id: paymentId } });
+  // Not a gateway payment: there is nothing to read, and `openRefund` refuses it.
+  if (p.source !== "gateway_verified" || !p.provider || !p.gatewayPaymentId) return { state: "ok", refundedMinor: p.refundedMinor };
+  const gateway = gateways.forProvider(p.provider);
+  if (!gateway) return { state: "mismatch" };
+  const read = await gateway.getPayment(p.gatewayPaymentId).catch(() => null);
+  if (!read) return { state: "unreadable" };
+  if (read.kind === "unknown") return { state: LASTING_READ_REASONS.includes(read.reason) ? "mismatch" : "unreadable" };
+  if (read.kind === "failed" || bindingMismatch(p, read.payment, gateway.account())) return { state: "mismatch" };
+  const reported = read.payment.refundedMinor;
+  await db.$transaction(async (tx) => {
+    await lockPayment(tx, paymentId);
+    const current = await tx.payment.findUniqueOrThrow({ where: { id: paymentId }, select: { capturedMinor: true, refundedMinor: true } });
+    const refunded = mergedRefundedMinor(current.refundedMinor, 0n, reported, current.capturedMinor);
+    if (refunded <= current.refundedMinor) return;
+    await tx.payment.update({ where: { id: paymentId }, data: { refundedMinor: refunded, status: refunded >= current.capturedMinor ? "refunded" : "partially_refunded" } });
+    // The webhook that comes later finds nothing new, so the CRM is told here.
+    await enqueueCrmSyncForOrders(tx, [p.orderId]);
+  }, TX_OPTIONS);
+  return { state: "ok", refundedMinor: reported };
 }
 
 function isCapViolation(e: unknown): boolean {
@@ -256,12 +305,15 @@ type Gateway = NonNullable<ReturnType<GatewayRegistry["forProvider"]>>;
 export function createRefundDriver(deps: { gateways: GatewayRegistry; now: () => Date; db?: typeof prisma }) {
   const db = deps.db ?? prisma;
 
-  /** `providerRefunded`: the provider's refunded total from a read of the payment, merged into `refunded_minor`. */
-  async function settle(refundId: string, outcome: "succeeded" | "failed", at: Date, providerRefunded: bigint | null = null) {
+  /**
+   * `providerRefunded`: the provider's refunded total from a read of the payment, merged into `refunded_minor`.
+   * `from`: the statuses it may settle; a refund another run moved on meanwhile is left alone.
+   */
+  async function settle(refundId: string, outcome: "succeeded" | "failed", at: Date, providerRefunded: bigint | null = null, from: readonly string[] = OPEN_REFUND) {
     await db.$transaction(async (tx) => {
       const r = await tx.refund.findUniqueOrThrow({ where: { id: refundId }, include: { payment: true } });
       await lockPayment(tx, r.paymentId);
-      const moved = await tx.refund.updateMany({ where: { id: refundId, status: { in: [...OPEN_REFUND] } }, data: { status: outcome } });
+      const moved = await tx.refund.updateMany({ where: { id: refundId, status: { in: [...from] } }, data: { status: outcome } });
       if (!moved.count) return;
       await tx.customerRemedy.updateMany({ where: { refundId }, data: { status: outcome === "succeeded" ? "completed" : "failed" } });
       if (outcome === "failed") {
@@ -317,21 +369,73 @@ export function createRefundDriver(deps: { gateways: GatewayRegistry; now: () =>
   }
 
   /**
+   * What to do with a manual cancellation's refund (doc 32) that is not known
+   * to have arrived: never sent (`requested`), or sent with the answer lost
+   * (`unknown`), which goes again with the same key. Outly read the provider when it opened the refund, but it can
+   * wait here for hours (the provider down, a dispute), and a refund made in
+   * the dashboard meanwhile leaves room for this one too.
+   *
+   * Refunds are told apart by the reference Outly sends with each, never by
+   * amount. So our own refund, sent by a run that died before it could write
+   * that down, is found and followed (`providerRefundId`), not taken for money
+   * somebody else sent back, and not sent again under a key the provider may
+   * have forgotten.
+   *
+   * `stop` ends it `failed`: money went back outside Outly, or it was never
+   * sent and its payment has not matched here for a day. One that may have
+   * been sent waits instead of being called failed on a mismatch.
+   */
+  async function beforeSend(r: { id: string; status: string; paymentId: string; idempotencyKey: string; amountMinor: bigint; createdAt: Date }, providerPaymentId: string, gw: Gateway | null): Promise<"send" | "wait" | "stop" | { providerRefundId: string }> {
+    const read = await syncRefundedAtProvider(deps.gateways, r.paymentId, db);
+    if (read.state === "mismatch") return r.status === "requested" && deps.now().getTime() - r.createdAt.getTime() >= REFUND_MISMATCH_ENDS_AFTER_MS ? "stop" : "wait";
+    if (read.state !== "ok" || !gw) return "wait";
+    const list = await gw.listRefunds(providerPaymentId).catch(() => null);
+    if (!list?.ok) return "wait";
+    const live = list.refunds.filter((x) => x.status !== "failed");
+    const [mine, ...more] = live.filter((x) => x.reference === r.idempotencyKey);
+    if (mine) {
+      if (!more.length && mine.amountMinor === r.amountMinor) return { providerRefundId: mine.providerRefundId };
+      log.error("payments.refund_reference_mismatch", { refundId: r.id, matches: more.length + 1 });
+      return "wait";
+    }
+    const ours = new Set((await db.refund.findMany({ where: { paymentId: r.paymentId }, select: { idempotencyKey: true } })).map((x) => x.idempotencyKey));
+    let listedOurs = 0n;
+    let outside = 0n;
+    for (const x of live) {
+      if (x.reference !== null && ours.has(x.reference)) listedOurs += x.amountMinor;
+      else outside += x.amountMinor;
+    }
+    return outside > 0n || read.refundedMinor > listedOurs ? "stop" : "send";
+  }
+
+  /**
    * Move one refund as far as the provider allows now. Returns its status
    * afterwards. Never throws for a provider answer; a database fault throws.
    */
   async function drive(refundId: string): Promise<string> {
-    const r = await db.refund.findUnique({ where: { id: refundId }, include: { payment: { select: { provider: true, gatewayPaymentId: true } } } });
+    const r = await db.refund.findUnique({ where: { id: refundId }, include: { payment: { select: { provider: true, gatewayPaymentId: true } }, cancellationRequest: { select: { eligibility: true } } } });
     if (!r) return "missing";
     if (r.status === "succeeded" || r.status === "failed") return r.status;
+    const manual = readManualLock(r.cancellationRequest?.eligibility) !== null;
     const gw = deps.gateways.forProvider(r.provider);
+    let foundId: string | null = null;
+    if (manual && (r.status === "requested" || r.status === "unknown") && r.payment.gatewayPaymentId) {
+      const next = await beforeSend(r, r.payment.gatewayPaymentId, gw);
+      if (next === "wait") return r.status;
+      if (next === "stop") {
+        log.warn("payments.refund_stopped_before_send", { refundId: r.id });
+        await settle(r.id, "failed", deps.now(), null, [r.status]);
+        return (await db.refund.findUniqueOrThrow({ where: { id: r.id }, select: { status: true } })).status;
+      }
+      if (next !== "send") foundId = next.providerRefundId;
+    }
     if (!gw || !r.payment.gatewayPaymentId) return r.status;
 
     let status = r.status;
     let providerRefundId = r.providerRefundId;
     if (status === "requested" || status === "unknown") {
-      if (status === "requested" && (await refundsFrozen(db, r.provider, r.payment.gatewayPaymentId))) return status;
-      let sent = await gw.refund(r.payment.gatewayPaymentId, r.amountMinor, r.idempotencyKey);
+      if (status === "requested" && !foundId && (await refundsFrozen(db, r.provider, r.payment.gatewayPaymentId))) return status;
+      let sent: Awaited<ReturnType<Gateway["refund"]>> = foundId ? { kind: "accepted", providerRefundId: foundId } : await gw.refund(r.payment.gatewayPaymentId, r.amountMinor, r.idempotencyKey);
       if (sent.kind === "failed" && status === "unknown") {
         // The first request may have landed (an expired key, a provider that forgot it): find that refund and track it by its own id.
         const found = await findAtProvider(r, r.payment.gatewayPaymentId, gw);
@@ -380,9 +484,16 @@ export function createRefundDriver(deps: { gateways: GatewayRegistry; now: () =>
     return status;
   }
 
-  /** `stop` (a caller's time cap): asked before each refund is started; the rest stay open for the next run. Returns how many were started. */
+  /**
+   * `stop` (a caller's time cap): asked before each refund is started; the rest stay open for the next run. Returns how
+   * many were started. A manual cancellation's refund that was never sent is left to its own request's step
+   * (`advanceOpen` in cancellation.service.ts), whose budget keeps its reads from holding up the others.
+   */
   async function driveOpen(limit = 50, opts: { stop?: () => boolean } = {}): Promise<number> {
-    const open = await db.refund.findMany({ where: { status: { in: [...OPEN_REFUND] } }, orderBy: { createdAt: "asc" }, take: limit, select: { id: true } });
+    const open = await db.$queryRaw<{ id: string }[]>`
+      SELECT r."id" FROM "refunds" r LEFT JOIN "cancellation_requests" cr ON cr."refund_id" = r."id"
+      WHERE r."status" IN ('requested', 'accepted', 'unknown') AND (r."status" <> 'requested' OR cr."id" IS NULL OR (${NOT_MANUAL_SQL}))
+      ORDER BY r."created_at" ASC LIMIT ${limit}`;
     let started = 0;
     for (const r of open) {
       if (opts.stop?.()) break;

@@ -135,7 +135,14 @@ export const DESK_ORDER_SELECT = {
       supplierBookings: {
         orderBy: { attempt: "desc" },
         take: 1,
-        select: { state: true, attentionRequiredAt: true, confirmedAt: true, documents: { select: { id: true, kind: true, status: true, validatedAt: true } } },
+        select: {
+          state: true,
+          attentionRequiredAt: true,
+          confirmedAt: true,
+          // The first move into `confirmed`, for its time.
+          events: { where: { kind: "state_change", toState: "confirmed" }, orderBy: { at: "asc" }, take: 1, select: { at: true } },
+          documents: { select: { id: true, kind: true, status: true, validatedAt: true } },
+        },
       },
     },
   },
@@ -166,7 +173,9 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
   const items = o.items.map((i): DeskItemFacts => {
     const b = i.supplierBookings[0];
     const ticket = b?.state === "confirmed" ? ticketReady(b.documents) : { ready: false, at: null };
-    return { booking: b?.state ?? null, flagged: Boolean(b?.attentionRequiredAt), confirmedAt: iso(b?.confirmedAt), ticketIssued: ticket.ready, ticketReadyAt: iso(ticket.at) };
+    // `confirmedAt` keeps the time a booking began to wait for an external supplier, so the event comes first.
+    const confirmedAt = iso(b?.events[0]?.at ?? b?.confirmedAt);
+    return { booking: b?.state ?? null, flagged: Boolean(b?.attentionRequiredAt), confirmedAt, ticketIssued: ticket.ready, ticketReadyAt: iso(ticket.at) };
   });
   const changed = newestOf([o.placedAt, payment?.authorizedAt, payment?.capturedAt, ...items.flatMap((i) => [i.confirmedAt, i.ticketReadyAt]).map((t) => (t ? new Date(t) : null))]);
   return {

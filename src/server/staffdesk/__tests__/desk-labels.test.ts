@@ -217,6 +217,14 @@ describe("not booked", () => {
     expect(text(paid({ ...back, saga: "refunded", status: "refunded", refundStarted: true }))).toBe("Not booked, refunded");
   });
 
+  it("cancelled while it waited for an external supplier: never booked, although `confirmedAt` is set", () => {
+    // The saga is `fulfilled` only after a confirmed booking, so the label does not need `confirmedAt`.
+    const waited = { items: [item({ booking: "cancelled", confirmedAt: at(-3) })], refundStarted: true };
+    expect(text(paid({ ...waited, saga: "confirm_pending" }))).toBe("Not booked, refund started");
+    expect(text(paid({ ...waited, saga: "refund_pending" }))).toBe("Not booked, refund started");
+    expect(text(paid({ ...waited, saga: "refunded", status: "refunded" }))).toBe("Not booked, refunded");
+  });
+
   it("cancelled after it was booked", () => {
     const f = (over: Partial<DeskOrderFacts>) => text(paid({ saga: "fulfilled", items: [item({ booking: "cancelled" })], ...over }));
     expect(f({})).toBe("Cancelled, no refund yet");

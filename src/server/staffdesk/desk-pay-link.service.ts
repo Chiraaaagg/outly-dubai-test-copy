@@ -204,6 +204,9 @@ async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): P
 
 /* ------------------------------------------------------------ order of link */
 
+/** Written with every move into `confirmed`. `confirmedAt` is no proof: it is also set when a booking starts to wait for an external supplier. */
+const WAS_CONFIRMED = { where: { kind: "state_change", toState: "confirmed" }, take: 1, select: { id: true } } satisfies Prisma.SupplierBooking$eventsArgs;
+
 const LINK_ORDER_SELECT = {
   id: true,
   reference: true,
@@ -217,7 +220,7 @@ const LINK_ORDER_SELECT = {
       payment: { select: { gatewayPaymentId: true, authorizedAt: true, capturedMinor: true, refundedMinor: true, refunds: { select: { status: true } } } },
     },
   },
-  items: { select: { supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true, confirmedAt: true } } } },
+  items: { select: { supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true, events: WAS_CONFIRMED } } } },
   staffAuthorisations: { select: { revokeReason: true } },
 } satisfies Prisma.OrderSelect;
 type LinkOrder = Prisma.OrderGetPayload<{ select: typeof LINK_ORDER_SELECT }>;
@@ -253,7 +256,8 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   const back: PayLinkState = (payment?.capturedMinor ?? 0n) > 0n ? "not_booked_refunded" : "not_booked_released";
   if (saga === "release_pending" || saga === "released") return back;
   // A booking that was confirmed first was cancelled, not refused: "we couldn't confirm it" and "full refund" would both be wrong.
-  const wasBooked = o.items.some((i) => i.supplierBookings[0]?.state === "cancelled" && Boolean(i.supplierBookings[0].confirmedAt));
+  // One that ended while it waited for its confirmation was never booked, and gets the full refund.
+  const wasBooked = o.items.some((i) => i.supplierBookings[0]?.state === "cancelled" && i.supplierBookings[0].events.length > 0);
   const refunding: PayLinkState = wasBooked ? "cancelled_refunding" : "not_booked_refunded";
   if (saga === "refund_pending" || saga === "refunded") return refunding;
 

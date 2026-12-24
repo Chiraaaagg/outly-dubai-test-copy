@@ -464,7 +464,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
         ({
           status,
           paymentSaga: { state, payment: { gatewayPaymentId: "zz", authorizedAt: new Date(), capturedMinor: 0n, refundedMinor: 0n, refunds: [], ...over } },
-          items: [{ supplierBookings: booking ? [{ state: booking, confirmedAt: booking === "cancelled" ? new Date() : null }] : [] }],
+          items: [{ supplierBookings: booking ? [{ state: booking, events: booking === "cancelled" ? [{ id: "zz" }] : [] }] : [] }],
         }) as unknown as Parameters<typeof paidStateOf>[0];
       expect(paidStateOf(order("authorized", null), false)).toBe("paid");
       expect(paidStateOf(order("confirm_pending", "outcome_unknown", { capturedMinor: 1n }), false)).toBe("paid");
@@ -476,6 +476,30 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       expect(paidStateOf(order("refunded", "rejected", { capturedMinor: 1n }), false)).toBe("not_booked_refunded");
       expect(paidStateOf(order("fulfilled", "cancelled", { capturedMinor: 1n, refundedMinor: 1n }), false)).toBe("cancelled_refunding");
     });
+  });
+
+  it("a cancelled booking reads as cancelled only when TravelDesk had confirmed it", async () => {
+    const fileId = await newFile();
+    const link = await sent(fileId);
+    const { orderId } = await linkOrder(run, { staff: agent, product, fileId, linkId: link.linkId, quoteId: link.quoteId, paid: true, saga: "refunded" });
+    const item = await prisma.orderItem.findFirstOrThrow({ where: { orderId } });
+    const { supplierId } = await prisma.productSupplierMapping.findUniqueOrThrow({ where: { id: product.mappingId } });
+    const id = uuidv7();
+    // As the engine leaves a booking that waited for an external supplier: `confirmedAt` is set, the state was never `confirmed`.
+    await prisma.supplierBooking.create({
+      data: { id, orderId, orderItemId: item.id, supplierId, environment: "test", idempotencyKey: `zz-desk:${item.id}`, clientRef: `ZZDK${id.replace(/-/g, "").slice(-12)}`, state: "cancelled", confirmedAt: new Date(), cancelledAt: new Date(), closedAt: new Date(), bookingKind: "live_book", afterReserve: "await_payment", commitBasis: "staff_gateway", tourExternalId: "zz-tour", offerExternalId: "zz-offer", serviceDate: new Date(`${SERVICE_DATE}T00:00:00Z`), adults: 2, guestName: "zz client", expectedNetMinor: 12_345n, expectedNetUsdMinor: 3_361n },
+    });
+    const moved = (fromState: string, toState: string) => prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: id, kind: "state_change", fromState, toState } });
+    await moved("confirming", "awaiting_external");
+    await moved("awaiting_external", "cancelled");
+    expect((await links.view(link.token)).state).toBe("not_booked_refunded");
+    const { at } = await moved("awaiting_external", "confirmed");
+    expect((await links.view(link.token)).state).toBe("cancelled_refunding");
+
+    // The Desk counts from the same event. It is tested here because the rows of this suite stay: events cannot be deleted.
+    const { DESK_ORDER_SELECT, orderFactsOf } = await import("../desk-status.service");
+    const read = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: DESK_ORDER_SELECT });
+    expect(orderFactsOf(read).items[0].confirmedAt).toBe(at.toISOString());
   });
 
   describe("approval", () => {
