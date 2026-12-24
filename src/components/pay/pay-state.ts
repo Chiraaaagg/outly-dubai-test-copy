@@ -1,0 +1,114 @@
+import type { PayLinkState, PayLinkSummary, PayLinkView } from "@/lib/pay-link";
+import type { PayReturn } from "./pay-token";
+
+/** Texts and rules of the payment page, without React. */
+
+/** Every state except `open` and an unfinished `paying`, which show the pay button instead. */
+export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: string; body: string }> = {
+  // Back from the payment page before its report reached us.
+  paying: { title: "Checking your payment", body: "This can take a minute. You don't need to pay again." },
+  // True for a card that is approved and for one that is charged: this state covers both.
+  paid: { title: "Finishing your booking", body: "Your payment is approved and we're confirming your booking." },
+  booked: { title: "You're booked", body: "Your ticket is on its way. We'll send it in our WhatsApp chat." },
+  ticket_ready: { title: "You're booked", body: "Your ticket is ready. We'll send it in our WhatsApp chat." },
+  not_booked_released: {
+    title: "We couldn't book it",
+    body: "Your card wasn't charged; the hold will drop off. Message us if you still want to book.",
+  },
+  not_booked_refunded: {
+    title: "We couldn't confirm your booking",
+    body: "We've started your full refund. Message us if you still want to book.",
+  },
+  ended: { title: "This link has ended", body: "Message us for a new one." },
+  replaced: { title: "This link was replaced", body: "Use the latest one in our chat." },
+  changed: { title: "Something changed since we sent this", body: "We'll send you a new link. Nothing was charged." },
+  unavailable: {
+    title: "This link doesn't work",
+    body: "Check that you opened the whole link from our chat, or message us for a new one.",
+  },
+};
+
+/** Back from the payment page in a tab that doesn't hold the link. */
+export const PAY_RETURNED_TEXT = {
+  title: "You can close this page",
+  body: "If you've paid, we're booking it now. Your ticket comes in our WhatsApp chat.",
+  more: "Not paid yet? Open the link in our chat again.",
+};
+
+/** True while the client may press the pay button. After a success return we wait for the server instead. */
+export function canPay(state: PayLinkState, returned: PayReturn | null): boolean {
+  return state === "open" || (state === "paying" && returned !== "success");
+}
+
+/** These change by themselves, so the page asks again. All others are final or wait for the client. */
+export function refreshesItself(state: PayLinkState): boolean {
+  return state === "paying" || state === "paid" || state === "booked";
+}
+
+function isSummary(v: unknown): v is PayLinkSummary {
+  const s = v as Partial<PayLinkSummary> | null | undefined;
+  return Boolean(s && typeof s === "object" && typeof s.activity === "string" && Array.isArray(s.lines) && Number.isSafeInteger(s.totalMinor));
+}
+
+/** A malformed answer never renders as a state. A state with a pay button must say what is being paid for. */
+export function isPayLinkView(v: unknown): v is PayLinkView {
+  const o = v as Partial<PayLinkView> | null | undefined;
+  if (!o || typeof o !== "object" || typeof o.state !== "string") return false;
+  if (o.state !== "open" && !Object.hasOwn(PAY_STATE_TEXT, o.state)) return false;
+  return isSummary(o.summary) || (o.summary === null && o.state !== "open" && o.state !== "paying");
+}
+
+/** "Fri 25 Dec, 18:00" in Dubai. A value that is not a time is shown as it came. */
+export function dubaiDayTime(iso: string): string {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return iso;
+  const part = (o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Dubai", ...o }).format(at);
+  return `${part({ weekday: "short" })} ${part({ day: "numeric" })} ${part({ month: "short" })}, ${part({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`;
+}
+
+/* ------------------------------------------------------------------ refresh */
+
+const DELAYS_S = [3, 3, 5, 5, 8, 12, 20, 30, 60];
+const MIN_GAP_MS = 3_000;
+
+/** Quick at first, then slower, at most once a minute. */
+export function refreshDelayMs(round: number): number {
+  return (DELAYS_S[Math.min(round, DELAYS_S.length - 1)] ?? 60) * 1000;
+}
+
+type VisibilityTarget = Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
+
+/**
+ * Runs `refresh` again and again until stopped. Nothing runs while the tab is
+ * hidden; it runs soon after the tab comes back. `refresh` says whether it got
+ * an answer: without one the page backs off faster.
+ */
+export function refreshWhileVisible(refresh: () => Promise<boolean>, doc: VisibilityTarget = document): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let round = 0;
+  let last = Date.now();
+  let running = false;
+  let stopped = false;
+
+  const plan = (delay: number) => {
+    clearTimeout(timer);
+    if (!stopped && !running && doc.visibilityState !== "hidden") timer = setTimeout(run, delay);
+  };
+  const run = async () => {
+    running = true;
+    const answered = await refresh();
+    running = false;
+    last = Date.now();
+    round += answered ? 1 : 3;
+    plan(refreshDelayMs(round));
+  };
+  const onVisibility = () => plan(Math.max(0, MIN_GAP_MS - (Date.now() - last)));
+
+  doc.addEventListener("visibilitychange", onVisibility);
+  plan(refreshDelayMs(0));
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    doc.removeEventListener("visibilitychange", onVisibility);
+  };
+}

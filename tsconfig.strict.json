@@ -1,0 +1,23 @@
+// Batch D: production code under noUncheckedIndexedAccess (`npm run typecheck`
+// checks this project after tsconfig.json). Tests, e2e, scripts, the seed, brand
+// and tool configs stay on tsconfig.json until batch D2 moves the flag there.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noUncheckedIndexedAccess": true
+  },
+  "exclude": [
+    "node_modules",
+    "docs/checkout-redesign-review",
+    "**/__tests__/**",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "e2e",
+    "scripts",
+    "prisma",
+    "brand",
+    "vitest*.ts",
+    "vitest*.mts",
+    "playwright.config.ts"
+  ]
+}

@@ -1,0 +1,70 @@
+{
+  "unit": "gzip bytes of client JavaScript per public route",
+  "accepted": {
+    "date": "2026-12-23",
+    "why": "No new code: the calendar, the time picker and the parts below them are now shared with the staff Desk, so the bundler no longer merges them into these two pages. Compared module by module between commit 82b4b62 and the Desk build.",
+    "routes": {
+      "/activities/[slug]": {
+        "before": 317411,
+        "after": 320134
+      },
+      "/combos/[slug]": {
+        "before": 310270,
+        "after": 313076
+      }
+    }
+  },
+  "routes": {
+    "/": 262989,
+    "/_global-error": 139278,
+    "/_not-found": 258881,
+    "/about": 259217,
+    "/abu-dhabi-day-tours-from-dubai": 263310,
+    "/account": 268114,
+    "/account/bookings": 268114,
+    "/account/inquiries": 279865,
+    "/account/profile": 277857,
+    "/account/saved": 267778,
+    "/activities": 259694,
+    "/activities/[slug]": 320134,
+    "/attractions/[slug]": 261118,
+    "/booking/[reference]": 352173,
+    "/booking/confirmation": 264295,
+    "/booking/not-me": 269791,
+    "/cancellation-policy": 308368,
+    "/cart": 287047,
+    "/categories/[slug]": 313611,
+    "/checkout": 364063,
+    "/collections/[slug]": 261118,
+    "/combos/[slug]": 313076,
+    "/concierge": 277325,
+    "/contact": 268148,
+    "/cookies": 308368,
+    "/data-rights": 308368,
+    "/design-system": 371085,
+    "/disclaimer": 308368,
+    "/dubai-activities-for-indians": 263310,
+    "/dubai-activities-with-hotel-pickup": 263310,
+    "/dubai-activities-with-upi": 263310,
+    "/dubai-attraction-combos": 263310,
+    "/faq": 260786,
+    "/inquiry": 361652,
+    "/inquiry/confirmation": 276616,
+    "/inquiry/track": 339905,
+    "/last-minute-dubai-activities": 263310,
+    "/login": 341618,
+    "/lp/[slug]": 263310,
+    "/maintenance": 258881,
+    "/manage-booking": 276869,
+    "/price-guarantee": 308368,
+    "/privacy": 308368,
+    "/reviews/[booking]": 258881,
+    "/saved": 273394,
+    "/search": 312407,
+    "/signup": 258881,
+    "/support": 263414,
+    "/t": 263915,
+    "/terms": 308368,
+    "/voucher/[reference]": 258881
+  }
+}
