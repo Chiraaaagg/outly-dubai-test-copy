@@ -46,6 +46,9 @@ export const waChat = (phoneE164: string): string => `https://wa.me/${phoneE164.
 
 export const isBooked = (phase: DeskPhase): boolean => phase === "confirmed" || phase === "ticket_ready";
 
+/** Before the operator's answer. A booking that ended, was cancelled or is being cancelled is not on its way to a confirmation. */
+export const isUnconfirmed = (phase: DeskPhase): boolean => phase === "awaiting" || phase === "authorized" || phase === "captured" || phase === "external_wait";
+
 /** What the client holds in their hand first: the ticket, else a voucher, else an entry document. Never the invoice. */
 export function ticketToPrint(view: Pick<DeskFileView, "ticket">) {
   const docs = view.ticket?.documents ?? [];

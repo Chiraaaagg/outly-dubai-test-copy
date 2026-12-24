@@ -134,10 +134,12 @@ describe("timelineRows", () => {
 
 describe("formatMinor", () => {
   it("formats minor units without float drift", () => {
-    expect(formatMinor("1234500", "INR")).toBe("₹12,345");
+    expect(formatMinor("1234500", "INR")).toBe("INR 12,345.00");
     expect(formatMinor("56050", "AED")).toBe("AED 560.50");
+    // As the activity card beside it: "336.00" and "252.00", never "252".
+    expect(formatMinor("25200", "AED")).toBe("AED 252.00");
     expect(formatMinor("5", "AED")).toBe("AED 0.05");
-    expect(formatMinor("0", "INR")).toBe("₹0");
+    expect(formatMinor("0", "INR")).toBe("INR 0.00");
   });
 
   it("renders nothing for an unreadable amount", () => {

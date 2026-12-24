@@ -8,7 +8,7 @@ import { appendOnce, lockPayment } from "./ledger";
 import type { RemedyRequest } from "./contracts";
 import type { GatewayRegistry } from "./registry";
 import { enqueueCrmSyncForOrders } from "../crm/crm.outbox";
-import { NOT_MANUAL_SQL, readManualLock } from "../services/manual-cancellation";
+import { NOT_MANUAL_SQL, readManualLock, REFUND_MISMATCH_REASON, REFUND_REFERENCE_REASON } from "../services/manual-cancellation";
 
 /**
  * Refunds and customer remedies (F5, F16, F45, F46, F56; SUP-20, TKT-8).
@@ -134,7 +134,7 @@ export type ProviderPaymentRead = { state: "ok"; refundedMinor: bigint } | { sta
 /** Reasons a gateway gives an `unknown` answer that waiting does not cure. */
 const LASTING_READ_REASONS: readonly string[] = ["account_mismatch", "livemode_mismatch", "currency_mismatch", "charge_mismatch"];
 
-/** A partial refund that was never sent, or a manual one never opened, ends for staff when its payment has not matched for this long. */
+/** A manual cancellation's refund that was not opened yet, or never sent, ends for staff this long after its payment was first seen not to match. */
 export const REFUND_MISMATCH_ENDS_AFTER_MS = 24 * 60 * 60_000;
 
 /**
@@ -302,6 +302,9 @@ export async function closeWaitingRemedies(tx: Tx, orderItemId: string, status: 
 
 type Gateway = NonNullable<ReturnType<GatewayRegistry["forProvider"]>>;
 
+/** The cancellation request a refund belongs to, as its flag for staff needs it. */
+type AskingRequest = { id: string; reasonCode: string | null; attentionRequiredAt: Date | null; updatedAt: Date };
+
 export function createRefundDriver(deps: { gateways: GatewayRegistry; now: () => Date; db?: typeof prisma }) {
   const db = deps.db ?? prisma;
 
@@ -368,12 +371,26 @@ export function createRefundDriver(deps: { gateways: GatewayRegistry; now: () =>
     return o.kind === "ok" ? o.payment.refundedMinor : null;
   }
 
+  /** Flags the request of a waiting refund for staff, once per reason: the code stays when they clear the flag. */
+  async function tellStaff(request: AskingRequest | null, reason: string): Promise<void> {
+    if (!request || request.reasonCode === reason) return;
+    const now = deps.now();
+    await db.cancellationRequest.updateMany({ where: { id: request.id, status: "refund_pending", closedAt: null }, data: { reasonCode: reason, attentionRequiredAt: request.attentionRequiredAt ?? now, updatedAt: now } });
+  }
+
+  /** Takes back a flag of `tellStaff` whose reason is over. */
+  async function withdraw(request: AskingRequest | null, reason: string): Promise<void> {
+    if (request?.reasonCode !== reason) return;
+    await db.cancellationRequest.updateMany({ where: { id: request.id, status: "refund_pending", closedAt: null, reasonCode: reason }, data: { reasonCode: null, attentionRequiredAt: null, updatedAt: deps.now() } });
+  }
+
   /**
    * What to do with a manual cancellation's refund (doc 32) that is not known
    * to have arrived: never sent (`requested`), or sent with the answer lost
-   * (`unknown`), which goes again with the same key. Outly read the provider when it opened the refund, but it can
-   * wait here for hours (the provider down, a dispute), and a refund made in
-   * the dashboard meanwhile leaves room for this one too.
+   * (`unknown`), which goes again with the same key. Outly read the provider
+   * when it opened the refund, but it can wait here for hours (the provider
+   * down, a dispute), and a refund made in the dashboard meanwhile leaves room
+   * for this one too.
    *
    * Refunds are told apart by the reference Outly sends with each, never by
    * amount. So our own refund, sent by a run that died before it could write
@@ -382,22 +399,31 @@ export function createRefundDriver(deps: { gateways: GatewayRegistry; now: () =>
    * have forgotten.
    *
    * `stop` ends it `failed`: money went back outside Outly, or it was never
-   * sent and its payment has not matched here for a day. One that may have
-   * been sent waits instead of being called failed on a mismatch.
+   * sent and its payment has not matched here since a day ago, counted from
+   * the first mismatch. One that may have been sent waits instead of being
+   * called failed on a mismatch. Staff are told of what waiting does not cure.
    */
-  async function beforeSend(r: { id: string; status: string; paymentId: string; idempotencyKey: string; amountMinor: bigint; createdAt: Date }, providerPaymentId: string, gw: Gateway | null): Promise<"send" | "wait" | "stop" | { providerRefundId: string }> {
+  async function beforeSend(r: { id: string; status: string; paymentId: string; idempotencyKey: string; amountMinor: bigint; cancellationRequest: AskingRequest | null }, providerPaymentId: string, gw: Gateway | null): Promise<"send" | "wait" | "stop" | { providerRefundId: string }> {
     const read = await syncRefundedAtProvider(deps.gateways, r.paymentId, db);
-    if (read.state === "mismatch") return r.status === "requested" && deps.now().getTime() - r.createdAt.getTime() >= REFUND_MISMATCH_ENDS_AFTER_MS ? "stop" : "wait";
+    const request = r.cancellationRequest;
+    if (read.state === "mismatch") {
+      if (r.status === "requested" && request?.reasonCode === REFUND_MISMATCH_REASON && deps.now().getTime() - request.updatedAt.getTime() >= REFUND_MISMATCH_ENDS_AFTER_MS) return "stop";
+      await tellStaff(request, REFUND_MISMATCH_REASON);
+      return "wait";
+    }
     if (read.state !== "ok" || !gw) return "wait";
+    await withdraw(request, REFUND_MISMATCH_REASON);
     const list = await gw.listRefunds(providerPaymentId).catch(() => null);
     if (!list?.ok) return "wait";
     const live = list.refunds.filter((x) => x.status !== "failed");
     const [mine, ...more] = live.filter((x) => x.reference === r.idempotencyKey);
-    if (mine) {
-      if (!more.length && mine.amountMinor === r.amountMinor) return { providerRefundId: mine.providerRefundId };
+    if (mine && (more.length || mine.amountMinor !== r.amountMinor)) {
       log.error("payments.refund_reference_mismatch", { refundId: r.id, matches: more.length + 1 });
+      await tellStaff(request, REFUND_REFERENCE_REASON);
       return "wait";
     }
+    await withdraw(request, REFUND_REFERENCE_REASON);
+    if (mine) return { providerRefundId: mine.providerRefundId };
     const ours = new Set((await db.refund.findMany({ where: { paymentId: r.paymentId }, select: { idempotencyKey: true } })).map((x) => x.idempotencyKey));
     let listedOurs = 0n;
     let outside = 0n;
@@ -413,7 +439,7 @@ export function createRefundDriver(deps: { gateways: GatewayRegistry; now: () =>
    * afterwards. Never throws for a provider answer; a database fault throws.
    */
   async function drive(refundId: string): Promise<string> {
-    const r = await db.refund.findUnique({ where: { id: refundId }, include: { payment: { select: { provider: true, gatewayPaymentId: true } }, cancellationRequest: { select: { eligibility: true } } } });
+    const r = await db.refund.findUnique({ where: { id: refundId }, include: { payment: { select: { provider: true, gatewayPaymentId: true } }, cancellationRequest: { select: { id: true, eligibility: true, reasonCode: true, attentionRequiredAt: true, updatedAt: true } } } });
     if (!r) return "missing";
     if (r.status === "succeeded" || r.status === "failed") return r.status;
     const manual = readManualLock(r.cancellationRequest?.eligibility) !== null;

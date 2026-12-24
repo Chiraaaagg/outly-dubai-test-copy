@@ -11,6 +11,10 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
   paid: { title: "Finishing your booking", body: "Your payment is approved and we're confirming your booking." },
   booked: { title: "You're booked", body: "Your ticket is on its way. We'll send it in our WhatsApp chat." },
   ticket_ready: { title: "You're booked", body: "Your ticket is ready. We'll send it in our WhatsApp chat." },
+  cancelling: {
+    title: "Your cancellation is in progress",
+    body: "The operator has to confirm it first. Your refund starts after that. Message us if you have a question.",
+  },
   not_booked_released: {
     title: "We couldn't book it",
     body: "Your card wasn't charged; the hold will drop off. Message us if you still want to book.",
@@ -47,7 +51,7 @@ export function canPay(state: PayLinkState, returned: PayReturn | null): boolean
 
 /** These change by themselves, so the page asks again. All others are final or wait for the client. */
 export function refreshesItself(state: PayLinkState): boolean {
-  return state === "paying" || state === "paid" || state === "booked";
+  return state === "paying" || state === "paid" || state === "booked" || state === "cancelling";
 }
 
 function isSummary(v: unknown): v is PayLinkSummary {

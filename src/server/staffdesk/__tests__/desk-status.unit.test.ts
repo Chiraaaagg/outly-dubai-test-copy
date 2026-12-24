@@ -20,6 +20,52 @@ describe("the refund on the Desk screen (doc 32)", () => {
   });
 });
 
+describe("the open cancellation of an item (doc 32)", () => {
+  const at = new Date("2026-12-24T09:00:00.000Z");
+  const cancelOf = (r: Record<string, unknown> | null) =>
+    orderFactsOf({
+      id: "o1",
+      status: "confirmed",
+      placedAt: new Date("2026-12-24T08:00:00.000Z"),
+      quote: null,
+      paymentSaga: null,
+      items: [
+        {
+          chargedAmountMinor: 34_600n,
+          discountAllocMinor: 1_000n,
+          taxAllocMinor: null,
+          cancellationRequests: r ? [{ kind: "supported", status: "requested", requestedVia: "staff", eligibility: {}, attentionRequiredAt: null, createdAt: at, ...r }] : [],
+          supplierBookings: [],
+        },
+      ],
+      staffAuthorisations: [],
+      remedies: [],
+    } as unknown as Parameters<typeof orderFactsOf>[0]);
+  const manual = { mode: "manual", lockedPercent: 75, lockedStepUntilUtc: "2026-12-25T06:00:00.000Z" };
+
+  it("manual: the promised percent, and the amount of what the client paid for it", () => {
+    const facts = cancelOf({ eligibility: manual, attentionRequiredAt: at });
+    expect(facts.items[0].cancel).toEqual({ kind: "waiting", manual: true, late: false, percent: 75, refundMinor: 25_200, at: at.toISOString() });
+    expect(facts.changedAt).toBe(at.toISOString());
+  });
+
+  it("manual with a damaged snapshot: no number", () => {
+    expect(cancelOf({ eligibility: { mode: "manual" } }).items[0].cancel).toMatchObject({ manual: true, percent: null, refundMinor: null });
+  });
+
+  it("ordinary: no number, and late once it is flagged", () => {
+    expect(cancelOf({}).items[0].cancel).toMatchObject({ kind: "waiting", manual: false, late: false, percent: null, refundMinor: null });
+    expect(cancelOf({ status: "cancel_unverified", attentionRequiredAt: at }).items[0].cancel).toMatchObject({ late: true });
+  });
+
+  it("only a client's request to our team reads as asked; a refund under way is no open cancellation", () => {
+    for (const requestedVia of ["customer", "guest"]) expect(cancelOf({ kind: "exception", status: "exception_open", requestedVia }).items[0].cancel).toMatchObject({ kind: "asked" });
+    expect(cancelOf({ kind: "exception", status: "exception_open" }).items[0].cancel).toBeNull();
+    expect(cancelOf({ status: "refund_pending" }).items[0].cancel).toBeNull();
+    expect(cancelOf(null).items[0].cancel).toBeNull();
+  });
+});
+
 describe("the time of the confirmation", () => {
   const NOW = Date.parse("2026-12-24T10:00:00.000Z");
   const ago = (minutes: number) => new Date(NOW - minutes * 60_000);
@@ -31,7 +77,7 @@ describe("the time of the confirmation", () => {
       placedAt: ago(45),
       quote: { id: "q1" },
       paymentSaga: { state: "fulfilled", payment: { quoteId: "q1", amountMinor: 62_500n, capturedMinor: 62_500n, refundedMinor: 0n, authorizedAt: ago(42), capturedAt: ago(41), refunds: [] } },
-      items: [{ supplierBookings: [{ state, attentionRequiredAt: null, confirmedAt: ago(40), events: confirmed ? [{ at: confirmed }] : [], documents: [] }] }],
+      items: [{ cancellationRequests: [], supplierBookings: [{ state, attentionRequiredAt: null, confirmedAt: ago(40), events: confirmed ? [{ at: confirmed }] : [], documents: [] }] }],
       staffAuthorisations: [],
       remedies: [],
     } as unknown as Parameters<typeof orderFactsOf>[0]);

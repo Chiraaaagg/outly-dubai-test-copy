@@ -17,6 +17,20 @@ import type { DeskLabel, DeskPhase, DeskRefusalCode, DeskSellStop, DeskTone, Pay
 
 /* ------------------------------------------------------------------- facts */
 
+/** The open cancellation request of an item. */
+export interface DeskCancelFacts {
+  /** `waiting`: TravelDesk has to answer. `asked`: the client asked our team, nothing is cancelled yet. */
+  kind: "waiting" | "asked";
+  /** Our team has TravelDesk cancel it by hand, for a part of the money (doc 32). */
+  manual: boolean;
+  /** Without an answer for too long. */
+  late: boolean;
+  /** What a manual one pays back. Null for the others, and when it cannot be told. */
+  percent: number | null;
+  refundMinor: number | null;
+  at: string;
+}
+
 /** One order item: its newest supplier booking and whether its ticket passed our checks. */
 export interface DeskItemFacts {
   /** `supplier_bookings.state`, null before the first attempt. */
@@ -26,6 +40,7 @@ export interface DeskItemFacts {
   confirmedAt: string | null;
   ticketIssued: boolean;
   ticketReadyAt: string | null;
+  cancel: DeskCancelFacts | null;
 }
 
 export interface DeskOrderFacts {
@@ -103,6 +118,8 @@ export type DeskTwist =
   | "cancelling"
   | "cancelled"
   | "cancelled_no_refund"
+  | "client_asked"
+  | "by_hand"
   | "stopped"
   | "overdue"
   | "partial";
@@ -123,6 +140,8 @@ export const isUnsettled = (order: Pick<DeskOrderFacts, "status"> | null): boole
 /** The supplier's answer is not known, or only a person can say what it is. */
 const UNCLEAR = new Set(["outcome_unknown", "not_found_unresolved", "manual_review", "cancel_unverified", "cancel_refused"]);
 const NOT_BOOKED = new Set(["rejected", "not_created", "expired", "cancelled"]);
+/** What a booking can read as while TravelDesk has not answered its cancellation. */
+const CANCEL_UNANSWERED = new Set(["confirmed", "cancelling", "cancel_unverified", "outcome_unknown", "not_found_unresolved"]);
 /** A ready ticket nobody opened for this long is shown to every manager. */
 export const TICKET_UNOPENED_MS = 15 * 60_000;
 /** A confirmed booking without a ticket after this long needs a call to operations. */
@@ -196,6 +215,10 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
     return stage("payment_ended", null, o.payUntil);
   }
 
+  // The unknown here is the answer to our own cancellation, so it is told as one. Nothing can be booked or paid meanwhile.
+  const cancelling = saga === "fulfilled" || saga === "confirm_pending" ? cancelWaiting(o) : null;
+  if (cancelling && o.captured) return stage("cancel_waiting", cancelling.manual ? "by_hand" : cancelling.late ? "overdue" : null, cancelling.at);
+
   // An unclear answer from TravelDesk wins over everything below, even over money that already went back:
   // the file must not read as free to book again while a booking may exist.
   if (o.items.some((i) => i.booking !== null && UNCLEAR.has(i.booking))) return stage("attention");
@@ -215,11 +238,12 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
   if (booked.length > 0 && booked.length + failed.length === o.items.length) {
     // The engine confirms only against a full charge. Anything else is for a person, not for a green tick.
     if (!o.captured) return stage("attention", "stopped");
-    const partial = failed.length > 0 ? ("partial" as const) : null;
-    if (booked.every((i) => i.ticketIssued)) return stage("ticket_ready", partial, latest(booked.map((i) => i.ticketReadyAt)), count);
+    // Only a request to our team: the booking and its ticket stand.
+    const twist = booked.some((i) => i.cancel?.kind === "asked") ? ("client_asked" as const) : failed.length > 0 ? ("partial" as const) : null;
+    if (booked.every((i) => i.ticketIssued)) return stage("ticket_ready", twist, latest(booked.map((i) => i.ticketReadyAt)), count);
     const confirmedAt = latest(booked.map((i) => i.confirmedAt));
     const slow = confirmedAt !== null && now - ms(confirmedAt) > TICKET_SLOW_MS;
-    return stage("confirmed", partial ?? (slow ? "overdue" : null), confirmedAt, count);
+    return stage("confirmed", twist ?? (slow ? "overdue" : null), confirmedAt, count);
   }
 
   // A booking that was confirmed and then cancelled: the saga stays `fulfilled`.
@@ -240,6 +264,11 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
   if (!o.captured) return stage("authorized");
   if (external) return stage("external_wait", external.flagged ? "overdue" : null);
   return stage("captured");
+}
+
+/** The open cancellation TravelDesk has not answered. Release 1 sells one line per order, so there is at most one. */
+export function cancelWaiting(o: Pick<DeskOrderFacts, "items">): DeskCancelFacts | null {
+  return o.items.find((i) => i.cancel?.kind === "waiting" && i.booking !== null && CANCEL_UNANSWERED.has(i.booking))?.cancel ?? null;
 }
 
 function latest(times: (string | null)[]): string | null {
@@ -278,6 +307,8 @@ const MANUAL_REFUSALS: ReadonlySet<DeskRefusalCode> = new Set(["over_desk_limit"
 const RETRY_REFUSALS: ReadonlySet<DeskRefusalCode> = new Set(["read_budget", "supplier_unavailable", "supplier_paused", "queue_busy"]);
 
 const say = (text: string, tone: DeskTone, next: string, rank: number): DeskLabel => ({ text, tone, next, rank });
+
+const CLIENT_ASKED = say("Client asked to cancel", "warning", "Operations answers the client. The booking stands until then", 1);
 
 /** The way on from a checked price for someone who cannot sell it. */
 const STOPPED: Record<DeskSellStop, string> = {
@@ -332,10 +363,14 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
         ? say("Waiting for the operator", "warning", "Over 30 minutes. Call operations, do not book again", 1)
         : say("Waiting for the operator", "info", "Wait up to 30 minutes. Do not book again", 4);
     case "confirmed":
+      if (s.twist === "client_asked") return CLIENT_ASKED;
       if (s.twist === "partial") return say(`${partly(s)} booked, ticket pending`, "warning", "The rest is being refunded. Tell the client", 1);
       return s.twist === "overdue" ? say("Booked, ticket pending", "warning", "Over 5 minutes. Call operations", 1) : say("Booked, ticket pending", "info", "Wait for the ticket", 3);
     case "ticket_ready":
-      return ticketLabel(s, c);
+      return s.twist === "client_asked" ? CLIENT_ASKED : ticketLabel(s, c);
+    case "cancel_waiting":
+      if (s.twist === "by_hand") return say("Cancellation waiting", "info", "Operations asks TravelDesk to cancel it. Wait for the answer", 3);
+      return s.twist === "overdue" ? say("Cancellation waiting", "warning", "TravelDesk has not answered. Call operations", 1) : say("Cancellation waiting", "info", "TravelDesk answers next. Wait", 3);
     case "not_booked_released":
       if (s.twist === "late") return say("Paid too late", "warning", "Nothing booked, card not charged. Ask the client", 1);
       if (s.twist === "held_back") return say("Not booked, card not charged", "warning", "Price or time may have changed. Check the price again", 1);
@@ -404,11 +439,11 @@ export function ticketGiven(ticket: DeskTicketFacts): string {
 
 /* ----------------------------------------------------------------- polling */
 
-const WAITING: ReadonlySet<DeskPhase> = new Set(["approval_requested", "awaiting", "authorized", "captured", "external_wait", "confirmed", "not_booked_refunding", "attention"]);
+const WAITING: ReadonlySet<DeskPhase> = new Set(["approval_requested", "awaiting", "authorized", "captured", "external_wait", "confirmed", "cancel_waiting", "not_booked_refunding", "attention"]);
 
 /** Can the state change without anybody touching this screen? Then it keeps polling. */
 export function isWaiting(s: DeskStage, order: DeskOrderFacts | null): boolean {
-  return s.phase !== "manual" && (WAITING.has(s.phase) || isUnsettled(order));
+  return s.phase !== "manual" && (WAITING.has(s.phase) || s.twist === "client_asked" || isUnsettled(order));
 }
 
 /** 5 s while things move, 15 s after 2 minutes without a change, 30 s after 10 (plan 2.14). */

@@ -122,7 +122,8 @@ export function timelineRows(steps: CustomerOrderStatus["steps"], word: OrderDoc
  * ------------------------------------------------------------------------ */
 
 /**
- * A minor-unit decimal string in its currency: "₹12,345", "AED 560.50".
+ * A minor-unit decimal string in its currency: "INR 12,345.00", "AED 560.50".
+ * Always two decimals and the code, as the ticket card and the activity card of the same page write it.
  * BigInt arithmetic, so no float rounding; an unreadable amount renders as an
  * empty string rather than a wrong figure.
  */
@@ -135,9 +136,7 @@ export function formatMinor(minor: string, currency: "INR" | "AED"): string {
   const fraction = abs % 100n;
   const locale = currency === "INR" ? "en-IN" : "en-AE";
   const whole = Number(major).toLocaleString(locale, { maximumFractionDigits: 0 });
-  const text = fraction === 0n ? whole : `${whole}.${fraction.toString().padStart(2, "0")}`;
-  const sign = negative ? "-" : "";
-  return currency === "INR" ? `${sign}₹${text}` : `${sign}AED ${text}`;
+  return `${negative ? "-" : ""}${currency} ${whole}.${fraction.toString().padStart(2, "0")}`;
 }
 
 /* ---------------------------------------------------------------------------

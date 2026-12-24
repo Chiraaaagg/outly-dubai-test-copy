@@ -97,6 +97,7 @@ export function nextSteps(view: DeskFileView, phase: DeskPhase, { live, rechecke
     case "captured":
     case "external_wait":
     case "confirmed":
+    case "cancel_waiting":
     case "attention":
     case "manual":
       return only(null);

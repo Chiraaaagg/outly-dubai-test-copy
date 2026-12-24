@@ -81,6 +81,7 @@ const LABELS: Record<DeskPhase, Omit<DeskLabel, "rank">> = {
   external_wait: { text: "Waiting for the operator", tone: "info", next: "Wait up to 30 minutes. Do not book again" },
   confirmed: { text: "Booked, ticket pending", tone: "info", next: "Wait for the ticket" },
   ticket_ready: { text: "Ticket ready", tone: "success", next: "Give the ticket: print it or send it in the chat" },
+  cancel_waiting: { text: "Cancellation waiting", tone: "info", next: "Operations asks TravelDesk to cancel it. Wait for the answer" },
   not_booked_released: { text: "Not booked, card not charged", tone: "warning", next: "Offer another time or activity" },
   not_booked_refunding: { text: "Not booked, refund started", tone: "warning", next: "Give the client the amount, offer another time" },
   not_booked_refunded: { text: "Not booked, refunded", tone: "neutral", next: "Offer another time or activity" },
@@ -93,7 +94,7 @@ export const ALL_PHASES = Object.keys(LABELS) as DeskPhase[];
 /** What the server allows an agent in each phase, as `desk-status.service.ts` answers it. */
 const EDITABLE = new Set<DeskPhase>(["draft", "refused", "priced", "approval_requested", "approved", "link_ended", "link_changed", "payment_ended", "not_booked_released", "not_booked_refunded"]);
 const PAID = new Set<DeskPhase>(["authorized", "captured", "external_wait", "confirmed", "ticket_ready"]);
-const WAITING = new Set<DeskPhase>(["approval_requested", "awaiting", "authorized", "captured", "external_wait", "confirmed", "not_booked_refunding", "attention"]);
+const WAITING = new Set<DeskPhase>(["approval_requested", "awaiting", "authorized", "captured", "external_wait", "confirmed", "cancel_waiting", "not_booked_refunding", "attention"]);
 
 export function viewOf(phase: DeskPhase, over: Partial<Omit<DeskFileView, "can" | "status">> & { can?: Partial<DeskFileView["can"]>; label?: Partial<DeskLabel> } = {}): DeskFileView {
   const { can, label, ...rest } = over;
@@ -119,6 +120,7 @@ export function viewOf(phase: DeskPhase, over: Partial<Omit<DeskFileView, "can" 
     approval: phase === "approval_requested" ? approval() : phase === "approved" ? approval({ state: "approved", approvedBy: "Test Manager", approvedAt: at(-1), expiresAt: at(59) }) : null,
     delivery: { choice: null, emailChecked: false, codeSentAt: null },
     payment: null,
+    promisedRefund: null,
     linkFirst: false,
     linkChange: null,
     linkMessage: null,
@@ -137,7 +139,7 @@ export function viewOf(phase: DeskPhase, over: Partial<Omit<DeskFileView, "can" 
     can: { edit, takePayment: sells, sendLink: sells || phase === "link_ended" || phase === "link_changed", approve: false, cancelPayment: phase === "awaiting", handOver: phase !== "manual", moveToManual: edit, changeEmail: PAID.has(phase) && phase !== "authorized", seeCosts: false, ...can },
     pollAfterMs: 5000,
   };
-  if (phase === "awaiting" || PAID.has(phase) || phase === "payment_ended" || phase.startsWith("not_booked") || phase === "attention") base.payment = qrPayment(phase === "awaiting" ? {} : { url: null });
+  if (phase === "awaiting" || PAID.has(phase) || phase === "payment_ended" || phase.startsWith("not_booked") || phase === "cancel_waiting" || phase === "attention") base.payment = qrPayment(phase === "awaiting" ? {} : { url: null });
   if (phase === "link_ended" || phase === "link_changed") {
     base.payment = linkPayment({ url: null, expiresAt: at(-5), closeReason: phase === "link_ended" ? "expired" : "changed" });
     base.linkFirst = true;

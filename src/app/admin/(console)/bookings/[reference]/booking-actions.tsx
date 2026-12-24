@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useEffect, useRef, useState } from "react";
+import { useActionState, useEffect, useRef, useState, type ComponentProps } from "react";
 import { fmtDayTime, fmtMinor } from "@/app/admin/_components/desk/format";
 import { reach } from "@/app/admin/_components/desk/home/reach";
 import { Button } from "@/components/ui/button";
@@ -62,9 +62,28 @@ const REFUSED_TEXT: Record<string, string> = {
   refund_not_shown_at_provider: "The payment provider does not show this item refunded.",
   supplier_shows_booked: "TravelDesk still shows it booked. Use TravelDesk refused instead.",
   supplier_shows_cancelled: "TravelDesk shows it cancelled. The booking is marked cancelled and the client's refund goes ahead.",
-  supplier_busy: "TravelDesk could not be read just now. Try again in a minute.",
+  supplier_read_failed: "TravelDesk could not be read just now. Try again in a few minutes.",
+  supplier_busy: "Another TravelDesk request is running. Try again in a minute.",
   payment_open: "TravelDesk shows it cancelled, but the payment of this order is not finished. Try again later.",
 };
+
+/**
+ * The submit button of these forms. It is never `disabled` while its form
+ * runs: that would drop the keyboard focus to the page body. It says it is
+ * busy instead, and a second press, or Enter in a field, sends nothing.
+ */
+function SubmitButton({ pending, pendingLabel, children, ...rest }: Pick<ComponentProps<typeof Button>, "size" | "variant" | "disabled" | "children"> & { pending: boolean; pendingLabel: string }) {
+  return (
+    <Button {...rest} type="submit" aria-disabled={pending || undefined} onClick={(e) => pending && e.preventDefault()} className={pending ? "cursor-default opacity-55 active:scale-100" : undefined}>
+      {pending ? pendingLabel : children}
+    </Button>
+  );
+}
+
+/** Moves a focus that went away with its button to the answer. A later refresh never takes it from somewhere else on the page. */
+function takeLostFocus(answer: HTMLElement | null): void {
+  if (!document.activeElement || document.activeElement === document.body) answer?.focus();
+}
 
 function Problem({ result }: { result: { ok: false; message: string; fields?: Record<string, string> } }) {
   const field = result.fields ? Object.values(result.fields)[0] : undefined;
@@ -134,9 +153,9 @@ export function DeliberateReadForm({ supplierBookingId, reference }: { supplierB
     <form action={action} className="space-y-1.5">
       <input type="hidden" name="supplierBookingId" value={supplierBookingId} />
       <input type="hidden" name="reference" value={reference} />
-      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
-        {pending ? "Reading…" : "Read tickets from the operator"}
-      </Button>
+      <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Reading…">
+        Read tickets from the operator
+      </SubmitButton>
       <p className="text-2xs text-ink-500">One read of this booking&apos;s tickets. Audited.</p>
       {result && !result.ok && <Problem result={result} />}
       {result?.ok && (
@@ -165,9 +184,9 @@ export function RefetchForm({ documentId, reference, reasons }: { documentId: st
           ))}
         </select>
       </label>
-      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
-        {pending ? "Asking…" : "Request a fresh copy"}
-      </Button>
+      <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Asking…">
+        Request a fresh copy
+      </SubmitButton>
       {result && !result.ok && <Problem result={result} />}
       {result?.ok && (
         <p className="text-2xs font-semibold text-[var(--color-success)]" role="status">
@@ -212,9 +231,9 @@ export function ClearAttentionForm({
       </label>
       <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
       <CodeField id={`${id}-code`} />
-      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
-        {pending ? "Sending…" : "Clear flag"}
-      </Button>
+      <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Sending…">
+        Clear flag
+      </SubmitButton>
       <ResolutionFeedback result={result} />
     </form>
   );
@@ -241,9 +260,9 @@ export function CloseExceptionForm({ targetId, reference, evidenceMax }: { targe
       </fieldset>
       <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
       <CodeField id={`${id}-code`} />
-      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
-        {pending ? "Sending…" : "Close request"}
-      </Button>
+      <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Sending…">
+        Close request
+      </SubmitButton>
       <ResolutionFeedback result={result} />
     </form>
   );
@@ -267,18 +286,35 @@ export function CloseRefundFailedForm({ targetId, reference, evidenceMax }: { ta
       <input type="hidden" name="outcome" value="refunded_at_provider" />
       <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
       <CodeField id={`${id}-code`} />
-      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
-        {pending ? "Sending…" : "Close as refunded at the provider"}
-      </Button>
+      <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Sending…">
+        Close as refunded at the provider
+      </SubmitButton>
       <ResolutionFeedback result={result} />
     </form>
   );
 }
 
-/** Doc 32: end a hand cancellation that TravelDesk never answers clearly. The booking stands and nothing is refunded. */
-export function CloseManualRequestForm({ targetId, reference, evidenceMax }: { targetId: string; reference: string; evidenceMax: number }) {
+/**
+ * Doc 32: end a hand cancellation that TravelDesk never answers clearly. The
+ * booking stands and nothing is refunded. `open`: the request still waits. The
+ * page keeps this mounted after that, so the answer stays when the form goes.
+ */
+export function CloseManualRequestForm({ targetId, reference, evidenceMax, open }: { targetId: string; reference: string; evidenceMax: number; open: boolean }) {
   const [result, action, pending] = useActionState<ResolutionActionResult | null, FormData>(requestResolutionAction, null);
+  const answer = useRef<HTMLDivElement>(null);
   const id = `close-manual-${targetId}`;
+  const formGone = !open && result !== null;
+
+  useEffect(() => {
+    if (formGone) takeLostFocus(answer.current);
+  }, [formGone]);
+
+  if (!open)
+    return result ? (
+      <div ref={answer} tabIndex={-1} className="outline-none">
+        <ResolutionFeedback result={result} />
+      </div>
+    ) : null;
   return (
     <form action={action} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
       <p className="text-xs font-semibold text-ink-800">Close this cancellation request</p>
@@ -292,9 +328,9 @@ export function CloseManualRequestForm({ targetId, reference, evidenceMax }: { t
       <input type="hidden" name="outcome" value="no_clear_answer" />
       <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
       <CodeField id={`${id}-code`} />
-      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
-        {pending ? "Sending…" : "Close without a refund"}
-      </Button>
+      <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Sending…">
+        Close without a refund
+      </SubmitButton>
       <ResolutionFeedback result={result} />
     </form>
   );
@@ -307,9 +343,9 @@ export function ApproveResolutionForm({ approvalId, reference }: { approvalId: s
       <input type="hidden" name="approvalId" value={approvalId} />
       <input type="hidden" name="reference" value={reference} />
       <CodeField id={`approve-${approvalId}`} />
-      <Button type="submit" size="sm" variant="secondary" disabled={pending}>
-        {pending ? "Approving…" : "Approve"}
-      </Button>
+      <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Approving…">
+        Approve
+      </SubmitButton>
       <div className="basis-full">
         <ResolutionFeedback result={result} />
       </div>
@@ -394,9 +430,9 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
               {result && !result.ok && <Problem result={result} />}
               <AlertDialogFooter>
                 <AlertDialogCancel disabled={pending}>Keep booking</AlertDialogCancel>
-                <Button type="submit" variant="danger" loading={pending} loadingLabel="Cancelling">
+                <SubmitButton variant="danger" pending={pending} pendingLabel="Cancelling…">
                   Cancel booking
-                </Button>
+                </SubmitButton>
               </AlertDialogFooter>
             </form>
           </AlertDialogContent>
@@ -409,9 +445,9 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
           {offer.canAskManager && (
             <form action={action} className="space-y-1.5">
               {hidden("exception")}
-              <Button type="submit" size="sm" variant="outline" loading={pending} loadingLabel="Sending">
+              <SubmitButton size="sm" variant="outline" pending={pending} pendingLabel="Sending…">
                 Send to a manager
-              </Button>
+              </SubmitButton>
               <p className="text-2xs text-ink-500">Asks a manager to decide. Nothing is cancelled or refunded by this.</p>
             </form>
           )}
@@ -440,8 +476,9 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
   const [open, setOpen] = useState(false);
   const answer = useRef<HTMLParagraphElement>(null);
   const closed = refused?.ok === true;
-  // After a check that found it cancelled, the refresh takes the pressed button away.
-  const buttonsGone = checked?.ok === true && (!request || request.supplierCancelled);
+  const ended = checked?.ok === true && checked.data.ended;
+  // After a check that ended the wait, the refresh takes the pressed button away.
+  const buttonsGone = ended && (!request || request.supplierCancelled);
 
   useEffect(() => {
     if (!closed) return;
@@ -451,11 +488,10 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
   }, [closed]);
 
   useEffect(() => {
-    // Only a focus that was lost with the button. A later refresh never takes it from somewhere else on the page.
-    if (buttonsGone && (!document.activeElement || document.activeElement === document.body)) answer.current?.focus();
+    if (buttonsGone) takeLostFocus(answer.current);
   }, [buttonsGone]);
 
-  if (!request && !closed && !checked?.ok) return null;
+  if (!request && !closed && !ended) return null;
 
   const amount = request?.refundMinor ? fmtMinor(Number(request.refundMinor), request.currency as Currency) : null;
   const hidden = request && (
@@ -465,7 +501,10 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
       <input type="hidden" name="reference" value={reference} />
     </>
   );
-  const message = refused?.ok ? refused.data.message : checked?.ok ? checked.data.message : "";
+  const what = request && `${request.supplierRef ? `booking ${request.supplierRef}` : "this booking"} by hand${request.stepUntilUtc ? `, before ${fmtDayTime(request.stepUntilUtc)}` : ""}`;
+  // "Still booked" says nothing any more once the request ended another way, for example closed below.
+  const waiting = request !== null && !request.supplierCancelled;
+  const message = refused?.ok ? refused.data.message : checked?.ok && (ended || waiting) ? checked.data.message : "";
 
   return (
     <div className="space-y-2">
@@ -479,16 +518,18 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
           ) : (
             <>
               <p className="text-sm text-ink-700">
-                First ask TravelDesk operations to cancel {request.supplierRef ? `booking ${request.supplierRef}` : "this booking"} by hand
-                {request.stepUntilUtc ? `, before ${fmtDayTime(request.stepUntilUtc)}` : ""}. When they say it is done, press Check with TravelDesk. The client is refunded only after TravelDesk shows it cancelled.
+                {mayAct
+                  ? `First ask TravelDesk operations to cancel ${what}. When they say it is done, press Check with TravelDesk.`
+                  : `Tell a manager or our operations team. They ask TravelDesk to cancel ${what}, and check it here.`}{" "}
+                The client is refunded only after TravelDesk shows it cancelled.
               </p>
               {mayAct && (
                 <div className="flex flex-wrap items-center gap-2">
                   <form action={check}>
                     {hidden}
-                    <Button type="submit" size="sm" variant="secondary" loading={checking} loadingLabel="Checking" disabled={refusing}>
+                    <SubmitButton size="sm" variant="secondary" pending={checking} pendingLabel="Checking…" disabled={refusing}>
                       Check with TravelDesk
-                    </Button>
+                    </SubmitButton>
                   </form>
                   <AlertDialog open={open} onOpenChange={(next) => !refusing && setOpen(next)}>
                     <AlertDialogTrigger
@@ -510,9 +551,9 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
                         {refused && !refused.ok && <Problem result={refused} />}
                         <AlertDialogFooter>
                           <AlertDialogCancel disabled={refusing}>Go back</AlertDialogCancel>
-                          <Button type="submit" variant="danger" loading={refusing} loadingLabel="Saving">
+                          <SubmitButton variant="danger" pending={refusing} pendingLabel="Saving…">
                             Yes, they refused
-                          </Button>
+                          </SubmitButton>
                         </AlertDialogFooter>
                       </form>
                     </AlertDialogContent>

@@ -32,7 +32,7 @@ import { HandOverDialog, ManualDialog, WithdrawDialog } from "./dialogs";
 import { checkIsLive, nextSteps, wayBack, type NextStep } from "./next-step";
 import { openForPrint } from "./open-ticket";
 import { deliveryShown, Rail } from "./rail";
-import { approvalRefused, isBooked, ticketToPrint } from "./text";
+import { approvalRefused, isUnconfirmed, ticketToPrint } from "./text";
 import { useClock, useCountdownNotice } from "./use-clock";
 import { useDraft, useIntentKey, useRunner, useStatusPoll } from "./use-desk-file";
 import { useKeepFocus } from "./use-keep-focus";
@@ -189,7 +189,7 @@ export function DeskBooking({ view, serverNow, qr }: { view: DeskFileView; serve
         {reference ? (
           <p className="text-sm text-ink-700 tnum">
             {reference}
-            {isBooked(view.status.phase) ? "" : ", not confirmed yet"}
+            {isUnconfirmed(view.status.phase) ? ", not confirmed yet" : ""}
           </p>
         ) : null}
         <p className="text-sm text-ink-600 sm:ml-auto">

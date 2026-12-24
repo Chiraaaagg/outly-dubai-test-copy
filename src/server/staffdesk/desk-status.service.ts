@@ -10,9 +10,11 @@ import { prisma } from "../lib/db";
 import { env } from "../lib/env";
 import type { TemplateContext } from "../notifications/templates";
 import { PAYMENT_CANCELLED } from "../payments/staff-authorisation";
+import { readManualLock, requestRefundMinor } from "../services/manual-cancellation";
 import { deskEmailCodes } from "../services/contact-verification.service";
 import { notificationService } from "../services/notification.service";
 import { DESK_ALERT_AFTER_MS } from "../services/ops-alert.kinds";
+import { itemPayableMinor } from "../services/order.service";
 import { createOpsAlertService, type OpsIncident } from "../services/ops-alert.service";
 import { readinessService } from "../services/readiness.service";
 import { currentHolder, deskApprovalState, deskDraftOf, deskEmailChecked, isFileId, loadDeskFile, type DeskApprovalState, type DeskDb } from "./desk-access";
@@ -20,9 +22,10 @@ import { deskEventIncidents } from "./desk-alerts";
 import { deskTermsOf, diffDeskTerms, needsApproval, paidOrderRefusal, readDeskQuote, type DeskTerms } from "./desk-commit";
 import { deskDeliveryService } from "./desk-delivery.service";
 import { readDeskLimits } from "./desk-limits";
-import { deskPayLinkService } from "./desk-pay-link.service";
+import { CANCEL_WAITING, deskPayLinkService } from "./desk-pay-link.service";
 import { deskOfferVerdict, unitNeedsAges } from "./desk-search.service";
 import {
+  cancelWaiting,
   historyText,
   isUnsettled,
   isWaiting,
@@ -35,6 +38,7 @@ import {
   stageOf,
   ticketWaits,
   UNSETTLED_ORDER_STATUSES,
+  type DeskCancelFacts,
   type DeskFacts,
   type DeskItemFacts,
   type DeskLabelContext,
@@ -132,6 +136,15 @@ export const DESK_ORDER_SELECT = {
     orderBy: { id: "asc" },
     select: {
       titleSnapshot: true,
+      chargedAmountMinor: true,
+      discountAllocMinor: true,
+      taxAllocMinor: true,
+      cancellationRequests: {
+        where: { closedAt: null },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+        select: { kind: true, status: true, requestedVia: true, eligibility: true, attentionRequiredAt: true, createdAt: true },
+      },
       supplierBookings: {
         orderBy: { attempt: "desc" },
         take: 1,
@@ -167,6 +180,19 @@ export function ticketReady(documents: readonly Pick<DocumentRow, "kind" | "stat
   return { ready: false, at: null };
 }
 
+/** The item's open request, as far as the Desk tells it: one TravelDesk has to answer, or the client's question to our team. */
+function cancelOf(i: DeskOrderRow["items"][number]): DeskCancelFacts | null {
+  const r = i.cancellationRequests[0];
+  if (!r) return null;
+  const at = r.createdAt.toISOString();
+  if (r.kind === "exception") return r.requestedVia === "staff" ? null : { kind: "asked", manual: false, late: false, percent: null, refundMinor: null, at };
+  if (!CANCEL_WAITING.includes(r.status)) return null;
+  const lock = readManualLock(r.eligibility);
+  const refund = lock && requestRefundMinor(r.eligibility, itemPayableMinor(i));
+  // A manual request is flagged for our team from the start, so its flag says nothing about time.
+  return { kind: "waiting", manual: lock !== null, late: lock === null && r.attentionRequiredAt !== null, percent: lock?.percent ?? null, refundMinor: refund ? Number(refund) : null, at };
+}
+
 export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
   const saga = o.paymentSaga;
   const payment = saga?.payment ?? null;
@@ -175,9 +201,9 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
     const ticket = b?.state === "confirmed" ? ticketReady(b.documents) : { ready: false, at: null };
     // `confirmedAt` keeps the time a booking began to wait for an external supplier, so the event comes first.
     const confirmedAt = iso(b?.events[0]?.at ?? b?.confirmedAt);
-    return { booking: b?.state ?? null, flagged: Boolean(b?.attentionRequiredAt), confirmedAt, ticketIssued: ticket.ready, ticketReadyAt: iso(ticket.at) };
+    return { booking: b?.state ?? null, flagged: Boolean(b?.attentionRequiredAt), confirmedAt, ticketIssued: ticket.ready, ticketReadyAt: iso(ticket.at), cancel: cancelOf(i) };
   });
-  const changed = newestOf([o.placedAt, payment?.authorizedAt, payment?.capturedAt, ...items.flatMap((i) => [i.confirmedAt, i.ticketReadyAt]).map((t) => (t ? new Date(t) : null))]);
+  const changed = newestOf([o.placedAt, payment?.authorizedAt, payment?.capturedAt, ...items.flatMap((i) => [i.confirmedAt, i.ticketReadyAt, i.cancel?.at]).map((t) => (t ? new Date(t) : null))]);
   return {
     id: o.id,
     quoteId: o.quote?.id ?? payment?.quoteId ?? null,
@@ -663,15 +689,21 @@ function abilities(actor: DeskActor, l: LoadedFile, r: Read, holderId: string, n
   };
 }
 
+/** What our team promised for a cancellation it makes by hand. */
+function promisedRefund(l: LoadedFile, stage: DeskStage): DeskFileView["promisedRefund"] {
+  const cancel = stage.phase === "cancel_waiting" && l.facts.order ? cancelWaiting(l.facts.order) : null;
+  return cancel && cancel.percent !== null && l.order ? { percent: cancel.percent, refundMinor: cancel.refundMinor, currency: l.order.currency as Currency } : null;
+}
+
 function eventsOf(l: LoadedFile, stage: DeskStage): DeskFileView["steps"] {
   const o = l.facts.order;
   if (!o || BEFORE_PAYMENT.has(stage.phase)) return { paidAt: null, confirmedAt: null, ticketReadyAt: null };
-  const booked = stage.phase === "confirmed" || stage.phase === "ticket_ready";
+  const booked = stage.phase === "confirmed" || stage.phase === "ticket_ready" || stage.phase === "cancel_waiting";
   const last = (times: (string | null)[]) => times.filter((t): t is string => t !== null).sort().at(-1) ?? null;
   return {
     paidAt: o.captured ? iso(l.order?.paymentSaga?.payment?.capturedAt) : null,
     confirmedAt: booked ? last(o.items.map((i) => i.confirmedAt)) : null,
-    ticketReadyAt: stage.phase === "ticket_ready" ? stage.at : null,
+    ticketReadyAt: stage.phase === "ticket_ready" ? stage.at : stage.phase === "cancel_waiting" ? last(o.items.map((i) => i.ticketReadyAt)) : null,
   };
 }
 
@@ -731,6 +763,8 @@ async function timedIncidents(now: Date, limit: number): Promise<OpsIncident[]> 
   const tickets = await ticketFactsFor(sold);
   const unopened: OpsIncident[] = [];
   for (const o of sold) {
+    // Nobody hands over a ticket that is being cancelled.
+    if (cancelWaiting(orderFactsOf(o))) continue;
     const seen = tickets.get(o.id);
     const readyAt = newestOf(o.items.map((i) => ticketReady(i.supplierBookings[0]?.documents ?? []).at));
     if (!seen || !readyAt || !o.paymentSaga || seen.openedAt || seen.chatOpenedAt || seen.emailedAt) continue;
@@ -858,6 +892,7 @@ export const deskStatusService: DeskStatusService = {
         codeSentAt: iso(codeSentAt),
       },
       payment,
+      promisedRefund: promisedRefund(l, stage),
       linkFirst: lastWasLink(l.facts),
       linkChange: link && stage.phase === "link_changed" ? { fromMinor: Number(link.totalMinor), toMinor: changedTotal(link) } : null,
       linkMessage:
@@ -881,7 +916,7 @@ export const deskStatusService: DeskStatusService = {
       log,
       websiteHotel: inquiry.hotel?.trim() || null,
       sellStop: r.ctx.stop,
-      bookingHref: stage.phase === "attention" && l.order && r.ctx.manager && hasPermission(actor, BOOKING_PAGE_PERMISSION) ? `/admin/bookings/${encodeURIComponent(l.order.reference)}` : null,
+      bookingHref: (stage.phase === "attention" || stage.phase === "cancel_waiting") && l.order && r.ctx.manager && hasPermission(actor, BOOKING_PAGE_PERMISSION) ? `/admin/bookings/${encodeURIComponent(l.order.reference)}` : null,
       can: abilities(actor, l, r, holderId, now),
       pollAfterMs: pollAfterMs(lastChange(l), now.getTime()),
     };

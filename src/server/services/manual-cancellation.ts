@@ -33,9 +33,13 @@ export const REFUND_WAIT_REASONS = ["refund_waits_for_other", "refund_provider_u
 export type RefundWaitReason = (typeof REFUND_WAIT_REASONS)[number];
 /**
  * The wait that trying again does not end: no gateway for the payment here, or the provider's answer is not about it.
- * After a day the request ends `refund_failed` with this same code, and staff settle it (`close_refund_failed`).
+ * A day after it was first seen the request ends `refund_failed` with this same code, and staff settle it
+ * (`close_refund_failed`). The request's `updatedAt` is when it was first seen: it is written with this code, and nothing
+ * else writes a waiting request but a staff clear, which starts the day again.
  */
 export const REFUND_MISMATCH_REASON = "refund_provider_mismatch" satisfies RefundWaitReason;
+/** The provider holds two refunds with our reference, or one with another amount. Only a person can tell what happened. */
+export const REFUND_REFERENCE_REASON = "refund_reference_mismatch";
 
 /** The snapshot keys of a request made inside a partial refund step. No amounts. */
 export function manualLockSnapshot(percent: number, stepUntilUtc: string) {

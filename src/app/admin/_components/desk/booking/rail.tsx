@@ -184,6 +184,26 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
           {isBooked(phase) ? <AnotherBooking client={view.client} /> : null}
         </>
       );
+    case "cancel_waiting":
+      return (
+        <Alert tone={status.label.tone === "warning" ? "warning" : "info"} title={status.label.text} action={<BookingPageLink href={view.bookingHref} />}>
+          <p>{sentence(status.label.next)}</p>
+          {view.promisedRefund ? (
+            <p className="mt-1.5">
+              Refund once TravelDesk confirms: <b className="tnum">{view.promisedRefund.percent}%</b>
+              {view.promisedRefund.refundMinor !== null ? (
+                <>
+                  ,{" "}
+                  <b className="tnum">
+                    <PriceText text={fmtMinor(view.promisedRefund.refundMinor, view.promisedRefund.currency)} />
+                  </b>
+                </>
+              ) : null}
+            </p>
+          ) : null}
+          <p className="mt-1.5">You can tell the client: &quot;We&apos;re cancelling your booking with the operator. Your refund starts once they confirm it.&quot;</p>
+        </Alert>
+      );
     case "not_booked_released":
     case "not_booked_refunding":
     case "not_booked_refunded":
@@ -209,13 +229,7 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
         <Alert
           tone="danger"
           title={status.label.text}
-          action={
-            view.bookingHref ? (
-              <Link href={view.bookingHref} className="inline-flex min-h-11 items-center font-semibold underline underline-offset-4">
-                Open the booking page
-              </Link>
-            ) : null
-          }
+          action={<BookingPageLink href={view.bookingHref} />}
         >
           <p>{sentence(status.label.next)}</p>
           <p className="mt-1.5 font-semibold">Do not book again and do not take another payment.</p>
@@ -237,6 +251,16 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
         </Alert>
       );
   }
+}
+
+/** For a manager who can open it. */
+function BookingPageLink({ href }: { href: string | null }) {
+  if (!href) return null;
+  return (
+    <Link href={href} className="inline-flex min-h-11 items-center font-semibold underline underline-offset-4">
+      Open the booking page
+    </Link>
+  );
 }
 
 /** A cancelled booking has no ready words for the client: what they agreed with staff is not known here. */

@@ -9,6 +9,10 @@ import { DubaiTime } from "./status-timeline";
 import { PriceText } from "../dirham-sign";
 import { cancellationProgressText, formatMinor, ineligibleReasonText } from "./presenters";
 
+/** How long the page may take to show an accepted request before the panel says so. */
+const SENT_LATE_MS = 5_000;
+const SENT_LATE_TEXT = "We have your request, but this page hasn't updated yet. You don't need to ask again.";
+
 /**
  * One item's cancellation panel (doc 22 §23 B5, F51). What it offers is
  * exactly the server's `CancellationView`; it never computes eligibility.
@@ -44,22 +48,33 @@ export function CancellationPanel({
 }) {
   const [step, setStep] = useState<"idle" | "confirm" | "sending">("idle");
   const [problem, setProblem] = useState<string | null>(null);
+  // An accepted request, by what the panel showed when it was sent. Until the page brings the new status the old offer stays hidden.
+  const [sent, setSent] = useState<{ from: string | null } | null>(null);
+  const [late, setLate] = useState(false);
   const [refusedReason, setRefusedReason] = useState<CancellationIneligibleReason | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const confirmRef = useRef<HTMLParagraphElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   const progressRef = useRef<HTMLParagraphElement>(null);
-  const justSent = useRef(false);
   const id = useId();
+
+  const waiting = sent !== null && sent.from === requestOf(view);
 
   // After a request is accepted the buttons disappear; focus follows to the progress line.
   useEffect(() => {
-    if (justSent.current && view.kind === "requested") {
-      justSent.current = false;
-      progressRef.current?.focus();
-    }
-  }, [view.kind]);
+    if (waiting) progressRef.current?.focus();
+  }, [waiting]);
+
+  // The refresh failed, or answered from before the request: ask once more, then leave it to a button.
+  useEffect(() => {
+    if (!waiting || late) return;
+    const timer = window.setTimeout(() => {
+      setLate(true);
+      onChanged();
+    }, SENT_LATE_MS);
+    return () => window.clearTimeout(timer);
+  }, [waiting, late, onChanged]);
 
   useEffect(() => {
     if (step === "confirm") confirmRef.current?.focus();
@@ -69,7 +84,7 @@ export function CancellationPanel({
     }
   }, [step]);
 
-  const offer = view.kind === "eligible" || view.kind === "partial" ? view : null;
+  const offer = !waiting && (view.kind === "eligible" || view.kind === "partial") ? view : null;
   const percent = view.kind === "partial" ? view.percent : 100;
   // The percent on screen when the question opened. If a refresh lowers it before the press, the server answers `step_passed`.
   const askedPercent = useRef(percent);
@@ -92,7 +107,8 @@ export function CancellationPanel({
         setStep("idle");
         return;
       }
-      justSent.current = true;
+      setSent({ from: requestOf(view) });
+      setLate(false);
       setStep("idle");
       onChanged();
     } catch (e) {
@@ -199,7 +215,7 @@ export function CancellationPanel({
         </>
       )}
 
-      {view.kind === "not_eligible" && (
+      {!waiting && view.kind === "not_eligible" && (
         <>
           <p className="text-sm leading-relaxed text-ink-700">{ineligibleReasonText(view.reason)}</p>
           {view.exceptionAllowed && (
@@ -216,17 +232,25 @@ export function CancellationPanel({
         </>
       )}
 
-      {view.kind === "requested" && (
+      {(waiting || view.kind === "requested") && (
         <div>
           <p ref={progressRef} tabIndex={-1} className="text-sm font-semibold leading-relaxed text-ink-900 outline-none">
-            <ProgressText view={view} />
+            {!waiting && view.kind === "requested" ? <ProgressText view={view} /> : null}
+            {waiting ? (late ? SENT_LATE_TEXT : "We have your request. This page is updating.") : null}
           </p>
-          <p className="mt-1 text-xs text-ink-500">
-            {view.requestKind === "exception" ? "Request sent on" : "Cancellation requested on"} <DubaiTime iso={view.requestedAt} />. Last update{" "}
-            <DubaiTime iso={view.updatedAt} />.
-          </p>
+          {waiting && late && (
+            <Button variant="outline" size="md" className="mt-3" onClick={onChanged}>
+              Check again
+            </Button>
+          )}
+          {!waiting && view.kind === "requested" && (
+            <p className="mt-1 text-xs text-ink-500">
+              {view.requestKind === "exception" ? "Request sent on" : "Cancellation requested on"} <DubaiTime iso={view.requestedAt} />. Last update{" "}
+              <DubaiTime iso={view.updatedAt} />.
+            </p>
+          )}
           {/* F51: the operator refused the cancellation under its policy. The customer may still ask our team; that promises nothing. */}
-          {view.requestKind === "supported" && view.status === "refused" && (
+          {!waiting && view.kind === "requested" && view.requestKind === "supported" && view.status === "refused" && (
             <div className="mt-3 space-y-2">
               <p className="text-sm leading-relaxed text-ink-600">
                 You can ask our team to look at it. This is a request, not a cancellation: the operator&apos;s terms still apply, and your
@@ -241,6 +265,11 @@ export function CancellationPanel({
       )}
     </div>
   );
+}
+
+/** Which request the status shows. A request that reached the page always changes this. */
+function requestOf(view: CancellationView): string | null {
+  return view.kind === "requested" ? `${view.requestKind}:${view.requestedAt}` : null;
 }
 
 /** The progress sentence, with a partial refund's amount shown as every other price. */

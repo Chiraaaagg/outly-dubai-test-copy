@@ -10,6 +10,7 @@ import {
   stageOf,
   ticketGiven,
   ticketWaits,
+  type DeskCancelFacts,
   type DeskFacts,
   type DeskItemFacts,
   type DeskLabelContext,
@@ -26,7 +27,7 @@ const NO_TICKET = { openedAt: null, chatOpenedAt: null, emailedAt: null };
 const file = (over: Partial<DeskFacts> = {}): DeskFacts => ({ movedToManual: false, refusal: null, check: null, requestedAt: null, approval: null, link: null, order: null, ticket: NO_TICKET, ...over });
 const check = (over: Partial<NonNullable<DeskFacts["check"]>> = {}) => ({ quoteId: "q1", totalMinor: 62_500, totalAedMinor: 62_500, checkedAt: at(-2), expiresAt: at(8), ...over });
 const link = (over: Partial<DeskLinkFacts> = {}): DeskLinkFacts => ({ id: "l1", issuedAt: at(-10), expiresAt: at(42), pressedAt: null, closedAt: null, closeReason: null, noSeats: false, ...over });
-const item = (over: Partial<DeskItemFacts> = {}): DeskItemFacts => ({ booking: null, flagged: false, confirmedAt: null, ticketIssued: false, ticketReadyAt: null, ...over });
+const item = (over: Partial<DeskItemFacts> = {}): DeskItemFacts => ({ booking: null, flagged: false, confirmedAt: null, ticketIssued: false, ticketReadyAt: null, cancel: null, ...over });
 const order = (over: Partial<DeskOrderFacts> = {}): DeskOrderFacts => ({
   id: "o1",
   quoteId: "q1",
@@ -263,6 +264,50 @@ describe("ticket ready", () => {
     expect(read(f({}, {}, -14), { manager: true }).label.rank).toBe(1);
     const waits = read(f());
     expect(ticketWaits(waits.stage, waits.ctx)).toBe(true);
+  });
+});
+
+describe("an open cancellation (doc 32)", () => {
+  const waiting = (over: Partial<DeskCancelFacts> = {}): DeskCancelFacts => ({ kind: "waiting", manual: false, late: false, percent: null, refundMinor: null, at: at(-1), ...over });
+  const sale = (i: DeskItemFacts) => paid({ saga: "fulfilled", status: "confirmed", items: [i] });
+
+  it("is told as one instead of the ticket, and says who acts next", () => {
+    const label = (cancel: DeskCancelFacts) => read(sale({ ...ready(-20), cancel }), { manager: true }).label;
+    expect(label(waiting({ manual: true, percent: 75 }))).toMatchObject({ text: "Cancellation waiting", next: "Operations asks TravelDesk to cancel it. Wait for the answer" });
+    expect(label(waiting())).toMatchObject({ text: "Cancellation waiting", next: "TravelDesk answers next. Wait" });
+    expect(label(waiting({ late: true }))).toMatchObject({ tone: "warning", next: "TravelDesk has not answered. Call operations" });
+  });
+
+  it("keeps refreshing, counts in no badge as a ticket to give, and reads the same before the ticket came", () => {
+    for (const i of [ready(-20), booked()]) {
+      const f = sale({ ...i, cancel: waiting() });
+      const { stage, ctx, label } = read(f, { manager: true });
+      expect(stage).toMatchObject({ phase: "cancel_waiting", at: at(-1) });
+      expect(isWaiting(stage, f.order)).toBe(true);
+      expect(ticketWaits(stage, ctx)).toBe(false);
+      expect(label.rank).not.toBe(0);
+    }
+  });
+
+  it("covers every state of our own cancellation, and nothing after TravelDesk cancelled it", () => {
+    for (const booking of ["cancelling", "cancel_unverified", "outcome_unknown"]) expect(text(sale(item({ booking, cancel: waiting() }))), booking).toBe("Cancellation waiting");
+    expect(text(sale(item({ booking: "cancelled", cancel: waiting() })))).toBe("Cancelled, no refund yet");
+    expect(text(sale(item({ booking: "manual_review", cancel: waiting() })))).toBe("Outcome unknown");
+  });
+
+  it("once it is refused the booking reads as before", () => {
+    expect(text(sale(ready()))).toBe("Ticket ready");
+    expect(text(sale(booked()))).toBe("Booked, ticket pending");
+  });
+
+  it("a client's request to our team: the booking and its ticket stand, and the screen keeps refreshing", () => {
+    for (const [i, phase] of [[ready(-20), "ticket_ready"], [booked(), "confirmed"]] as const) {
+      const f = sale({ ...i, cancel: waiting({ kind: "asked" }) });
+      const { stage, label } = read(f);
+      expect(stage.phase).toBe(phase);
+      expect(label).toMatchObject({ text: "Client asked to cancel", next: "Operations answers the client. The booking stands until then" });
+      expect(isWaiting(stage, f.order)).toBe(true);
+    }
   });
 });
 

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -14,7 +16,7 @@ vi.mock("@/app/admin/_actions/bookings", () => ({
   requestResolutionAction: vi.fn(),
 }));
 
-const { ManualCancelPanel, StaffCancelForm } = await import("../booking-actions");
+const { CloseManualRequestForm, ManualCancelPanel, StaffCancelForm } = await import("../booking-actions");
 type Offer = Parameters<typeof StaffCancelForm>[0]["offer"];
 const render = (offer: Offer) => renderToStaticMarkup(h(StaffCancelForm, { orderId: "order-1", orderItemId: "item-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", offer }));
 
@@ -82,6 +84,9 @@ describe("ManualCancelPanel", () => {
   it("no buttons for someone who may not cancel, or once TravelDesk shows it cancelled", () => {
     expect(panel(open, false)).not.toMatch(/<form|<button/);
     expect(panel(open, false)).toContain("75% refund");
+    // Nor the name of a button they do not have: who does it instead.
+    expect(panel(open, false)).not.toContain("press Check with TravelDesk");
+    expect(panel(open, false)).toContain("Tell a manager or our operations team. They ask TravelDesk to cancel booking 900123 by hand, before Fri 25 Dec, 15:00, and check it here.");
     const done = panel({ ...open, supplierCancelled: true });
     expect(done).not.toMatch(/<form|<button/);
     expect(done).toContain("The refund starts by itself.");
@@ -91,5 +96,24 @@ describe("ManualCancelPanel", () => {
     const html = panel({ ...open, percent: null, refundMinor: null });
     expect(html).toContain("The promised refund cannot be read. Send this to a manager.");
     expect(html).not.toContain("AED");
+  });
+});
+
+describe("CloseManualRequestForm", () => {
+  const close = (open: boolean) => renderToStaticMarkup(h(CloseManualRequestForm, { targetId: "req-1", reference: "OUT-000001", evidenceMax: 120, open }));
+
+  it("shows only while the request waits", () => {
+    expect(close(true)).toContain("Close without a refund");
+    expect(close(false)).toBe("");
+  });
+});
+
+describe("keyboard focus", () => {
+  const src = readFileSync(join(process.cwd(), "src/app/admin/(console)/bookings/[reference]/booking-actions.tsx"), "utf8");
+
+  it("a pressed submit button is never switched off while its form runs: aria-disabled and a click guard", () => {
+    expect(src.match(/type="submit"/g)).toHaveLength(1);
+    expect(src).toContain("aria-disabled={pending || undefined} onClick={(e) => pending && e.preventDefault()}");
+    expect(src).not.toMatch(/\sloading=\{/);
   });
 });

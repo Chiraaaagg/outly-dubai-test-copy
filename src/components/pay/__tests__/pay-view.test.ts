@@ -137,6 +137,16 @@ it("a booking that was cancelled is not told that it was never confirmed, nor th
   expect(isPayLinkView(view("cancelled_refunding", { summary: SUMMARY }))).toBe(true);
 });
 
+it("a cancellation in progress is neither booked nor cancelled, and promises no full refund", () => {
+  const html = render(view("cancelling", { summary: SUMMARY }));
+  const t = text(html);
+  expect(t).toContain("Your cancellation is in progress");
+  expect(t).toContain("The operator has to confirm it first. Your refund starts after that.");
+  expect(t).not.toMatch(/You're booked|is cancelled|ticket|full|[\u2013\u2014]/i);
+  expect(html).not.toContain("<button");
+  expect(isPayLinkView(view("cancelling", { summary: SUMMARY }))).toBe(true);
+});
+
 describe("back without the link", () => {
   it("says what happens if the client paid", () => {
     expect(text(renderToStaticMarkup(h(PayReturned)))).toContain("If you've paid, we're booking it now. Your ticket comes in our WhatsApp chat.");

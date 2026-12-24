@@ -141,12 +141,14 @@ export async function cancelDeskBookingAction(_prev: CancelDeskBookingResult | n
   });
 }
 
-export type ManualCancelResult = ActionResult<{ message: string }>;
+/** `ended`: nothing waits on TravelDesk any more, so the page takes the buttons away. */
+export type ManualCancelResult = ActionResult<{ message: string; ended: boolean }>;
 
 const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled">, string> = {
   still_booked: "TravelDesk still shows it booked. Nothing changed. Ask their operations team, then check again.",
   not_cancelled: "TravelDesk does not show it cancelled yet. Nothing changed. Ask their operations team, then check again.",
   unknown: "TravelDesk gave no clear answer. Nothing changed. Try again in a few minutes.",
+  read_failed: "TravelDesk could not be read just now. Nothing changed. Try again in a few minutes.",
   busy: "Another TravelDesk request is running. Nothing changed. Try again in a minute.",
   other_account: "This booking is on another TravelDesk account, so it cannot be checked here. Nothing changed.",
   payment_open: "The payment for this order is not finished yet. Nothing changed. Try again later.",
@@ -173,7 +175,7 @@ export async function checkManualCancelAction(_prev: ManualCancelResult | null, 
     const r = await cancellationService.checkManual(actor, { orderId: input.orderId, requestId: input.requestId });
     if (!r.ok) throw Errors.notFound("Cancellation");
     refreshPaths(input.reference);
-    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome] };
+    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome], ended: r.outcome === "cancelled" || r.outcome === "not_open" };
   });
 }
 
@@ -181,6 +183,7 @@ export async function checkManualCancelAction(_prev: ManualCancelResult | null, 
 const REFUSAL_UNCLEAR_TEXT: Record<Extract<ManualRefusalResult, { reason: "unclear" }>["check"], string> = {
   not_cancelled: "TravelDesk does not clearly show it still booked. Nothing changed. Try again in a few minutes.",
   unknown: MANUAL_CHECK_TEXT.unknown,
+  read_failed: MANUAL_CHECK_TEXT.read_failed,
   busy: MANUAL_CHECK_TEXT.busy,
   payment_open: "TravelDesk shows it cancelled, but the payment for this order is not finished yet. Nothing changed. Try again later.",
   other_account: MANUAL_CHECK_TEXT.other_account,
@@ -198,7 +201,7 @@ export async function refuseManualCancelAction(_prev: ManualCancelResult | null,
       if (r.reason === "not_found") throw Errors.notFound("Cancellation");
       throw Errors.conflict(r.reason === "unclear" ? REFUSAL_UNCLEAR_TEXT[r.check] : "This request is not open any more. Nothing changed.");
     }
-    if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}` };
-    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused." };
+    if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}`, ended: true };
+    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused.", ended: true };
   });
 }

@@ -316,8 +316,13 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                           {canResolve && c.kind === "supported" && c.status === "refund_failed" && !c.closedAt && (
                             <CloseRefundFailedForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} />
                           )}
-                          {canResolve && item.manualCancellation?.requestId === c.id && !item.manualCancellation.supplierCancelled && (
-                            <CloseManualRequestForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} />
+                          {canResolve && c.kind === "supported" && (
+                            <CloseManualRequestForm
+                              targetId={c.id}
+                              reference={order.reference}
+                              evidenceMax={EVIDENCE_MAX}
+                              open={item.manualCancellation?.requestId === c.id && !item.manualCancellation.supplierCancelled}
+                            />
                           )}
                           {c.attentionRequiredAt && !c.closedAt && clear("cancellation_request", c.id)}
                         </li>

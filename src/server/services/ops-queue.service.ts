@@ -15,7 +15,7 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
-import { MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -616,12 +616,20 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   refund_waits_for_other: "Refund waits for another refund on this payment",
   refund_provider_unreadable: "Refund waits: the payment provider cannot be read",
   [REFUND_MISMATCH_REASON]: "This payment does not match our payment account. Look it up in the provider's dashboard",
+  [REFUND_REFERENCE_REASON]: "The payment provider shows this refund twice or with another amount. Check its dashboard",
   handled_by_staff_cancel: "Our team cancelled it for the client",
   [MANUAL_CLOSED_REASON]: "Closed by our team without a clear answer from TravelDesk",
 };
 
-function cancellationReasonLabel(code: string): string {
-  return CANCELLATION_REASON_LABEL[code] ?? code;
+/** Codes that ask for something only while the request waits on TravelDesk. The code itself stays on the row for good. */
+const WAITING_REASONS: readonly string[] = [MANUAL_CANCEL_REASON, "cancel_near_deadline", "cancel_near_start"];
+
+/** The reason staff read beside a cancellation request, or null when there is none, or none that still counts. */
+export function cancellationReason(c: { status: string; reasonCode: string | null }, bookingState: string | undefined): string | null {
+  if (!c.reasonCode) return null;
+  const waiting = ["requested", "cancelling", "cancel_unverified"].includes(c.status) && bookingState !== "cancelled";
+  if (!waiting && WAITING_REASONS.includes(c.reasonCode)) return null;
+  return CANCELLATION_REASON_LABEL[c.reasonCode] ?? c.reasonCode;
 }
 
 function cancellationSource(v: Viewer, where: Prisma.CancellationRequestWhereInput, since: "updatedAt" | "attentionRequiredAt" = "updatedAt"): Source {
@@ -632,10 +640,10 @@ function cancellationSource(v: Viewer, where: Prisma.CancellationRequestWhereInp
         where,
         orderBy: [{ [since]: "asc" }, { id: "asc" }],
         take,
-        select: { id: true, kind: true, status: true, reasonCode: true, attentionRequiredAt: true, updatedAt: true, order: { select: orderSelect(v) }, orderItem: { select: ITEM_SELECT } },
+        select: { id: true, kind: true, status: true, reasonCode: true, attentionRequiredAt: true, updatedAt: true, order: { select: orderSelect(v) }, orderItem: { select: ITEM_SELECT }, supplierBooking: { select: { state: true } } },
       });
       return rows.map((c) =>
-        row(v, "cancellation_request", { id: c.id, state: c.status, since: (since === "attentionRequiredAt" ? c.attentionRequiredAt : null) ?? c.updatedAt, detail: (c.reasonCode && cancellationReasonLabel(c.reasonCode)) ?? c.kind, attentionAt: c.attentionRequiredAt, order: c.order, item: c.orderItem }),
+        row(v, "cancellation_request", { id: c.id, state: c.status, since: (since === "attentionRequiredAt" ? c.attentionRequiredAt : null) ?? c.updatedAt, detail: cancellationReason(c, c.supplierBooking?.state) ?? c.kind, attentionAt: c.attentionRequiredAt, order: c.order, item: c.orderItem }),
       );
     },
   };
@@ -913,7 +921,7 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   ]);
 
   const isDesk = items.some((i) => i.fulfilmentOrigin === "staff_desk");
-  const cancellations = requests.map(({ eligibility: _facts, ...c }) => ({ ...c, reason: c.reasonCode && cancellationReasonLabel(c.reasonCode) }));
+  const cancellations = requests.map(({ eligibility: _facts, ...c }) => ({ ...c, reason: cancellationReason(c, bookings.find((b) => b.id === c.supplierBookingId)?.state) }));
   const manual = await manualCancellations(order.id, requests, bookings, now);
   const openItemIds = new Set(cancellations.filter((c) => c.closedAt === null).map((c) => c.orderItemId));
   const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, now) : new Map<string, StaffCancellationOffer>();
@@ -1055,7 +1063,9 @@ async function manualCloseStop(actor: Actor, payload: ResolutionPayload, reads: 
       return "supplier_shows_cancelled";
     case "still_booked":
       return "supplier_shows_booked";
-    // Nothing was read, or it is cancelled there while the order's payment is unfinished: ask again later.
+    // Nothing was read, so it may well be cancelled there, or it is while the order's payment is unfinished: ask again later.
+    case "read_failed":
+      return "supplier_read_failed";
     case "busy":
       return "supplier_busy";
     case "payment_open":

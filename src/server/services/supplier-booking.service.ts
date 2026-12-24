@@ -294,13 +294,14 @@ export type HandCancelDeps = Pick<EngineDeps, "adapter" | "environment" | "accou
 /**
  * What that check found. Only `cancelled` changed anything (or it was so
  * already). `still_booked`: TravelDesk clearly shows it confirmed;
- * `not_cancelled`: any other live or ended state; `unknown`: no answer about this booking; `busy`: the supplier
- * account is in use, ask again; `other_account`: the booking belongs to
+ * `not_cancelled`: any other live or ended state; `unknown`: TravelDesk answered, but not clearly about this booking
+ * (not in its complete list, a status we do not know, another booking); `read_failed`: no answer at all (a timeout, an
+ * error, an incomplete list), ask again; `busy`: the supplier account is in use, ask again; `other_account`: the booking belongs to
  * another environment or account than this deployment's; `payment_open`: the
  * order's payment is not finished; `not_open`: no open manual request, or the
  * booking is in some other state.
  */
-export type HandCancelCheck = "cancelled" | "still_booked" | "not_cancelled" | "unknown" | "busy" | "other_account" | "payment_open" | "not_open";
+export type HandCancelCheck = "cancelled" | "still_booked" | "not_cancelled" | "unknown" | "read_failed" | "busy" | "other_account" | "payment_open" | "not_open";
 
 /**
  * Payment saga states in which nothing automatic refunds or releases the
@@ -3316,7 +3317,8 @@ export const supplierBookingService = {
     const adapter = gated(deps.adapter, readGateFor({ ...b, laneAccountId: b.accountId }, { ...deps, holder }, "enforce", 1));
     const r = await adapter.readStatus(refOf(b)).catch(() => null);
     if (r?.kind === "failed" && r.reason === READ_BUDGET_REASON) return "busy";
-    if (r?.kind !== "found" || r.snapshot.status === "UNKNOWN" || !isSameBooking(b, r.snapshot)) return "unknown";
+    if (!r || r.kind === "failed") return "read_failed";
+    if (r.kind !== "found" || r.snapshot.status === "UNKNOWN" || !isSameBooking(b, r.snapshot)) return "unknown";
     const s = r.snapshot;
     if (s.status !== "CANCELLED") return s.status === "CONFIRMED" && s.externalInProgress !== true && !externalFailedSnapshot(s) ? "still_booked" : "not_cancelled";
 

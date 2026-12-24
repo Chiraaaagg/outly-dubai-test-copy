@@ -419,6 +419,7 @@ describe.skipIf(!dbEnabled)("B5 review fixes: refund_failed close, staff clears,
       for (const [outcome, reason] of [
         ["cancelled", "supplier_shows_cancelled"],
         ["still_booked", "supplier_shows_booked"],
+        ["read_failed", "supplier_read_failed"],
         ["busy", "supplier_busy"],
         ["payment_open", "payment_open"],
       ] as const) {

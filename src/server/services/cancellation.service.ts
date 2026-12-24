@@ -930,6 +930,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     attentionRequiredAt: Date | null;
     reasonCode: string | null;
     createdAt: Date;
+    updatedAt: Date;
     eligibility: unknown;
     requestedVia: string;
   };
@@ -1102,9 +1103,9 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         }
       }
       if ("refundId" in result) {
-        // A flag that only said this refund was waiting is over.
+        // A flag that only said this refund was waiting is over, and so is its code: a mismatch seen from here on is a new one.
         const waited = (REFUND_WAIT_REASONS as readonly (string | null)[]).includes(locked.reason_code);
-        await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refund_pending", refundId: result.refundId, updatedAt: now, ...(waited ? { attentionRequiredAt: null } : {}) } });
+        await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refund_pending", refundId: result.refundId, updatedAt: now, ...(waited ? { attentionRequiredAt: null, reasonCode: null } : {}) } });
         // Staff requests only (doc 31 §2.13): the booking tick opens the refund; `requestedBy` says who asked.
         if (staffId) {
           await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_refund_opened", { type: "cancellation_request", id: row.id }, { fields: ["refundId", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, refundId: result.refundId, requestedBy: staffId } }, tx);
@@ -1144,8 +1145,8 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
   /**
    * Leaves the request as it is for the next tick, and tells staff once the client has waited `CANCEL_STUCK_AFTER_MS`
    * since the cancellation. The booking is cancelled, so an older code on the row (why it waited for TravelDesk) is
-   * replaced. A payment that still does not match a day after the cancellation, and did not on an earlier run either,
-   * ends the request `refund_failed`, where staff can settle it.
+   * replaced. A payment that still does not match a day after that was first written on the row ends the request
+   * `refund_failed`, where staff can settle it. An outage in between proves nothing either way and does not restart the day.
    */
   async function refundWaits(row: Row, reason: RefundWaitReason): Promise<CancellationRequestStatus> {
     const now = deps.now();
@@ -1153,14 +1154,15 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const since = booking?.cancelledAt ?? row.createdAt;
     const waited = now.getTime() - since.getTime();
     const waiting = { id: row.id, closedAt: null, status: { in: WAITING_ON_OPERATOR } } satisfies Prisma.CancellationRequestWhereInput;
-    if (reason === REFUND_MISMATCH_REASON && row.reasonCode === reason && waited >= REFUND_MISMATCH_ENDS_AFTER_MS) {
+    if (reason === REFUND_MISMATCH_REASON && row.reasonCode === reason && now.getTime() - row.updatedAt.getTime() >= REFUND_MISMATCH_ENDS_AFTER_MS) {
       const ended = await prisma.cancellationRequest.updateMany({ where: waiting, data: { status: "refund_failed", attentionRequiredAt: row.attentionRequiredAt ?? now, updatedAt: now } });
       if (ended.count) emitEvent("cancellation.refund_refused", { requestId: row.id, reason }, "error");
       return ended.count ? "refund_failed" : (row.status as CancellationRequestStatus);
     }
     // The same code: raised already, or raised and cleared by staff.
-    if (waited >= CANCEL_STUCK_AFTER_MS && row.reasonCode !== reason) {
-      const raised = await prisma.cancellationRequest.updateMany({ where: waiting, data: { attentionRequiredAt: row.attentionRequiredAt ?? now, reasonCode: reason } });
+    const known = row.reasonCode === reason || (row.reasonCode === REFUND_MISMATCH_REASON && reason === "refund_provider_unreadable");
+    if (waited >= CANCEL_STUCK_AFTER_MS && !known) {
+      const raised = await prisma.cancellationRequest.updateMany({ where: waiting, data: { attentionRequiredAt: row.attentionRequiredAt ?? now, reasonCode: reason, updatedAt: now } });
       if (raised.count) emitEvent("cancellation.stuck", { requestId: row.id, reason }, "warn");
     }
     return row.status as CancellationRequestStatus;
@@ -1261,7 +1263,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * a staff approval waiting on the row is void once it changes.
    */
   async function advanceOpen(opts: { max?: number; stop?: () => boolean; manual?: { max?: number; ms?: number } } = {}): Promise<{ visited: number; refunded: number; refused: number; failed: number }> {
-    const select = { id: true, orderId: true, orderItemId: true, supplierBookingId: true, status: true, refundId: true, attentionRequiredAt: true, reasonCode: true, createdAt: true, eligibility: true, requestedVia: true } as const;
+    const select = { id: true, orderId: true, orderItemId: true, supplierBookingId: true, status: true, refundId: true, attentionRequiredAt: true, reasonCode: true, createdAt: true, updatedAt: true, eligibility: true, requestedVia: true } as const;
     const take = opts.max ?? 50;
     const oldest = await prisma.$queryRaw<{ id: string }[]>`
       SELECT cr."id" FROM "cancellation_requests" cr

@@ -464,7 +464,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
         ({
           status,
           paymentSaga: { state, payment: { gatewayPaymentId: "zz", authorizedAt: new Date(), capturedMinor: 0n, refundedMinor: 0n, refunds: [], ...over } },
-          items: [{ supplierBookings: booking ? [{ state: booking, events: booking === "cancelled" ? [{ id: "zz" }] : [] }] : [] }],
+          items: [{ cancellationRequests: [], supplierBookings: booking ? [{ state: booking, events: booking === "cancelled" ? [{ id: "zz" }] : [] }] : [] }],
         }) as unknown as Parameters<typeof paidStateOf>[0];
       expect(paidStateOf(order("authorized", null), false)).toBe("paid");
       expect(paidStateOf(order("confirm_pending", "outcome_unknown", { capturedMinor: 1n }), false)).toBe("paid");
@@ -500,6 +500,32 @@ describe.skipIf(!dbEnabled)("payment link", () => {
     const { DESK_ORDER_SELECT, orderFactsOf } = await import("../desk-status.service");
     const read = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: DESK_ORDER_SELECT });
     expect(orderFactsOf(read).items[0].confirmedAt).toBe(at.toISOString());
+  });
+
+  it("an open cancellation shows on the link and on the Desk; a request to our team, or a refused one, leaves it booked", async () => {
+    const fileId = await newFile();
+    const link = await sent(fileId);
+    const { orderId } = await linkOrder(run, { staff: agent, product, fileId, linkId: link.linkId, quoteId: link.quoteId, paid: true, saga: "fulfilled" });
+    const item = await prisma.orderItem.findFirstOrThrow({ where: { orderId } });
+    const { supplierId } = await prisma.productSupplierMapping.findUniqueOrThrow({ where: { id: product.mappingId } });
+    const id = uuidv7();
+    await prisma.supplierBooking.create({
+      data: { id, orderId, orderItemId: item.id, supplierId, environment: "test", idempotencyKey: `zz-desk:${item.id}`, clientRef: `ZZDK${id.replace(/-/g, "").slice(-12)}`, state: "confirmed", confirmedAt: new Date(), bookingKind: "live_book", afterReserve: "await_payment", commitBasis: "staff_gateway", tourExternalId: "zz-tour", offerExternalId: "zz-offer", serviceDate: new Date(`${SERVICE_DATE}T00:00:00Z`), adults: 2, guestName: "zz client", expectedNetMinor: 12_345n, expectedNetUsdMinor: 3_361n },
+    });
+    const { DESK_ORDER_SELECT, orderFactsOf } = await import("../desk-status.service");
+    const shown = async () => {
+      const read = await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: DESK_ORDER_SELECT });
+      return [(await links.view(link.token)).state, orderFactsOf(read).items[0].cancel?.kind ?? null];
+    };
+    const ask = (data: { kind: string; status: string; requestedVia: string }) => prisma.cancellationRequest.create({ data: { id: uuidv7(), orderId, orderItemId: item.id, supplierBookingId: id, ...data } });
+
+    const question = await ask({ kind: "exception", status: "exception_open", requestedVia: "guest" });
+    expect(await shown()).toEqual(["booked", "asked"]);
+    await prisma.cancellationRequest.update({ where: { id: question.id }, data: { status: "exception_closed", closedAt: new Date() } });
+    const request = await ask({ kind: "supported", status: "requested", requestedVia: "staff" });
+    expect(await shown()).toEqual(["cancelling", "waiting"]);
+    await prisma.cancellationRequest.update({ where: { id: request.id }, data: { status: "refused", closedAt: new Date() } });
+    expect(await shown()).toEqual(["booked", null]);
   });
 
   describe("approval", () => {

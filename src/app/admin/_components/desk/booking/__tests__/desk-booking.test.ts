@@ -286,6 +286,29 @@ describe("after payment", () => {
     expect(text(viewOf("not_booked_refunded"))).not.toContain("Refund:");
   });
 
+  it("a waiting cancellation: who acts next and what goes back, with no ticket to print", () => {
+    const out = html(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED" }, bookingHref: "/admin/bookings/OUT-TEST-1" }));
+    const said = text(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED" } }));
+    expect(said).toContain("Operations asks TravelDesk to cancel it. Wait for the answer.");
+    expect(said).toMatch(/Refund once TravelDesk confirms: 75% ?, AED 252\.00/);
+    expect(said).not.toMatch(/Print ticket|Ticket ready|Check price|not confirmed yet|Open the booking page|[\u2013\u2014]/);
+    expect(out).toMatch(/href="\/admin\/bookings\/OUT-TEST-1"[^>]*>Open the booking page/);
+    // An ordinary one, or an amount nobody can tell: no number.
+    expect(text(viewOf("cancel_waiting"))).not.toContain("Refund once");
+  });
+
+  it("a client who asked to cancel: said above the ticket, which stays", () => {
+    const out = text(viewOf("ticket_ready", { label: { text: "Client asked to cancel", tone: "warning", next: "Operations answers the client. The booking stands until then" } }));
+    expect(out).toContain("Operations answers the client. The booking stands until then");
+    expect(out).toContain("Print ticket");
+  });
+
+  it("only a booking still on its way to a confirmation reads as not confirmed yet", () => {
+    const marked = ALL_PHASES.filter((phase) => text(viewOf(phase)).includes("OUT-TEST-1, not confirmed yet"));
+    expect(marked).toEqual(["awaiting", "authorized", "captured", "external_wait"]);
+    expect(text(viewOf("not_booked_refunding", { label: { text: "Cancelled, refund started" } }))).toContain("OUT-TEST-1");
+  });
+
   it("attention stops everything", () => {
     const out = text(viewOf("attention"));
     expect(out).toContain("Do not book again and do not take another payment.");

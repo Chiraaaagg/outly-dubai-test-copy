@@ -371,6 +371,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
 
       const after = (await queue.orderDetail(as("readonly"), o.reference))!;
       expect(after.items[0]).toMatchObject({ staffCancellation: null, manualCancellation: { requestId: id, percent: 75, refundMinor: "33750", currency: "AED", stepUntilUtc: UNTIL_75, supplierCancelled: false } });
+      expect(after.cancellations).toMatchObject([{ id, reason: "Ask TravelDesk to cancel it by hand" }]);
       expect(JSON.stringify(after.cancellations)).not.toContain("eligibility");
     });
 
@@ -561,6 +562,8 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         })
         .advanceOpen(EVERY);
       expect(await row(id)).toMatchObject({ status: "refunded" });
+      // Nothing is left to ask TravelDesk, so the page does not say so any more.
+      expect((await queue.orderDetail(as("ops"), o.reference))!.cancellations).toMatchObject([{ id, status: "refunded", reason: null }]);
       expect(await refunds(o)).toHaveLength(1);
       // The order's payment is an end state: nothing opens a second, full refund later.
       expect((await prisma.paymentSaga.findUniqueOrThrow({ where: { id: o.sagaId } })).state).toBe("fulfilled");
@@ -591,8 +594,9 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         ["not_cancelled", { kind: "found", snapshot: { ...s, status: "EXPIRED", rawStatus: 8 } }],
         ["unknown", { kind: "found", snapshot: { ...s, status: "UNKNOWN", rawStatus: 99 } }],
         ["unknown", { kind: "not_found" }],
-        ["unknown", { kind: "failed", reason: "timeout" }],
-        ["unknown", async () => Promise.reject(new Error("network"))],
+        ["read_failed", { kind: "failed", reason: "timeout" }],
+        ["read_failed", { kind: "failed", reason: "list_incomplete" }],
+        ["read_failed", async () => Promise.reject(new Error("network"))],
         // Another booking's answer.
         ["unknown", { kind: "found", snapshot: { ...s, ref: "1" } }],
         ["unknown", { kind: "found", snapshot: { ...s, bookingReference: "ZZOTHER" } }],
@@ -715,7 +719,8 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         ["unknown", { kind: "found", snapshot: { ...s, status: "UNKNOWN", rawStatus: 99 } }],
         ["unknown", { kind: "found", snapshot: { ...s, status: "CONFIRMED", ref: "1" } }],
         ["unknown", { kind: "not_found" }],
-        ["unknown", { kind: "failed", reason: "timeout" }],
+        ["read_failed", { kind: "failed", reason: "timeout" }],
+        ["read_failed", { kind: "failed", reason: "list_incomplete" }],
       ];
       for (const [found, answer] of answers) expect(await refuse(o, id, as("ops"), travelDesk(answer).overrides), found).toEqual({ ok: false, reason: "unclear", check: found });
       expect(await refuse(o, id, as("ops"), { handCancelDeps: () => null })).toEqual({ ok: false, reason: "unclear", check: "not_configured" });
@@ -1022,7 +1027,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(await refunds(manual.o)).toMatchObject([{ status: "requested" }]);
     });
 
-    it("a payment that never matches ends for staff after a day, on the second look; close_refund_failed can then settle it", async () => {
+    it("a payment that never matches ends for staff a day after that was first seen; close_refund_failed can then settle it", async () => {
       const wrong: Array<[string, Overrides]> = [
         ["no gateway", { gateways: { forProvider: () => null } }],
         ["another account", provider({ over: { accountId: "zz-other" } }).overrides],
@@ -1038,7 +1043,11 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         expect(await row(id), name).toMatchObject({ status: "requested", reasonCode: "refund_provider_unreadable" });
         expect(await tick(overrides, DAY + 120_000), name).toBe("requested");
         expect(await row(id), name).toMatchObject({ status: "requested", reasonCode: "refund_provider_mismatch", attentionRequiredAt: expect.any(Date) });
-        expect(await tick(overrides, DAY + 180_000), name).toBe("refund_failed");
+        // The cancellation is over a day old, the mismatch is not. An outage in between does not restart its day.
+        expect(await tick(overrides, DAY + 180_000), name).toBe("requested");
+        expect(await tick(provider({ answer: async () => ({ kind: "unknown", sent: true, reason: "timeout" }) }).overrides, DAY + 240_000), name).toBe("requested");
+        expect(await tick(overrides, 2 * DAY + 60_000), name).toBe("requested");
+        expect(await tick(overrides, 2 * DAY + 120_000), name).toBe("refund_failed");
         expect(await row(id), name).toMatchObject({ status: "refund_failed", reasonCode: "refund_provider_mismatch", refundId: null, closedAt: null, attentionRequiredAt: expect.any(Date) });
         expect(await refunds(o), name).toEqual([]);
 
@@ -1050,7 +1059,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       }
     });
 
-    it("an opened refund that was never sent also ends after a day without a match", async () => {
+    it("an opened refund that was never sent also ends a day after the first mismatch, however old it is", async () => {
       const { o, id } = await cancelledAt50("mismatch-open");
       const b = await bank(o);
       await b.run(id, { driveRefund: undefined });
@@ -1058,10 +1067,37 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       const none = { forProvider: () => null } as never;
       const at = (ms: number) => () => new Date(Date.now() + ms);
       const run = async (now: () => Date) => service({ gateways: none, now, driveRefund: createRefundDriver({ gateways: none, now }).drive }).advance((await row(id)) as never);
-      expect(await run(at(60_000))).toBe("refund_pending");
-      expect(await run(at(24 * 60 * 60_000 + 60_000))).toBe("refund_failed");
+      const DAY = 24 * 60 * 60_000;
+      expect(await run(at(3 * DAY))).toBe("refund_pending");
+      expect(await row(id)).toMatchObject({ status: "refund_pending", reasonCode: "refund_provider_mismatch", attentionRequiredAt: expect.any(Date) });
+      expect(await run(at(3 * DAY + 60_000))).toBe("refund_pending");
+      // It matches again while the provider takes no refund: the flag is over, and the next mismatch is a first one.
+      const down = await bank(o, ["down"], at(3 * DAY + 120_000));
+      expect(await down.run(id)).toBe("refund_pending");
+      expect(await row(id)).toMatchObject({ reasonCode: null, attentionRequiredAt: null });
+      expect(await run(at(4 * DAY + 60_000))).toBe("refund_pending");
+      expect(await run(at(5 * DAY))).toBe("refund_pending");
+      expect(await run(at(5 * DAY + 120_000))).toBe("refund_failed");
       expect(await row(id)).toMatchObject({ status: "refund_failed", reasonCode: "refund_provider_mismatch", attentionRequiredAt: expect.any(Date) });
       expect(await refunds(o)).toMatchObject([{ status: "failed", providerRefundId: null }]);
+    });
+
+    it("two refunds at the provider with our reference, or one with another amount: nothing is sent and staff are told once", async () => {
+      for (const [i, amounts] of [[HALF, HALF], [HALF - 1n]].entries()) {
+        const { o, id } = await cancelledAt50(`reference-${i}`);
+        const b = await bank(o);
+        await b.run(id, { driveRefund: undefined });
+        const [mine] = await refunds(o);
+        for (const amount of amounts) b.own(mine.idempotencyKey, amount, "pending");
+        expect(await b.run(id)).toBe("refund_pending");
+        expect(await row(id)).toMatchObject({ status: "refund_pending", reasonCode: "refund_reference_mismatch", attentionRequiredAt: expect.any(Date) });
+        // Staff clear it: not raised again for the same reason.
+        await prisma.cancellationRequest.update({ where: { id }, data: { attentionRequiredAt: null } });
+        expect(await b.run(id)).toBe("refund_pending");
+        expect((await row(id)).attentionRequiredAt).toBeNull();
+        expect(b.refund).not.toHaveBeenCalled();
+        expect(await refunds(o)).toMatchObject([{ status: "requested" }]);
+      }
     });
 
     it("close_manual_request's read marks a booking TravelDesk shows cancelled, as the check does; still booked changes nothing", async () => {

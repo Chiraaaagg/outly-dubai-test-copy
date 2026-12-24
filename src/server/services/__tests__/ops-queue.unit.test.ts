@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cancellationReason,
   clearAttentionRefusal,
   detailHref,
   maskedContact,
@@ -38,6 +39,21 @@ function row(key: string, since: string): QueueRow {
 }
 
 describe("ops queue helpers", () => {
+  it("a cancellation reason that asks staff to act shows only while the request waits on TravelDesk", () => {
+    const manual = { reasonCode: "manual_supplier_cancel" };
+    expect(cancellationReason({ ...manual, status: "requested" }, "confirmed")).toBe("Ask TravelDesk to cancel it by hand");
+    expect(cancellationReason({ ...manual, status: "requested" }, "cancelled")).toBeNull();
+    for (const status of ["refund_pending", "refunded", "refused"]) {
+      expect(cancellationReason({ ...manual, status }, "cancelled"), status).toBeNull();
+      expect(cancellationReason({ status, reasonCode: "cancel_near_deadline" }, "cancelled"), status).toBeNull();
+      expect(cancellationReason({ status, reasonCode: "cancel_near_start" }, "cancelled"), status).toBeNull();
+    }
+    // Why a request ended still shows, and so does a code without a label.
+    expect(cancellationReason({ status: "refused", reasonCode: "supplier_refused_manual" }, "confirmed")).toBe("TravelDesk refused to cancel");
+    expect(cancellationReason({ status: "refunded", reasonCode: "some_code" }, "cancelled")).toBe("some_code");
+    expect(cancellationReason({ status: "requested", reasonCode: null }, undefined)).toBeNull();
+  });
+
   it("labels every state as text with a tone, and falls back to the code for an unknown one", () => {
     expect(stateLabel("supplier_booking", "outcome_unknown")).toEqual({ label: "Outcome unknown", tone: "danger" });
     expect(stateLabel("payment_saga", "capture_unknown").label).toBe("Capture outcome unknown");

@@ -207,6 +207,9 @@ async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): P
 /** Written with every move into `confirmed`. `confirmedAt` is no proof: it is also set when a booking starts to wait for an external supplier. */
 const WAS_CONFIRMED = { where: { kind: "state_change", toState: "confirmed" }, take: 1, select: { id: true } } satisfies Prisma.SupplierBooking$eventsArgs;
 
+/** `cancellation_requests.status` while the operator has not answered. */
+export const CANCEL_WAITING = ["requested", "cancelling", "cancel_unverified"];
+
 const LINK_ORDER_SELECT = {
   id: true,
   reference: true,
@@ -220,7 +223,13 @@ const LINK_ORDER_SELECT = {
       payment: { select: { gatewayPaymentId: true, authorizedAt: true, capturedMinor: true, refundedMinor: true, refunds: { select: { status: true } } } },
     },
   },
-  items: { select: { supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true, events: WAS_CONFIRMED } } } },
+  items: {
+    select: {
+      // Open, and not answered by the operator yet. A request to our team alone cancels nothing.
+      cancellationRequests: { where: { kind: "supported", closedAt: null, status: { in: CANCEL_WAITING } }, take: 1, select: { id: true } },
+      supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true, events: WAS_CONFIRMED } },
+    },
+  },
   staffAuthorisations: { select: { revokeReason: true } },
 } satisfies Prisma.OrderSelect;
 type LinkOrder = Prisma.OrderGetPayload<{ select: typeof LINK_ORDER_SELECT }>;
@@ -245,8 +254,9 @@ async function ordersOf(db: DeskDb, linkId: string): Promise<LinkOrders> {
   return { bound: orders.find(isBound) ?? null, open: orders.find((o) => o.status === "pending_payment" && !isBound(o)) ?? null };
 }
 
-/** The booking is held at the supplier, also while a cancel is being asked. */
-const HELD = new Set(["confirmed", "cancelling", "cancel_unverified", "cancel_refused"]);
+/** The booking is held at the supplier. A refused cancellation leaves it as it was. */
+const HELD = new Set(["confirmed", "cancel_refused"]);
+const CANCELLING = new Set(["cancelling", "cancel_unverified"]);
 const NOT_BOOKED = new Set(["rejected", "not_created", "expired", "cancelled"]);
 
 /** What the client is told about a paid order. Never better than what is stored: an unclear answer stays "paid". Pure. */
@@ -260,6 +270,9 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   const wasBooked = o.items.some((i) => i.supplierBookings[0]?.state === "cancelled" && i.supplierBookings[0].events.length > 0);
   const refunding: PayLinkState = wasBooked ? "cancelled_refunding" : "not_booked_refunded";
   if (saga === "refund_pending" || saga === "refunded") return refunding;
+
+  // Also while the operator's answer is unclear, or the refund has not started yet.
+  if (o.items.some((i) => i.cancellationRequests.length > 0 || CANCELLING.has(i.supplierBookings[0]?.state ?? ""))) return "cancelling";
 
   const bookings = o.items.map((i) => i.supplierBookings[0]?.state ?? "");
   const held = bookings.filter((s) => HELD.has(s)).length;
