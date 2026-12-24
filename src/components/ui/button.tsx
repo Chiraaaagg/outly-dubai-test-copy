@@ -84,7 +84,8 @@ export function Button({
       className={classes({ variant, size, block, className, children })}
     >
       {loading && <Spinner />}
-      <span className={cn(loading && "opacity-90")}>
+      {/* The label's own row: without it an icon beside the text drops onto a line above it. Same gap as the button. */}
+      <span className={cn("inline-flex items-center justify-center gap-2 [&>svg]:shrink-0", loading && "opacity-90")}>
         {loading ? (loadingLabel ?? children) : children}
       </span>
     </button>

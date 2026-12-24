@@ -371,7 +371,7 @@ export function FilterToolbar({ resultCount }: { resultCount: number }) {
 
   return (
     <>
-      <div className="sticky top-[7.5rem] z-30 -mx-4 mb-4 flex gap-2 border-b border-ink-200 bg-sand/95 px-4 py-2.5 backdrop-blur lg:static lg:mx-0 lg:border-0 lg:bg-transparent lg:px-0 lg:py-0">
+      <div className="sticky top-[7.5rem] z-30 -mx-4 mb-4 flex flex-wrap gap-2 border-b border-ink-200 bg-sand/95 px-4 py-2.5 backdrop-blur lg:static lg:mx-0 lg:border-0 lg:bg-transparent lg:px-0 lg:py-0">
         <Button
           variant="outline"
           size="sm"
@@ -381,7 +381,7 @@ export function FilterToolbar({ resultCount }: { resultCount: number }) {
           <SlidersHorizontal className="h-4 w-4" />
           Filters
           {count > 0 && (
-            <span className="ml-0.5 rounded-full bg-sun-500 px-1.5 text-xs font-bold tnum text-ink-900">
+            <span className="rounded-full bg-sun-500 px-1.5 text-xs font-bold tnum text-ink-900">
               {count}
             </span>
           )}
