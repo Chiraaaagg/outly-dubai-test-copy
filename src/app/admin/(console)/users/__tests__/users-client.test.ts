@@ -21,7 +21,7 @@ vi.mock("@/app/admin/_actions/users", () => ({
   resetCredentialsAction: async () => null,
 }));
 
-const { CreateUserForm, isTotpError, ResetCredentialsForm, TOTP_CODE_REFUSALS, TotpField } = await import("../users-client");
+const { CreateUserForm, EditUserForm, isTotpError, reasonNotRoutable, ResetCredentialsForm, TOTP_CODE_REFUSALS, TotpField } = await import("../users-client");
 
 const failed = (code: string, fields?: Record<string, string>, message = "x") => ({ ok: false as const, code, message, fields });
 
@@ -135,5 +135,43 @@ describe("Create and Reset forms keep what was typed after a failed save", () =>
     expect(resetBox).toContain('type="checkbox"');
     expect(resetBox).not.toContain("checked");
     expect(tagWithId(html, "r-totp")).toContain('aria-describedby="r-totp-hint"');
+  });
+});
+
+describe("Desk staff", () => {
+  const deskAgent = {
+    id: "00000000-0000-7000-8000-000000000002",
+    email: "desk@example.test",
+    fullName: "Test Desk",
+    status: "active" as const,
+    totpEnabled: true,
+    whatsappDisplayName: null,
+    photoUrl: null,
+    lastLoginAt: null,
+    roles: ["desk_agent"],
+    routable: false,
+    availability: null,
+  };
+  const roleOptions = [
+    { code: "agent", label: "Agent" },
+    { code: "desk_agent", label: "Desk agent" },
+    { code: "desk_approver", label: "Desk manager" },
+  ];
+  const edit = (roles: string[]) => renderToStaticMarkup(createElement(EditUserForm, { user: { ...deskAgent, roles }, roleOptions, onDone: () => {} }));
+
+  it("both forms say that the tick in Settings comes after the role", () => {
+    const create = renderToStaticMarkup(createElement(CreateUserForm, { roleOptions, onDone: () => {} }));
+    for (const html of [create, edit(["desk_agent"])]) expect(html).toContain("then tick their name in Settings under Who can take payments");
+  });
+
+  it("with no role left, the edit form says how to remove someone", () => {
+    expect(edit([])).toContain("To remove someone, keep a role and set Account status to Suspended.");
+    expect(edit(["desk_agent"])).not.toContain("To remove someone");
+  });
+
+  it("a Desk-only account is not reported as a routing fault, but a missing two-factor still is", () => {
+    expect(reasonNotRoutable(deskAgent)).toContain("Has a Desk role but no role that receives website inquiries");
+    expect(reasonNotRoutable({ ...deskAgent, totpEnabled: false })).toContain("Two-factor enrolment is not finished");
+    expect(reasonNotRoutable({ ...deskAgent, roles: ["finance"] })).toContain("No role that receives inquiries");
   });
 });

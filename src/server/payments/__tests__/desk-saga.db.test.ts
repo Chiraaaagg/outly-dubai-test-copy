@@ -402,6 +402,32 @@ describe.skipIf(!dbEnabled)("Staff Desk orders in the payment saga (disposable d
       expect(x.engine.confirmsSent).toBe(1);
     });
 
+    it("one analytics row per paid sale, by QR and by link, however often Stripe and the jobs report the payment; none before the capture", async () => {
+      const x = await deskHarness();
+      for (const [sale, wayToPay] of [[{ currency: "AED" }, "qr"], [{ currency: "INR", link: true }, "link"]] as const) {
+        const c = await deskSale(x, sale);
+        const events = () => prisma.analyticsEvent.findMany({ where: { orderId: c.orderId } });
+        const pi = await pay(x, c.cs);
+        expect(await events()).toHaveLength(0);
+        await reserved(x, c.itemIds[0]);
+        await answered(x, c.itemIds[0]);
+        await deliver(x, "checkout.session.completed", { id: c.cs, object: "checkout.session", payment_intent: pi, status: "complete" });
+        await x.saga.advance(c.sagaId);
+        const rows = await events();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          name: "desk_sale_paid",
+          rail: "assisted",
+          valueMinor: c.totalMinor,
+          currency: sale.currency,
+          props: { sale_channel: "staff_desk", way_to_pay: wayToPay },
+          forwardedGa4: false,
+          forwardedPosthog: false,
+          forwardedMeta: false,
+        });
+      }
+    });
+
     it("a second order of the same lead confirms too and leaves the lead on its first order", async () => {
       const x = await deskHarness();
       const first = await deskSale(x);

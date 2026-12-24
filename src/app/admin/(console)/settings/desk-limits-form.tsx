@@ -69,6 +69,11 @@ export function DeskLimitsForm({ current, staff }: { current: DeskLimitsView | n
             The Desk cannot take payments until you save them.
           </Alert>
         )}
+        {current && !staff.some((s) => current.pilotStaffIds.includes(s.id)) && (
+          <Alert tone="warning" title="Nobody can take payments yet">
+            Tick at least one person under Who can take payments, then save.
+          </Alert>
+        )}
 
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {number("approvalFromTotalAedMinor", "Manager approves from (AED)", v.approvalFrom, { min: 1, max: 2500, hint: "2,500 or less" })}
@@ -82,11 +87,12 @@ export function DeskLimitsForm({ current, staff }: { current: DeskLimitsView | n
           {number("staffReadsPerMinute", "Price checks per minute", v.readsPerMinute, { max: 600, step: "1" })}
         </div>
 
-        <fieldset>
+        <fieldset aria-describedby="dl-staff-hint">
           <legend className="text-sm font-semibold text-ink-800">Who can take payments</legend>
-          {staff.length === 0 ? (
-            <p className="mt-1 text-sm text-ink-600">Nobody has a Desk role yet. Give one under Users.</p>
-          ) : (
+          <p id="dl-staff-hint" className="mt-1 text-sm text-ink-600">
+            To add someone, give them the Desk agent or Desk manager role under Users first. Their name then shows here. A manager who only approves sales needs no tick.
+          </p>
+          {staff.length > 0 && (
             <div className="mt-1 grid gap-x-4 sm:grid-cols-2">
               {staff.map((s) => (
                 <label key={s.id} className="flex min-h-11 items-center gap-2.5 text-sm text-ink-800">

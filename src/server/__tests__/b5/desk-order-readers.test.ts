@@ -230,17 +230,45 @@ describe.skipIf(!dbEnabled)("Desk orders in the existing readers", () => {
   });
 
   describe("analytics", () => {
-    it("records nothing for a Desk sale, and still records a website sale", async () => {
+    it("records a paid Desk sale once under its own name, in no website count and never forwarded; a website sale as before", async () => {
+      const { forwarders } = await import("@/server/analytics/forwarders");
+      const { analyticsRepo } = await import("@/server/repositories/analytics.repo");
+      const forward = vi.spyOn(forwarders, "forward");
+      const range = { from: new Date(Date.now() - 86_400_000), to: new Date(Date.now() + 86_400_000) };
+      const websiteCounts = async () => ({ reconciliation: await analyticsRepo.reconciliation(range), daily: await analyticsRepo.daily(range), funnel: await analyticsRepo.funnel(range) });
       const o = await desk("analytics");
+      const before = await websiteCounts();
       expect(await analytics.emitVerified({ name: "payment_captured", orderId: o.id })).toBe("skipped");
       expect(await analytics.emitVerified({ name: "supplier_confirmed", orderId: o.id, orderItemId: o.itemId })).toBe("skipped");
       expect(await analytics.emitBookingConfirmed(o.id)).toBe("failed");
       await prisma.order.update({ where: { id: o.id }, data: { status: "partially_confirmed" } });
       expect(await analytics.emitIfPartiallyFulfilled(o.id)).toBe("skipped");
-      expect(await prisma.analyticsEvent.count({ where: { orderId: o.id } })).toBe(0);
+      // The same capture seen again, by a repeated webhook or a job run.
+      expect(await analytics.emitVerified({ name: "payment_captured", orderId: o.id })).toBe("skipped");
+      expect(await analytics.emitDeskSalePaid(o.id)).toBe("duplicate");
+      const order = await prisma.order.findUniqueOrThrow({ where: { id: o.id } });
+      const rows = await prisma.analyticsEvent.findMany({ where: { orderId: o.id } });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        name: "desk_sale_paid",
+        eventId: `desk_sale_paid:${o.id}`,
+        source: "server",
+        rail: "assisted",
+        currency: order.currency,
+        valueMinor: order.currency === "INR" ? order.totalInr : order.totalAed,
+        props: { sale_channel: "staff_desk", way_to_pay: "qr" },
+        inquiryId: null,
+        sessionId: null,
+        anonId: null,
+      });
+      expect(await websiteCounts()).toEqual(before);
+      expect(forward).not.toHaveBeenCalled();
+      forward.mockRestore();
 
       const website = await confirmed("analytics-website");
       expect(await analytics.emitVerified({ name: "payment_captured", orderId: website.id })).toBe("recorded");
+      expect(await analytics.emitDeskSalePaid(website.id)).toBe("failed");
+      expect(await prisma.analyticsEvent.count({ where: { orderId: website.id, name: "desk_sale_paid" } })).toBe(0);
     });
   });
 

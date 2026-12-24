@@ -95,6 +95,18 @@ describe("skipReason", () => {
   });
 });
 
+describe("a staff Desk sale", () => {
+  it("is on no list and gets no payload, with consent and every join key present", () => {
+    const sale = ev({ name: "desk_sale_paid", eventId: `desk_sale_paid:${ORDER_ID}`, rail: "assisted" });
+    for (const [name, list] of Object.entries(FORWARD_EVENTS)) {
+      expect(list.has("desk_sale_paid"), name).toBe(false);
+      expect(skipReason(name as keyof typeof FORWARD_EVENTS, sale, consented), name).toBe("not_listed");
+    }
+    expect(buildGa4Payload(sale, consented)).toBeNull();
+    expect(buildPosthogPayload(sale, consented, "phc_test", PH_UUID)).toBeNull();
+  });
+});
+
 describe("id shapes", () => {
   it("accepts GA ids and the first-party aid only in their own shapes", () => {
     expect(cleanGaClientId(" 1234567890.1700000000 ")).toBe("1234567890.1700000000");

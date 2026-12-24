@@ -20,8 +20,10 @@ import type { PaymentRail } from "../contracts";
  *    configured rail (owner decision, 3 November 2026).
  *  - `STRIPE_DESK_ONLY_RAILS` (plan 31 §2.27) names rails of that account the
  *    website's own checkout must not use; staff payments still may. Empty (the
- *    default) restricts nothing. A malformed list refuses Stripe like any
- *    other problem, so a typo can never open a rail on the website.
+ *    default) restricts nothing. A malformed list does not refuse Stripe: the
+ *    website then keeps the default rail only (`aed_card`) and every other
+ *    rail counts as Desk-only, so a typo can neither stop card payments on the
+ *    website nor open any other rail there. `stripeDeskOnlyRailsProblem` reports it.
  *  - No `NEXT_PUBLIC_*STRIPE*SECRET*` variable may exist. Hosted Checkout
  *    needs no publishable key, so none is declared.
  *
@@ -62,7 +64,7 @@ export interface StripeConfig {
   timeoutMs: number;
 }
 
-function modeOf(env: StripeEnvSlice): StripeMode | null {
+function modeOf(env: Pick<StripeEnvSlice, "PAYMENTS_STRIPE">): StripeMode | null {
   const raw = env.PAYMENTS_STRIPE?.trim();
   if (raw === undefined || raw === "") return "off";
   return raw === "off" || raw === "test" || raw === "live" ? raw : null;
@@ -73,9 +75,20 @@ export function stripeRails(env: Pick<StripeEnvSlice, "STRIPE_RAILS">): PaymentR
   return railList(env.STRIPE_RAILS, STRIPE_DEFAULT_RAILS);
 }
 
-/** The rails only the staff Desk may use (none by default), or null when the list is malformed. */
-export function stripeDeskOnlyRails(env: Pick<StripeEnvSlice, "STRIPE_DESK_ONLY_RAILS">): PaymentRail[] | null {
-  return railList(env.STRIPE_DESK_ONLY_RAILS, []);
+/** The rails only the staff Desk may use: none by default, and every rail but the default one when the list is malformed. */
+export function stripeDeskOnlyRails(env: Pick<StripeEnvSlice, "STRIPE_DESK_ONLY_RAILS">): PaymentRail[] {
+  return railList(env.STRIPE_DESK_ONLY_RAILS, []) ?? STRIPE_RAILS_ALLOWED.filter((r) => !STRIPE_DEFAULT_RAILS.includes(r));
+}
+
+/**
+ * What is wrong with `STRIPE_DESK_ONLY_RAILS`, or null. Kept apart from
+ * `stripeConfigProblems` because it never refuses Stripe. Null while Stripe is
+ * off: the list then decides nothing. Never repeats the value.
+ */
+export function stripeDeskOnlyRailsProblem(env: Pick<StripeEnvSlice, "PAYMENTS_STRIPE" | "STRIPE_DESK_ONLY_RAILS">): string | null {
+  const mode = modeOf(env);
+  if (mode === null || mode === "off" || railList(env.STRIPE_DESK_ONLY_RAILS, []) !== null) return null;
+  return `STRIPE_DESK_ONLY_RAILS must be empty or a comma list of distinct values from: ${STRIPE_RAILS_ALLOWED.join(", ")}; until it is fixed the website takes ${STRIPE_DEFAULT_RAILS.join(", ")} only`;
 }
 
 function railList(value: string | undefined, fallback: readonly PaymentRail[]): PaymentRail[] | null {
@@ -130,7 +143,6 @@ export function stripeConfigProblems(env: StripeEnvSlice): string[] {
   else if (!/^acct_[A-Za-z0-9]{1,64}$/.test(account)) problems.push("STRIPE_ACCOUNT_ID must be an acct_ id");
 
   if (stripeRails(env) === null) problems.push(`STRIPE_RAILS must be a comma list of distinct values from: ${STRIPE_RAILS_ALLOWED.join(", ")}`);
-  if (stripeDeskOnlyRails(env) === null) problems.push(`STRIPE_DESK_ONLY_RAILS must be empty or a comma list of distinct values from: ${STRIPE_RAILS_ALLOWED.join(", ")}`);
   return problems;
 }
 

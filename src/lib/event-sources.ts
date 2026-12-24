@@ -17,6 +17,8 @@
  *    are stored (`document.service.ts`, B5).
  *  These five go through `analyticsService.emitVerified` and are not
  *  forwarded to Meta, GA4 or PostHog (owner decision pending).
+ *  - `desk_sale_paid`: a paid staff Desk sale (`analyticsService.emitDeskSalePaid`),
+ *    never forwarded.
  *  - `booking_confirmed`: the business conversion, meaning "order paid".
  *    Assisted orders: `inquiryService.convertToOrder`. Instant orders:
  *    `analyticsService.emitBookingConfirmed`, called by the payment saga
@@ -34,6 +36,7 @@ export const SERVER_ONLY_EVENT_NAMES: ReadonlySet<string> = new Set([
   "supplier_confirmed",
   "ticket_ready",
   "order_partially_fulfilled",
+  "desk_sale_paid",
   "booking_confirmed",
   "inquiry_acknowledged",
   "inquiry_first_response",

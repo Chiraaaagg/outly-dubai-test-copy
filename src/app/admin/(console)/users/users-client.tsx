@@ -37,11 +37,15 @@ interface RoleOption {
 const AVAILABILITY_TONE = { available: "success", busy: "warning", away: "neutral", offline: "neutral" } as const;
 
 /** Why an account will never be handed an inquiry — shown on the "not routable" pill. */
-function reasonNotRoutable(u: UserRow): string {
+export function reasonNotRoutable(u: UserRow): string {
   if (u.status !== "active") return "The account is suspended.";
   if (!u.totpEnabled) return "Two-factor enrolment is not finished, so lead routing and the assign picker skip this user.";
+  if (u.roles.some((r) => r === "desk_agent" || r === "desk_approver")) return "Has a Desk role but no role that receives website inquiries. Nothing to fix if that is intended.";
   return "No role that receives inquiries (agent, agent lead, ops or admin).";
 }
+
+/** The schema's own words for an empty list are not for people. */
+const NO_ROLE = "Choose at least one role. To remove someone, keep a role and set Account status to Suspended.";
 
 export function UsersClient({ users, roleOptions }: { users: UserRow[]; roleOptions: RoleOption[] }) {
   const [creating, setCreating] = useState(false);
@@ -223,7 +227,7 @@ function useSpentCodeReset(state: FailedResult | { ok: true } | null) {
  */
 function RoleCheckboxes({ roleOptions, selected, error, onToggle }: { roleOptions: RoleOption[]; selected?: string[]; error?: string; onToggle?: (code: string, checked: boolean) => void }) {
   return (
-    <fieldset className="space-y-1.5">
+    <fieldset className="space-y-1.5" aria-describedby="roles-hint">
       <legend className="text-sm font-semibold text-ink-800">Roles</legend>
       <div className="grid grid-cols-2 gap-1.5">
         {roleOptions.map((r) => (
@@ -241,6 +245,9 @@ function RoleCheckboxes({ roleOptions, selected, error, onToggle }: { roleOption
           </label>
         ))}
       </div>
+      <p id="roles-hint" className="text-xs text-ink-500">
+        Desk agent sells on the Desk. Desk manager sells and approves. To let them take payments, save here, then tick their name in Settings under Who can take payments. Leave Agent unticked for someone who only works on the Desk.
+      </p>
       {error && (
         <p className="text-xs font-semibold text-[var(--color-danger)]" role="alert">
           {error}
@@ -313,7 +320,7 @@ export function CreateUserForm({ roleOptions, onDone }: { roleOptions: RoleOptio
     return (
       <div className="space-y-4">
         <Alert tone="success" title="User created">
-          Share this one-time password now, it is not shown again. They will set up two-factor on first sign-in.
+          Share this one-time password now, it is not shown again. They sign in at /admin/login and set up two-factor on first sign-in. If they work on the Desk, tick their name next in Settings under Who can take payments.
         </Alert>
         <div className="rounded-[var(--radius-control)] border border-ink-200 bg-shell/60 p-3.5">
           <p className="text-xs font-semibold uppercase tracking-wider text-ink-500">Temporary password</p>
@@ -337,7 +344,7 @@ export function CreateUserForm({ roleOptions, onDone }: { roleOptions: RoleOptio
       <FormField label="Work email" htmlFor="c-email" required error={fields.email}>
         <input id="c-email" name="email" type="email" required className={INPUT_CLASS} />
       </FormField>
-      <RoleCheckboxes roleOptions={roleOptions} selected={["agent"]} error={fields.roles} />
+      <RoleCheckboxes roleOptions={roleOptions} selected={["agent"]} error={fields.roles && fields.roles !== "Unknown role" ? "Choose at least one role." : fields.roles} />
       <FormField label="Customer-facing name" htmlFor="c-wa" hint="Shown to customers on the confirmation page. Defaults to the first name." error={fields.whatsappDisplayName}>
         <input id="c-wa" name="whatsappDisplayName" className={INPUT_CLASS} />
       </FormField>
@@ -374,7 +381,7 @@ function sameRoles(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((r) => b.includes(r));
 }
 
-function EditUserForm({ user, roleOptions, onDone }: { user: UserRow; roleOptions: RoleOption[]; onDone: () => void }) {
+export function EditUserForm({ user, roleOptions, onDone }: { user: UserRow; roleOptions: RoleOption[]; onDone: () => void }) {
   const [state, action, pending] = useActionState<UpdateUserResult | null, FormData>(updateUserAction, null);
   const fields = state && !state.ok ? state.fields ?? {} : {};
   const a = user.availability;
@@ -435,8 +442,8 @@ function EditUserForm({ user, roleOptions, onDone }: { user: UserRow; roleOption
         <input id="e-fullName" name="fullName" defaultValue={user.fullName} className={INPUT_CLASS} data-autofocus />
       </FormField>
       <div className="grid grid-cols-2 gap-3">
-        <FormField label="Account status" htmlFor="e-status" hint="Suspending signs them out everywhere." error={fields.status}>
-          <select id="e-status" name="status" value={status} onChange={(e) => setStatus(e.target.value as UserRow["status"])} className={INPUT_CLASS}>
+        <FormField label="Account status" htmlFor="e-status" hint="Suspending signs them out everywhere. A Desk manager can hand their open Desk bookings to a colleague." error={fields.status}>
+          <select id="e-status" aria-describedby={fields.status ? "e-status-error" : "e-status-hint"} name="status" value={status} onChange={(e) => setStatus(e.target.value as UserRow["status"])} className={INPUT_CLASS}>
             <option value="active">Active</option>
             <option value="suspended">Suspended</option>
           </select>
@@ -450,7 +457,7 @@ function EditUserForm({ user, roleOptions, onDone }: { user: UserRow; roleOption
           </select>
         </FormField>
       </div>
-      <RoleCheckboxes roleOptions={roleOptions} selected={roles} error={fields.roles} onToggle={toggleRole} />
+      <RoleCheckboxes roleOptions={roleOptions} selected={roles} error={roles.length === 0 ? NO_ROLE : fields.roles} onToggle={toggleRole} />
       <FormField label="Customer-facing name" htmlFor="e-wa" error={fields.whatsappDisplayName}>
         <input id="e-wa" name="whatsappDisplayName" defaultValue={user.whatsappDisplayName ?? ""} className={INPUT_CLASS} />
       </FormField>

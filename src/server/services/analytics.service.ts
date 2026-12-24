@@ -43,6 +43,11 @@ import { analyticsRepo, type DateRange, type FunnelReport, type ReconciliationRo
  * contact, a code, a token or an amount). They are NOT forwarded to Meta,
  * GA4 or PostHog: `UNFORWARDED_SERVER_EVENTS` keeps them in our own table
  * until the owner decides how ad conversions change.
+ *
+ * Desk sales (doc 31 §2.24): a paid order sold on the staff Desk is one row
+ * of its own, `desk_sale_paid` (`emitDeskSalePaid`), on the same terms: our
+ * table (and its warehouse copy) only, never forwarded, no contact, code, cost
+ * or margin. Its own name and rail `assisted` keep it out of every website count.
  */
 
 export interface ServerEventInput {
@@ -124,12 +129,16 @@ export const VERIFIED_EVENT_PROPS = Object.freeze({
 
 export type VerifiedEventName = keyof typeof VERIFIED_EVENT_PROPS;
 
+/** A paid order sold on the staff Desk. Not a website conversion, and never to be forwarded anywhere. */
+export const DESK_SALE_PAID_EVENT = "desk_sale_paid";
+
 /**
  * Server events kept out of every forwarder (Meta CAPI, GA4, PostHog). The
  * forwarder owner's hook: remove a name from this set in the same change
- * that maps it in `analytics/forwarders.ts`.
+ * that maps it in `analytics/forwarders.ts`. `desk_sale_paid` stays here for
+ * good.
  */
-export const UNFORWARDED_SERVER_EVENTS: ReadonlySet<string> = new Set(Object.keys(VERIFIED_EVENT_PROPS));
+export const UNFORWARDED_SERVER_EVENTS: ReadonlySet<string> = new Set([...Object.keys(VERIFIED_EVENT_PROPS), DESK_SALE_PAID_EVENT]);
 
 const PROP_CODE = /^[A-Za-z0-9_.:-]{1,80}$/;
 
@@ -221,8 +230,9 @@ export const analyticsService = {
    * id>`, unique with `source`), so a repeat is `duplicate`. Value and
    * currency are the order total in the charged currency. Props hold counts
    * and codes only, never the order reference, a contact or an amount
-   * breakdown. A Desk sale (rail `assisted`, doc 31 §2.23) is not a website
-   * conversion: nothing is recorded or forwarded for it here. Never throws,
+   * breakdown. A Desk sale (rail `assisted`, doc 31 §2.24) is not a website
+   * conversion: nothing is recorded or forwarded for it here, it has its own
+   * event (`emitDeskSalePaid`). Never throws,
    * so it can neither fail nor undo the saga.
    */
   async emitBookingConfirmed(orderId: string, occurredAt: Date = new Date()): Promise<"recorded" | "duplicate" | "failed"> {
@@ -268,6 +278,50 @@ export const analyticsService = {
   },
 
   /**
+   * `desk_sale_paid`: one row in our own table for a paid order sold on the
+   * staff Desk (doc 31 §2.24). Called by `emitVerified` when the payment saga
+   * reports the order's verified full capture. At most once per order: the event id is
+   * stable, so a repeated webhook or job run is `duplicate`. Holds the order
+   * id, the total in the charged currency and the way to pay (`link` when the
+   * order was opened from a payment link, else `qr`); never the reference, a
+   * contact, a ticket code, the supplier cost or the margin. It never reaches
+   * the forwarders. Written after the payment commits, so a crash in between loses
+   * it, and it stays after a refund: take money totals from orders. `failed` for
+   * an order that is not a Desk sale. Never throws.
+   */
+  async emitDeskSalePaid(orderId: string, occurredAt: Date = new Date()): Promise<"recorded" | "duplicate" | "failed"> {
+    try {
+      const order = await prisma.order.findFirst({
+        where: { id: orderId, items: { some: { fulfilmentOrigin: "staff_desk" } } },
+        select: { currency: true, totalInr: true, totalAed: true, staffAuthorisations: { where: { payLinkId: { not: null } }, select: { id: true }, take: 1 } },
+      });
+      if (!order) return "failed";
+      const written = await prisma.analyticsEvent.createMany({
+        data: [
+          {
+            id: uuidv7(),
+            eventId: `${DESK_SALE_PAID_EVENT}:${orderId}`,
+            name: DESK_SALE_PAID_EVENT,
+            occurredAt,
+            orderId,
+            rail: "assisted",
+            valueMinor: order.currency === "INR" ? order.totalInr : order.totalAed,
+            currency: order.currency,
+            props: { sale_channel: "staff_desk", way_to_pay: order.staffAuthorisations.length ? "link" : "qr" },
+            source: "server",
+            environment: env().APP_ENV,
+          },
+        ],
+        skipDuplicates: true,
+      });
+      return written.count === 0 ? "duplicate" : "recorded";
+    } catch {
+      log.warn("analytics.desk_sale_emit_failed", { orderId });
+      return "failed";
+    }
+  },
+
+  /**
    * Retries forwarding of released server rows younger than 71 hours, inside
    * the forwarders' time budget. Called by the inquiry sweep (every 5
    * minutes). Never throws.
@@ -288,7 +342,8 @@ export const analyticsService = {
    * so it can neither fail nor undo a money or document transition.
    *
    * These events count website sales, so an order sold on the staff Desk is
-   * `skipped` (doc 31 §2.23). The item's origin decides, not the order's
+   * `skipped` (doc 31 §2.24); its `payment_captured` records the Desk's own
+   * `desk_sale_paid` instead. The item's origin decides, not the order's
    * rail: a converted lead keeps recording as before.
    */
   async emitVerified(input: VerifiedEventInput): Promise<"recorded" | "duplicate" | "failed" | "skipped"> {
@@ -296,7 +351,10 @@ export const analyticsService = {
       const e = env();
       const order = await prisma.order.findUnique({ where: { id: input.orderId }, select: { reference: true, items: { where: { fulfilmentOrigin: "staff_desk" }, select: { id: true }, take: 1 } } });
       if (!order) return "failed";
-      if (order.items.length) return "skipped";
+      if (order.items.length) {
+        if (input.name === "payment_captured") await analyticsService.emitDeskSalePaid(input.orderId, input.occurredAt);
+        return "skipped";
+      }
       const scope = input.orderItemId ?? input.orderId;
       const props = verifiedProps(input.name, { ...input.props, order_reference: order.reference, order_item_id: input.orderItemId ?? undefined });
       // ON CONFLICT DO NOTHING: (event_id, source) is unique, so a repeat is an answer, not an error.

@@ -9,7 +9,8 @@
  *    them again from the server would count every event twice.
  *  - Each forwarder has its own event-name allow-list (`FORWARD_EVENTS`).
  *    Anything not named there is never sent. The five verified money events
- *    (`payment_authorized` ... `order_partially_fulfilled`) are on no list.
+ *    (`payment_authorized` ... `order_partially_fulfilled`) and the staff
+ *    Desk's `desk_sale_paid` are on no list.
  *  - Only when the order or inquiry stored measurement consent as true at the
  *    time (`analyticsConsent`), and the destination's join key is known.
  *  - Every payload is built from an explicit field list: the order id, value,

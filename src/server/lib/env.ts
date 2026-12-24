@@ -1,6 +1,6 @@
 import "server-only";
 import { z } from "zod";
-import { stripeConfigProblems } from "../payments/stripe/stripe.config";
+import { stripeConfigProblems, stripeDeskOnlyRailsProblem } from "../payments/stripe/stripe.config";
 import { traveldeskConfigProblems } from "../suppliers/traveldesk/traveldesk.config";
 import { crmConfigFrom, crmConfigProblems, crmScopeProblems } from "../crm/crm.config";
 import { crmReturnProblems } from "../crm/crm.return.config";
@@ -602,8 +602,8 @@ const schema = z.object({
   STRIPE_RAILS: optionalStr,
   /**
    * Comma list of rails only the staff Desk may use (doc 31 §2.27): the website's
-   * own checkout refuses them. Empty (default) restricts nothing. A malformed list
-   * refuses Stripe, so a typo never opens a rail on the website.
+   * own checkout refuses them. Empty (default) restricts nothing. With a malformed
+   * list the website keeps `aed_card` only, so a typo never opens another rail there.
    */
   STRIPE_DESK_ONLY_RAILS: optionalStr,
 
@@ -741,6 +741,8 @@ export function assertBootEnv(): string[] {
     for (const p of traveldeskConfigProblems(e)) problems.push(`TravelDesk live but unusable: ${p}`);
   }
   for (const p of stripeConfigProblems(e)) problems.push(`Stripe refused: ${p}`);
+  const deskRails = stripeDeskOnlyRailsProblem(e);
+  if (deskRails) problems.push(`Stripe setting ignored: ${deskRails}`);
   // Group C, A12: the fiscal switch never issues without its go-live start.
   if (e.FISCAL_DOCUMENTS_ENABLED && !e.FISCAL_DOCUMENTS_START_AT) problems.push("FISCAL_DOCUMENTS_ENABLED is on but FISCAL_DOCUMENTS_START_AT is unset or not an ISO time with a zone — no invoice is issued");
   if (e.FISCAL_DOCUMENTS_ENABLED && !e.FISCAL_EMAIL_FROM_AT) problems.push("FISCAL_DOCUMENTS_ENABLED is on but FISCAL_EMAIL_FROM_AT is unset or invalid — no invoice is emailed (set it to the switch-on moment)");

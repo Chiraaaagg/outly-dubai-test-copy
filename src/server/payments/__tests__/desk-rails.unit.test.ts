@@ -44,7 +44,7 @@ const { resetEnvCache } = await import("../../lib/env");
 const { checkoutService, createCheckoutService } = await import("../checkout.service");
 const { configurePaymentGateways, createGatewayRegistry, paymentGateways, publicPaymentGateways, withoutRails } = await import("../registry");
 const { StripeGateway } = await import("../stripe/stripe-gateway");
-const { stripeConfigFrom, stripeConfigProblems, stripeDeskOnlyRails } = await import("../stripe/stripe.config");
+const { stripeConfigFrom, stripeConfigProblems, stripeDeskOnlyRails, stripeDeskOnlyRailsProblem } = await import("../stripe/stripe.config");
 const { ACCOUNT_ID, FakeStripe, TEST_KEY, testConfig, WEBHOOK_SECRET } = await import("./_stripe-fake");
 
 const NOW = new Date("2030-01-10T08:00:00Z");
@@ -52,6 +52,8 @@ const gateway = () => new StripeGateway({ config: testConfig({ rails: ["aed_card
 const NOT_CONFIGURED = expect.objectContaining({ code: "NOT_CONFIGURED" });
 
 const BASE = { APP_ENV: "development" as const, PAYMENTS_STRIPE: "test", STRIPE_SECRET_KEY: TEST_KEY, STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET, STRIPE_ACCOUNT_ID: ACCOUNT_ID };
+
+const MALFORMED = ["inr", "INR_PACB", "inr_pacb,", "inr_pacb,inr_pacb", "inr_pacb;aed_card", "aed_crad"];
 
 const GUEST = "00000000-0000-7000-8000-0000000000a1";
 const QUOTE = "00000000-0000-7000-8000-0000000000b1";
@@ -119,17 +121,69 @@ describe("STRIPE_DESK_ONLY_RAILS", () => {
     expect(stripeDeskOnlyRails({ STRIPE_DESK_ONLY_RAILS: " inr_pacb , aed_card " })).toEqual(["inr_pacb", "aed_card"]);
   });
 
-  it("a malformed list refuses Stripe: a typo never opens the rail on the website", () => {
-    for (const v of ["inr", "INR_PACB", "inr_pacb,", "inr_pacb,inr_pacb", "inr_pacb;aed_card"]) {
-      expect(stripeDeskOnlyRails({ STRIPE_DESK_ONLY_RAILS: v }), v).toBeNull();
-      expect(stripeConfigProblems({ ...BASE, STRIPE_DESK_ONLY_RAILS: v })).toEqual([expect.stringContaining("STRIPE_DESK_ONLY_RAILS must be")]);
-      expect(stripeConfigFrom({ ...BASE, STRIPE_DESK_ONLY_RAILS: v })).toBeNull();
+  it("a malformed list keeps Stripe on and leaves the website its default rail only", () => {
+    for (const v of MALFORMED) {
+      expect(stripeDeskOnlyRails({ STRIPE_DESK_ONLY_RAILS: v }), v).toEqual(["inr_pacb"]);
+      expect(stripeConfigProblems({ ...BASE, STRIPE_DESK_ONLY_RAILS: v }), v).toEqual([]);
+      expect(stripeConfigFrom({ ...BASE, STRIPE_DESK_ONLY_RAILS: v }), v).toEqual(stripeConfigFrom(BASE));
     }
+  });
+
+  it("the problem names the setting, never its value, and only while Stripe is on", () => {
+    for (const v of MALFORMED) expect(stripeDeskOnlyRailsProblem({ ...BASE, STRIPE_DESK_ONLY_RAILS: v }), v).toContain("STRIPE_DESK_ONLY_RAILS must be");
+    // A key pasted into the wrong setting must not be repeated.
+    expect(stripeDeskOnlyRailsProblem({ ...BASE, STRIPE_DESK_ONLY_RAILS: TEST_KEY })).not.toContain(TEST_KEY);
+    for (const v of [undefined, "", "  ", "inr_pacb", "aed_card,inr_pacb"]) expect(stripeDeskOnlyRailsProblem({ ...BASE, STRIPE_DESK_ONLY_RAILS: v }), String(v)).toBeNull();
+    expect(stripeDeskOnlyRailsProblem({ ...BASE, PAYMENTS_STRIPE: "off", STRIPE_DESK_ONLY_RAILS: "inr" })).toBeNull();
   });
 
   it("a valid list changes nothing in the Stripe configuration itself", () => {
     const rails = { ...BASE, STRIPE_RAILS: "aed_card,inr_pacb" };
     expect(stripeConfigFrom({ ...rails, STRIPE_DESK_ONLY_RAILS: "inr_pacb" })).toEqual(stripeConfigFrom(rails));
+  });
+});
+
+describe("the wiring and the health warnings, from the environment", () => {
+  /** A fresh process: the wiring logs once per process and reads the environment on first use. */
+  async function boot(vars: Record<string, string | undefined>) {
+    for (const [k, v] of Object.entries({ ...BASE, STRIPE_RAILS: "aed_card,inr_pacb", ...vars })) vi.stubEnv(k, v);
+    vi.resetModules();
+    const { log } = await import("../../lib/logger");
+    const error = vi.spyOn(log, "error").mockImplementation(() => {});
+    await import("../../wiring");
+    const registry = await import("../registry");
+    const { assertBootEnv } = await import("../../lib/env");
+    const stripeWarnings = () => assertBootEnv().filter((p) => p.startsWith("Stripe"));
+    return { ...registry, error, stripeWarnings };
+  }
+
+  it("a malformed list: the website takes AED cards only, the Desk both rails, one error is logged and health shows it", async () => {
+    const p = await boot({ STRIPE_DESK_ONLY_RAILS: "inr_pcab" });
+    expect(p.publicPaymentGateways.forRail("aed_card").account().provider).toBe("stripe");
+    expect(() => p.publicPaymentGateways.forRail("inr_pacb")).toThrow(NOT_CONFIGURED);
+    for (const rail of ["aed_card", "inr_pacb"] as const) expect(p.paymentGateways.forRail(rail).account().provider).toBe("stripe");
+    expect(p.error.mock.calls).toEqual([["payments.desk_only_rails_invalid", { problem: expect.stringContaining("STRIPE_DESK_ONLY_RAILS") }]]);
+    expect(JSON.stringify(p.error.mock.calls)).not.toContain("inr_pcab");
+    expect(p.stripeWarnings()).toEqual([expect.stringMatching(/^Stripe setting ignored: STRIPE_DESK_ONLY_RAILS must be/)]);
+  });
+
+  it("empty restricts nothing and a valid list restricts its rails, both without an error", async () => {
+    const open = await boot({ STRIPE_DESK_ONLY_RAILS: "" });
+    for (const rail of ["aed_card", "inr_pacb"] as const) expect(open.publicPaymentGateways.forRail(rail).account().provider).toBe("stripe");
+    expect(open.error).not.toHaveBeenCalled();
+    expect(open.stripeWarnings()).toEqual([]);
+
+    const valid = await boot({ STRIPE_DESK_ONLY_RAILS: "aed_card" });
+    expect(() => valid.publicPaymentGateways.forRail("aed_card")).toThrow(NOT_CONFIGURED);
+    expect(valid.publicPaymentGateways.forRail("inr_pacb").account().provider).toBe("stripe");
+    expect(valid.error).not.toHaveBeenCalled();
+  });
+
+  it("any other Stripe problem still refuses every rail", async () => {
+    const p = await boot({ STRIPE_WEBHOOK_SECRET: undefined, STRIPE_DESK_ONLY_RAILS: "inr_pcab" });
+    for (const registry of [p.paymentGateways, p.publicPaymentGateways]) expect(() => registry.forRail("aed_card")).toThrow(NOT_CONFIGURED);
+    expect(p.error.mock.calls.map(([event]) => event)).toEqual(["payments.stripe_refused", "payments.desk_only_rails_invalid"]);
+    expect(p.stripeWarnings()).toEqual(["Stripe refused: STRIPE_WEBHOOK_SECRET is missing", expect.stringMatching(/^Stripe setting ignored: /)]);
   });
 });
 
