@@ -220,6 +220,28 @@ describe("CancellationPanel: between the press and the refreshed status", () => 
     expect(api.requestCancellation).toHaveBeenCalledTimes(1);
   });
 
+  it("the status that takes \"Check again\" away gets the focus, unless the person moved on", async () => {
+    for (const movedOn of [false, true]) {
+      hooks.cells = [];
+      hooks.refs = [];
+      await send();
+      hooks.cells![3] = true; // late: the button shows
+      await press(PARTIAL, "Check again");
+      draw(requested());
+      const focus = vi.fn();
+      for (const ref of hooks.refs) if (ref.current === null) ref.current = { focus };
+      const body = {};
+      vi.stubGlobal("document", { body, activeElement: movedOn ? {} : body });
+      vi.stubGlobal("window", { setTimeout: () => 0, clearTimeout: () => {} });
+      try {
+        for (const run of hooks.effects) run();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      expect(focus).toHaveBeenCalledTimes(movedOn ? 0 : 1);
+    }
+  });
+
   it("asking our team after a refusal waits for the new request in the same way", async () => {
     api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "exception_open" });
     const refused = requested({ status: "refused" });

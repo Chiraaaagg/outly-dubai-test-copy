@@ -30,6 +30,7 @@ const summary = {
   cancellation: "Free cancellation until Thu 24 Dec, 15:00",
   strict: false,
   payBefore: "2026-12-24T10:42:00.000Z",
+  lastDay: null,
   seller: "HPD Tourism LLC",
 };
 

@@ -116,7 +116,7 @@ function storedUrl(link: Pick<DeskPayLink, "id" | "tokenHash" | "tokenCiphertext
 
 /* ---------------------------------------------------------------- snapshot */
 
-type StoredSummary = Omit<PayLinkSummary, "totalMinor" | "currency" | "payBefore" | "seller">;
+type StoredSummary = Omit<PayLinkSummary, "totalMinor" | "currency" | "payBefore" | "lastDay" | "seller">;
 
 /** `desk_pay_links.snapshot`: the compared terms, with the words for the page beside them. The pickup is a hotel id in the terms and is not in the words. */
 type LinkSnapshot = DeskTerms & { summary: StoredSummary };
@@ -325,14 +325,16 @@ async function viewOf(link: DeskPayLink, now: Date): Promise<PayLinkView> {
   const masked = maskEmail(typed);
   // An order keeps the terms of its own price check. They may be better than the ones the link was sent with, never worse.
   const sold = (bound ?? open)?.quote ?? null;
+  const lines = sold ? await storedLines(prisma, sold.id) : [];
   return {
     state,
     summary: {
       ...snapshotOf(link).summary,
-      ...(sold ? cancellationOf(await storedLines(prisma, sold.id)) : {}),
+      ...(sold ? cancellationOf(lines) : {}),
       totalMinor: Number(link.totalMinor),
       currency: link.currency,
       payBefore: link.expiresAt.toISOString(),
+      lastDay: bound ? (lines.map((l) => (l.openDatedTicket && l.ticketValidUntil) || l.serviceDate).sort().at(-1) ?? null) : null,
       seller: siteConfig.legalName ?? siteConfig.name,
     },
     reference: bound?.reference ?? null,

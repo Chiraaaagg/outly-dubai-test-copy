@@ -216,6 +216,9 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
         const refunds = detail.refunds.filter((r) => r.orderItemId === item.id);
         const remedies = detail.remedies.filter((r) => r.orderItemId === item.id);
         const confirmed = bookings.filter((b) => b.state === "confirmed");
+        // At most one request per item is open.
+        const open = cancellations.find((c) => !c.closedAt);
+        const manual = item.manualCancellation;
         const bookingText = `${item.titleSnapshot}, ${fmtDate(item.serviceDate.slice(0, 10))}${item.timeslot ? `, ${customerTimeslot(item.timeslot)}` : ""}`;
         return (
           <section key={item.id} id={`item-${item.id}`} aria-labelledby={`item-${item.id}-title`} className="scroll-mt-20">
@@ -237,6 +240,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     reference={order.reference}
                     booking={bookingText}
                     offer={item.staffCancellation}
+                    request={open ? { id: open.id, status: open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
                   />
                 )}
                 <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} mayAct={mayCancel} />

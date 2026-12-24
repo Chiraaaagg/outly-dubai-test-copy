@@ -7,7 +7,7 @@ import { describeFile } from "@/lib/customer-status";
 import { ticketTypeLine } from "@/lib/ticket-validity";
 import type { ReturnHint } from "@/lib/checkout-return";
 import { cn } from "@/lib/utils";
-import { BOOKED_ITEM_STATES, documentWord, dubaiClock, ORDER_WORD, type DocumentWord, type OrderDocumentWord } from "./presenters";
+import { BOOKED_ITEM_STATES, documentWord, dubaiClock, isCancelling, ORDER_WORD, type DocumentWord, type OrderDocumentWord } from "./presenters";
 import { AnimatedTicket, EntranceGroup } from "./ticket-confirmation-card";
 
 /**
@@ -61,10 +61,11 @@ export function celebratesOnThisLoad(orderItemId: string, bookedAtLoad: Readonly
  * loaded with (B4-1, review J S1): booked with tickets `issued`, whether or not
  * a file is listed to this viewer. A locked viewer who unlocks in place later
  * (the same tickets, now listed) gets the final card at once, with no entrance
- * and no confetti; only a first arrival at "tickets ready" celebrates.
+ * and no confetti; only a first arrival at "tickets ready" celebrates. A
+ * booking whose cancellation the operator refuses was booked before, too.
  */
 export function issuedAtLoad(items: readonly Pick<CustomerItemStatus, "orderItemId" | "state" | "tickets">[]): Set<string> {
-  return new Set(items.filter((i) => BOOKED_ITEM_STATES.includes(i.state) && i.tickets.fulfilment === "issued").map((i) => i.orderItemId));
+  return new Set(items.filter((i) => isCancelling(i) || (BOOKED_ITEM_STATES.includes(i.state) && i.tickets.fulfilment === "issued")).map((i) => i.orderItemId));
 }
 
 /** The items the operator has booked, in page order: each gets a ticket card or, until its file is listed, a plain row. */

@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useEffect, useRef, useState, type ComponentProps } from "react";
+import { startTransition, useActionState, useEffect, useRef, useState, type ComponentProps, type FormEvent } from "react";
 import { fmtDayTime, fmtMinor } from "@/app/admin/_components/desk/format";
 import { reach } from "@/app/admin/_components/desk/home/reach";
 import { Button } from "@/components/ui/button";
@@ -104,11 +104,17 @@ function ResolutionFeedback({ result }: { result: ResolutionActionResult | null 
         Waiting for a second approver. Nothing has changed yet: another administrator must approve it with their own code within 30 minutes.
       </p>
     );
+  // Not closed, but for the best reason: what the client asked for has happened.
+  if (r.status === "refused" && r.reason === "supplier_shows_cancelled")
+    return (
+      <p className="text-xs font-semibold text-[var(--color-success)]" role="status">
+        {REFUSED_TEXT[r.reason]}
+      </p>
+    );
   if (r.status === "refused")
     return (
       <p className="text-xs font-semibold text-[var(--color-danger)]" role="alert">
-        {r.reason === "supplier_shows_cancelled" ? "" : "Refused: "}
-        {REFUSED_TEXT[r.reason] ?? r.reason}
+        Refused: {REFUSED_TEXT[r.reason] ?? r.reason}
       </p>
     );
   return (
@@ -116,6 +122,21 @@ function ResolutionFeedback({ result }: { result: ResolutionActionResult | null 
       Done. The change is recorded in the audit log.
     </p>
   );
+}
+
+/**
+ * Sends a form without React emptying it afterwards, so a refusal keeps what
+ * was typed and chosen. Only the authenticator code goes: it works once. The
+ * form keeps its `action` as well, for a press before the page is ready.
+ */
+function keepTyped(send: (fd: FormData) => void) {
+  return (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const fd = new FormData(e.currentTarget);
+    const code = e.currentTarget.elements.namedItem("totpCode");
+    if (code instanceof HTMLInputElement) code.value = "";
+    startTransition(() => send(fd));
+  };
 }
 
 function CodeField({ id }: { id: string }) {
@@ -213,7 +234,7 @@ export function ClearAttentionForm({
   const [result, action, pending] = useActionState<ResolutionActionResult | null, FormData>(requestResolutionAction, null);
   const id = `clear-${targetId}`;
   return (
-    <form action={action} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
+    <form action={action} onSubmit={keepTyped(action)} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
       <p className="text-xs font-semibold text-ink-800">Clear this attention flag</p>
       <input type="hidden" name="action" value="clear_attention" />
       <input type="hidden" name="target" value={target} />
@@ -243,7 +264,7 @@ export function CloseExceptionForm({ targetId, reference, evidenceMax }: { targe
   const [result, action, pending] = useActionState<ResolutionActionResult | null, FormData>(requestResolutionAction, null);
   const id = `close-${targetId}`;
   return (
-    <form action={action} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
+    <form action={action} onSubmit={keepTyped(action)} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
       <p className="text-xs font-semibold text-ink-800">Close this exception request</p>
       <p className="text-2xs text-ink-500">No refund is made from here. Closing only records how the request was handled.</p>
       <input type="hidden" name="action" value="close_exception" />
@@ -273,7 +294,7 @@ export function CloseRefundFailedForm({ targetId, reference, evidenceMax }: { ta
   const [result, action, pending] = useActionState<ResolutionActionResult | null, FormData>(requestResolutionAction, null);
   const id = `close-refund-${targetId}`;
   return (
-    <form action={action} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
+    <form action={action} onSubmit={keepTyped(action)} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
       <p className="text-xs font-semibold text-ink-800">Close this failed refund</p>
       <p className="text-2xs text-ink-500">
         Only when the payment provider already shows this item refunded (for example from its dashboard). No refund is made from here; the request is refused if
@@ -316,7 +337,7 @@ export function CloseManualRequestForm({ targetId, reference, evidenceMax, open 
       </div>
     ) : null;
   return (
-    <form action={action} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
+    <form action={action} onSubmit={keepTyped(action)} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
       <p className="text-xs font-semibold text-ink-800">Close this cancellation request</p>
       <p className="text-2xs text-ink-500">
         Only when TravelDesk gives no clear answer here and their team told you how the booking stands. TravelDesk is checked once more before it closes. If it
@@ -354,6 +375,13 @@ export function ApproveResolutionForm({ approvalId, reference }: { approvalId: s
 }
 
 type StaffCancellation = OrderOpsDetail["items"][number]["staffCancellation"];
+type OpenRequest = { id: string; status: string; manual: boolean };
+
+/** How far a request is, as the staff messages tell it: waiting for our team, being sent to TravelDesk, or its own status. */
+function phaseOf(r: OpenRequest): string {
+  if (r.manual && r.status === "requested") return "by_hand";
+  return ["requested", "cancelling", "cancel_unverified"].includes(r.status) ? "sending" : r.status;
+}
 
 /**
  * Cancelling one item sold on the Desk (doc 31 §2.7). What shows follows
@@ -366,12 +394,17 @@ type StaffCancellation = OrderOpsDetail["items"][number]["staffCancellation"];
  * TravelDesk operations cancel it by hand. The form sends the percent it
  * shows, and the service refuses when another one is due by then. A client
  * who asked our team in an earlier step keeps that step's percent.
+ *
+ * `request`: the item's open request now. The answer of a cancel stands only
+ * while that request is where the answer left it: "ask TravelDesk" must not
+ * stay once they refused or cancelled, and a refused one can be asked again.
  */
-export function StaffCancelForm({ orderId, orderItemId, reference, booking, offer }: { orderId: string; orderItemId: string; reference: string; booking: string; offer: StaffCancellation }) {
+export function StaffCancelForm({ orderId, orderItemId, reference, booking, offer, request }: { orderId: string; orderItemId: string; reference: string; booking: string; offer: StaffCancellation; request: OpenRequest | null }) {
   const [result, action, pending] = useActionState<CancelDeskBookingResult | null, FormData>((prev, fd) => reach(() => cancelDeskBookingAction(prev, fd)), null);
   const [open, setOpen] = useState(false);
   const answer = useRef<HTMLParagraphElement>(null);
-  const done = result?.ok === true;
+  const asked = result?.ok ? result.data.request : null;
+  const done = asked !== null && request?.id === asked.id && phaseOf(request) === phaseOf(asked);
 
   useEffect(() => {
     if (!done) return;
@@ -456,7 +489,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
       )}
 
       <p ref={answer} tabIndex={-1} role="status" className="text-sm font-semibold text-ink-900 outline-none">
-        {result?.ok ? result.data.message : ""}
+        {done && result?.ok ? result.data.message : ""}
       </p>
     </div>
   );

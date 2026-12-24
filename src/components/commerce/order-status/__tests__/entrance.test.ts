@@ -252,6 +252,11 @@ describe("celebrate only on fresh confirmation (owner decision 27 Nov 2026; find
     expect(celebratesOnThisLoad("b", atLoadIssued, null)).toBe(true);
   });
 
+  it("a cancellation the operator refuses is no first arrival: the booking stood all along", () => {
+    const cancelling: CustomerItemStatus = { ...item("d", "Museum", false), state: "cancellation_processing" };
+    expect(celebratesOnThisLoad("d", issuedAtLoad([cancelling]), null)).toBe(false);
+  });
+
   it("only booked items count as issued at load", () => {
     const processing: CustomerItemStatus = { ...item("c", "Museum", true), state: "booking_processing" };
     expect(issuedAtLoad([processing]).has("c")).toBe(false);

@@ -68,6 +68,8 @@ interface OrderSummaryItemProps {
 interface OrderStatusProps {
   illustrationUrl: string;
   statusTitle: string;
+  /** The headline, for a page that moves focus to it. */
+  titleRef?: React.Ref<HTMLHeadingElement>;
   statusDescription: string;
   item: OrderItemProps;
   summary: OrderSummaryItemProps[];
@@ -101,6 +103,7 @@ InfoCard.displayName = "InfoCard";
 export const OrderStatus: React.FC<OrderStatusProps> = ({
   illustrationUrl,
   statusTitle,
+  titleRef,
   statusDescription,
   item,
   summary,
@@ -142,7 +145,7 @@ export const OrderStatus: React.FC<OrderStatusProps> = ({
           alt=""
           className="w-14 h-14 mx-auto"
         />
-        <h1 className="text-2xl font-bold text-ink-900">{statusTitle}</h1>
+        <h1 ref={titleRef} tabIndex={titleRef ? -1 : undefined} className="text-2xl font-bold text-ink-900 outline-none">{statusTitle}</h1>
         <p className="text-ink-600">{statusDescription}</p>
       </motion.div>
 

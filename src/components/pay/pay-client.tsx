@@ -6,7 +6,7 @@ import { Skeleton } from "@/components/ui/primitives";
 import type { PayLinkView } from "@/lib/pay-link";
 import { EmailCode } from "./email-code";
 import { checkEmailCode, fetchPayView, PAY_UNREACHABLE_TEXT, sendEmailCode, startPayment } from "./pay-api";
-import { canPay, PAY_RETURNED_TEXT, PAY_STATE_TEXT, refreshesItself, refreshWhileVisible } from "./pay-state";
+import { canPay, PAY_RETURNED_TEXT, PAY_STATE_TEXT, refreshesItself, refreshWhileVisible, watchBooked } from "./pay-state";
 import { readPayArrival, type PayReturn } from "./pay-token";
 import { PayHeading, PayView } from "./pay-view";
 
@@ -94,10 +94,12 @@ export function PayClient() {
   }, [open, load]);
 
   const state = phase.kind === "view" ? phase.view.state : null;
+  const lastDay = phase.kind === "view" ? (phase.view.summary?.lastDay ?? null) : null;
   useEffect(() => {
-    if (!state || !refreshesItself(state) || busy) return;
-    return refreshWhileVisible(load);
-  }, [state, busy, load]);
+    if (!state || busy) return;
+    if (refreshesItself(state)) return refreshWhileVisible(load);
+    return state === "ticket_ready" ? watchBooked(load, lastDay) : undefined;
+  }, [state, lastDay, busy, load]);
 
   // Only after something the person pressed. A state that changes by itself is announced and leaves focus alone.
   useEffect(() => {

@@ -13,6 +13,8 @@ describe("readManualLock", () => {
 
   it("reads back what it wrote", () => {
     expect(readManualLock({ ...full, ...manualLockSnapshot(75, UNTIL) })).toEqual({ percent: 75, stepUntilUtc: UNTIL });
+    // A full cancellation handed to our team, on a booking with no stored deadline.
+    expect(readManualLock({ ...full, ...manualLockSnapshot(100, null) })).toEqual({ percent: 100, stepUntilUtc: null });
   });
 
   it("any one key makes it manual, and a percent it cannot trust is null", () => {
@@ -22,7 +24,7 @@ describe("readManualLock", () => {
       { lockedStepUntilUtc: UNTIL },
       { mode: null, lockedPercent: 75 },
       { mode: "auto", lockedPercent: 75 },
-      ...[null, "75", 0, 100, 101, -5, 74.5].map((lockedPercent) => ({ mode: "manual", lockedPercent, lockedStepUntilUtc: UNTIL })),
+      ...[null, "75", 0, 101, -5, 74.5].map((lockedPercent) => ({ mode: "manual", lockedPercent, lockedStepUntilUtc: UNTIL })),
     ];
     for (const e of broken) expect(readManualLock(e), JSON.stringify(e)).toMatchObject({ percent: null });
     expect(readManualLock({ mode: "manual", lockedPercent: 50, lockedStepUntilUtc: "soon" })).toEqual({ percent: 50, stepUntilUtc: null });
@@ -32,6 +34,7 @@ describe("readManualLock", () => {
 describe("requestRefundMinor", () => {
   it("the whole payable without a lock, the locked percent with one, rounded down", () => {
     expect(requestRefundMinor(full, 22_900n)).toBe(22_900n);
+    expect(requestRefundMinor(manualLockSnapshot(100, null), 22_901n)).toBe(22_901n);
     expect(requestRefundMinor(manualLockSnapshot(75, UNTIL), 22_900n)).toBe(17_175n);
     expect(requestRefundMinor(manualLockSnapshot(50, UNTIL), 101n)).toBe(50n);
   });

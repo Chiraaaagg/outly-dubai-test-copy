@@ -26,6 +26,7 @@ import { writePaidMarker } from "@/lib/paid-booking";
 import { useOptionalApp } from "@/components/providers/app-provider";
 import { resumePayment } from "@/lib/resume-payment";
 import { BookingProgressCard } from "./booking-progress-card";
+import { focusIfLost } from "./focus-if-lost";
 import { OrderStatus } from "./order-status-tracker";
 import { celebrationAllowed, ConfettiBurst, markCelebrated, whenVisible } from "./ticket-confirmation-card";
 import { bookedItems, BookedItemCards, celebratesOnThisLoad, downloadLabel, issuedAtLoad, notYourTicketLine, ticketReady } from "./ticket-cards";
@@ -39,6 +40,7 @@ import {
   dubaiClock,
   formatMinor,
   IN_FLIGHT_STATES,
+  isCancelling,
   lockedVoucherItems,
   orderDocumentWord,
   pollDelay,
@@ -208,6 +210,15 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
     return () => window.removeEventListener("online", onOnline);
   }, [connection, refresh]);
 
+  // "Check again" leaves with its notice: focus goes on to the status it brought.
+  const headline = useRef<HTMLHeadingElement>(null);
+  const onCheckAgain = useRef(false);
+  useEffect(() => {
+    if (connection === "offline" || !onCheckAgain.current) return;
+    onCheckAgain.current = false;
+    focusIfLost(headline.current);
+  }, [connection]);
+
   // Once the payment has arrived (or the order is over), this tab's checkout draft and hand-off are spent,
   // and the cart lines it paid for leave the cart (CO-19), only if the cart is still exactly those lines.
   const app = useOptionalApp();
@@ -232,10 +243,13 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
   const word = orderDocumentWord(status.items);
   const carded = bookedItems(status.items);
   // A5: a ticket card carries its item's files; the block at the top keeps the files of any other item.
-  const downloads = downloadableItems(status).filter((i) => !ticketReady(i));
+  // While the operator is asked to cancel, a file is offered in its item only: the cancellation leads the page.
+  const downloads = downloadableItems(status).filter((i) => !ticketReady(i) && !isCancelling(i));
   const allDocs = downloads.flatMap((i) => i.tickets.documents.map((doc) => ({ item: i, doc })));
-  const cardDocCount = carded.filter(ticketReady).reduce((n, i) => n + i.tickets.documents.length, 0);
   const locked = lockedVoucherItems(status);
+  const unlockLeads = locked.some((i) => !isCancelling(i));
+  // One code opens every file of the order, so it is offered once.
+  const sideUnlockFor = unlockLeads ? null : (locked[0]?.orderItemId ?? null);
   const remedy = status.deadlines.remedyAtUtc ? remedyText(status.deadlines.remedyKind, status.items.length > 1) : null;
   const multi = status.items.length > 1;
   const paidMajor = majorOf(status.totalMinor);
@@ -301,13 +315,17 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
   // After an unlock the "Send me a code" form is gone: focus moves to the first download that replaced it
   // (the top block, or the first card's).
   const focusDownloads = useRef(false);
+  const onUnlocked = () => {
+    focusDownloads.current = true;
+    void refresh();
+  };
   const downloadsRef = useRef<HTMLDivElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
-  const visibleDocs = allDocs.length + cardDocCount;
+  const visibleDocs = status.items.reduce((n, i) => n + i.tickets.documents.length, 0);
   useEffect(() => {
     if (focusDownloads.current && visibleDocs > 0) {
       focusDownloads.current = false;
-      const target = downloadsRef.current ?? pageRef.current?.querySelector<HTMLElement>('[data-testid="ticket-card-download"] a');
+      const target = downloadsRef.current ?? pageRef.current?.querySelector<HTMLElement>('[data-testid="ticket-card-download"] a, [data-testid="ticket-list"] a');
       target?.focus();
     }
   }, [visibleDocs]);
@@ -327,7 +345,17 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
           icon={<WifiOff className="h-4.5 w-4.5" />}
           title="We can't reach OUTLYY right now"
           action={
-            <Button size="sm" variant="outline" loading={checking} loadingLabel="Checking…" onClick={() => void refresh()}>
+            <Button
+              size="sm"
+              variant="outline"
+              loading={checking}
+              loadingLabel="Checking…"
+              onFocus={() => (onCheckAgain.current = true)}
+              onClick={() => {
+                onCheckAgain.current = true;
+                void refresh();
+              }}
+            >
               <RefreshCw className="h-4 w-4" aria-hidden="true" /> Check again
             </Button>
           }
@@ -363,6 +391,7 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
             className="p-0 sm:p-0"
             illustrationUrl="/brand/outlyy-mark.svg"
             statusTitle={status.headline}
+            titleRef={headline}
             statusDescription={status.nextStep}
             item={trackerItem}
             summaryTitle={multi ? "Your activities" : "Progress"}
@@ -409,7 +438,7 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
             ))}
           </div>
         )}
-        {status.delivery && (
+        {status.delivery && !status.items.every(isCancelling) && (
           <TicketDelivery
             delivery={status.delivery}
             word={word}
@@ -420,16 +449,9 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
             onLostAccess={() => setConnection("lost_access")}
           />
         )}
-        {locked.length > 0 && (
+        {unlockLeads && (
           <div className="mx-auto max-w-md">
-            <VoucherUnlock
-              reference={status.reference}
-              channels={status.unlockChannels}
-              onUnlocked={() => {
-                focusDownloads.current = true;
-                void refresh();
-              }}
-            />
+            <VoucherUnlock reference={status.reference} channels={status.unlockChannels} onUnlocked={onUnlocked} />
           </div>
         )}
         {status.state === "awaiting_payment" && (
@@ -550,6 +572,7 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
                       // A5: a ready item's files are in its card above; listing them again would repeat the link.
                       showFiles={!hasCard}
                     />
+                    {item.orderItemId === sideUnlockFor && <VoucherUnlock secondary reference={status.reference} channels={status.unlockChannels} onUnlocked={onUnlocked} />}
                   </div>
 
                   {item.cancellation.kind !== "none" && (
@@ -605,7 +628,18 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
  * access as Find my booking, and the page refreshes to show the download. No
  * account, no document link before that.
  */
-function VoucherUnlock({ reference, channels: given, onUnlocked }: { reference: string; channels?: UnlockChannel[]; onUnlocked: () => void }) {
+function VoucherUnlock({
+  reference,
+  channels: given,
+  onUnlocked,
+  secondary = false,
+}: {
+  reference: string;
+  channels?: UnlockChannel[];
+  onUnlocked: () => void;
+  /** Not the page's main action: the booking is being cancelled. */
+  secondary?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [phone, setPhone] = useState<{ countryCode: string; phone: string } | undefined>(undefined);
   // A1: only the channels the order was verified on that can deliver a code now, preferred first.
@@ -643,8 +677,9 @@ function VoucherUnlock({ reference, channels: given, onUnlocked }: { reference: 
       ) : (
         <>
           <Button
-            size="lg"
-            className="w-full sm:w-auto"
+            size={secondary ? "md" : "lg"}
+            variant={secondary ? "outline" : "primary"}
+            className={secondary ? undefined : "w-full sm:w-auto"}
             onClick={() => {
               const draft = readCheckoutDraft();
               setPhone(draft?.phone ? { countryCode: draft.countryCode, phone: draft.phone } : undefined);

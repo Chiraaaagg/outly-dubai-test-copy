@@ -344,8 +344,9 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         expect(r).toMatchObject({ reasonCode: null, attentionRequiredAt: null });
         expect(r.eligibility).not.toHaveProperty("mode");
         expect(await prisma.supplierJob.count({ where: { supplierBookingId: o.bookingId!, kind: "cancel" } })).toBe(1);
-        // Not left for the worker runs below.
+        // Not left for the runs below: without its job the request would go to our team.
         await prisma.supplierJob.deleteMany({ where: { supplierBookingId: o.bookingId! } });
+        await prisma.cancellationRequest.update({ where: { id: r.id }, data: { status: "refused", closedAt: new Date() } });
       }
     });
 
@@ -774,6 +775,87 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         expect((await booking(o)).state).toBe(cancelled ? "cancelled" : "confirmed");
         expect((await row(id)).status).toBe(cancelled ? "requested" : "refused");
       }
+    });
+  });
+
+  describe("a full cancel the API could not make", () => {
+    const LATER = (s: number) => () => new Date(Date.now() + s * 1_000);
+    const jobs = (o: InstantOrder) => prisma.supplierJob.findMany({ where: { supplierBookingId: o.bookingId!, kind: "cancel" }, select: { status: true } });
+    /** Asked in the free window, sent once, failed, and read back as still booked: what `doCancel` and `doRecover` leave behind. */
+    async function failedCancel(label: string) {
+      const o = await stepped(label, { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z" });
+      const r = await cancel(o, 100);
+      expect(r).toMatchObject({ ok: true, status: "cancelling" });
+      const id = (r as { requestId: string }).requestId;
+      await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId! }, data: { status: "done" } });
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "outcome_unknown" } });
+      await service().advance((await row(id)) as never);
+      expect(await row(id)).toMatchObject({ status: "cancel_unverified", reasonCode: "cancel_outcome_unknown", attentionRequiredAt: expect.any(Date) });
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "confirmed", errorCode: "cancel_unknown_not_cancelled" } });
+      return { o, id };
+    }
+    async function handedOver(label: string) {
+      const { o, id } = await failedCancel(label);
+      expect(await service({ now: LATER(60) }).advance((await row(id)) as never)).toBe("requested");
+      return { o, id };
+    }
+
+    it("goes to our team at 100%: no second cancel, and nothing refunded while it is still booked", async () => {
+      const { o, id } = await failedCancel("handed");
+      // Just written: a cancel may be about to be queued, so it is left alone for now.
+      await service().advance((await row(id)) as never);
+      expect((await row(id)).status).toBe("cancel_unverified");
+      await service({ now: LATER(60) }).advance((await row(id)) as never);
+      const r = await row(id);
+      expect(r).toMatchObject({ status: "requested", reasonCode: "manual_supplier_cancel", attentionRequiredAt: expect.any(Date), closedAt: null });
+      expect(r.eligibility).toMatchObject({ mode: "manual", lockedPercent: 100, lockedStepUntilUtc: "2030-01-11T06:00:00.000Z", outcome: "eligible" });
+      expect(await audits(id, "order.cancel_handed_to_staff")).toBe(1);
+      expect((await queue.orderDetail(as("ops"), o.reference))!.items[0].manualCancellation).toMatchObject({ requestId: id, percent: 100, refundMinor: "45000", supplierCancelled: false });
+
+      await service({ now: LATER(120) }).advanceOpen(EVERY);
+      await expect(engine.requestCancel(o.bookingId!)).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(await jobs(o)).toEqual([{ status: "done" }]);
+      const td = travelDesk({ kind: "found", snapshot: await snapshot(o, { status: "CONFIRMED", rawStatus: 2 }) });
+      expect(await check(o, id, td.overrides)).toMatchObject({ ok: true, outcome: "still_booked" });
+      expect(td.cancelCall).not.toHaveBeenCalled();
+      expect(await refunds(o)).toEqual([]);
+      expect((await row(id)).status).toBe("requested");
+    });
+
+    it("cancelled by hand at TravelDesk: the whole amount is refunded, once", async () => {
+      const { o, id } = await handedOver("handed-cancelled");
+      expect(await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides)).toEqual({ ok: true, outcome: "cancelled", refundMinor: "45000", currency: "AED" });
+      await service().advanceOpen(EVERY);
+      await service().advanceOpen(EVERY);
+      expect((await row(id)).status).toBe("refund_pending");
+      expect(await refunds(o)).toMatchObject([{ amountMinor: PAYABLE, currency: "AED", reason: "customer_cancellation" }]);
+    });
+
+    it("refused by TravelDesk: it ends refused and no money moves", async () => {
+      const { o, id } = await handedOver("handed-refused");
+      expect(await refuse(o, id)).toEqual(REFUSED);
+      expect(await row(id)).toMatchObject({ status: "refused", closedAt: expect.any(Date) });
+      expect(await refunds(o)).toEqual([]);
+    });
+
+    it("not while a cancel is still queued or running, nor while the booking is not known to be live", async () => {
+      const { o, id } = await failedCancel("handed-not");
+      for (const status of ["queued", "running"] as const) {
+        await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId!, kind: "cancel" }, data: { status } });
+        await service({ now: LATER(60) }).advance((await row(id)) as never);
+        expect((await row(id)).eligibility, status).not.toHaveProperty("mode");
+      }
+      await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId!, kind: "cancel" }, data: { status: "done" } });
+      for (const state of ["outcome_unknown", "cancel_unverified"] as const) {
+        await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state } });
+        await service({ now: LATER(60) }).advance((await row(id)) as never);
+        expect(await row(id), state).toMatchObject({ status: "cancel_unverified" });
+        expect((await row(id)).eligibility, state).not.toHaveProperty("mode");
+      }
+      // TravelDesk made the first cancel after all: the full refund goes ahead with nobody pressing anything.
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancelled", cancelledAt: new Date() } });
+      await service().advance((await row(id)) as never);
+      expect(await refunds(o)).toMatchObject([{ amountMinor: PAYABLE }]);
     });
   });
 

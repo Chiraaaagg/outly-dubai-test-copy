@@ -1,4 +1,5 @@
 import type { PayLinkState, PayLinkSummary, PayLinkView } from "@/lib/pay-link";
+import { quietPollMs } from "@/lib/quiet-poll";
 import type { PayReturn } from "./pay-token";
 
 /** Texts and rules of the payment page, without React. */
@@ -85,23 +86,32 @@ export function refreshDelayMs(round: number): number {
   return (DELAYS_S[Math.min(round, DELAYS_S.length - 1)] ?? 60) * 1000;
 }
 
+/** A booking with its ticket waits for nothing, but it may still be cancelled: the open page looks now and then. */
+export function watchBooked(refresh: () => Promise<boolean>, lastDay: string | null, doc: VisibilityTarget = document): (() => void) | undefined {
+  const since = Date.now();
+  const delay = () => quietPollMs(Date.now() - since, lastDay, Date.now());
+  // Over: not even on a return to the tab.
+  return delay() === null ? undefined : refreshWhileVisible(refresh, doc, delay);
+}
+
 type VisibilityTarget = Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
 
 /**
  * Runs `refresh` again and again until stopped. Nothing runs while the tab is
  * hidden; it runs soon after the tab comes back. `refresh` says whether it got
- * an answer: without one the page backs off faster.
+ * an answer: without one the page backs off faster. A null delay means not
+ * again by itself.
  */
-export function refreshWhileVisible(refresh: () => Promise<boolean>, doc: VisibilityTarget = document): () => void {
+export function refreshWhileVisible(refresh: () => Promise<boolean>, doc: VisibilityTarget = document, delayMs: (round: number) => number | null = refreshDelayMs): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let round = 0;
   let last = Date.now();
   let running = false;
   let stopped = false;
 
-  const plan = (delay: number) => {
+  const plan = (delay: number | null) => {
     clearTimeout(timer);
-    if (!stopped && !running && doc.visibilityState !== "hidden") timer = setTimeout(run, delay);
+    if (delay !== null && !stopped && !running && doc.visibilityState !== "hidden") timer = setTimeout(run, delay);
   };
   const run = async () => {
     running = true;
@@ -109,12 +119,12 @@ export function refreshWhileVisible(refresh: () => Promise<boolean>, doc: Visibi
     running = false;
     last = Date.now();
     round += answered ? 1 : 3;
-    plan(refreshDelayMs(round));
+    plan(delayMs(round));
   };
   const onVisibility = () => plan(Math.max(0, MIN_GAP_MS - (Date.now() - last)));
 
   doc.addEventListener("visibilitychange", onVisibility);
-  plan(refreshDelayMs(0));
+  plan(delayMs(0));
   return () => {
     stopped = true;
     clearTimeout(timer);

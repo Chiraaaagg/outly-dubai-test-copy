@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PayLinkState } from "@/lib/pay-link";
-import { canPay, dubaiDayTime, refreshDelayMs, refreshesItself, refreshWhileVisible } from "../pay-state";
+import { canPay, dubaiDayTime, refreshDelayMs, refreshesItself, refreshWhileVisible, watchBooked } from "../pay-state";
 
 /** The page asks again politely: slower and slower, never while hidden, never in a final state. */
 
@@ -35,6 +35,50 @@ describe("which states ask again", () => {
     expect(canPay("paying", "cancel")).toBe(true);
     expect(canPay("paying", "success")).toBe(false);
     expect(canPay("paid", null)).toBe(false);
+  });
+});
+
+describe("watchBooked: the ticket is ready, but the booking may still be cancelled", () => {
+  const DAY = "2026-12-26";
+  const watch = (doc: ReturnType<typeof fakeDocument>, refresh: () => Promise<boolean>, lastDay: string | null = DAY) => watchBooked(refresh, lastDay, doc as unknown as Document);
+  beforeEach(() => void vi.setSystemTime(new Date("2026-12-24T10:00:00Z")));
+
+  it("asks once a minute, then every two, then every five", async () => {
+    const refresh = vi.fn(async () => true);
+    const stop = watch(fakeDocument(), refresh)!;
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    const firstHour = refresh.mock.calls.length;
+    expect(firstHour).toBeLessThan(40);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(refresh.mock.calls.length - firstHour).toBe(12);
+    stop();
+  });
+
+  it("rests while hidden and asks at once on the return", async () => {
+    const doc = fakeDocument();
+    const refresh = vi.fn(async () => true);
+    const stop = watch(doc, refresh)!;
+    doc.show("hidden");
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(refresh).not.toHaveBeenCalled();
+    doc.show("visible");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("stops after the day that follows the activity, and never starts later or without a day", async () => {
+    const doc = fakeDocument();
+    const refresh = vi.fn(async () => true);
+    vi.setSystemTime(new Date("2026-12-27T19:58:30Z"));
+    watch(doc, refresh);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(watch(fakeDocument(), refresh)).toBeUndefined();
+    vi.setSystemTime(new Date("2026-12-24T10:00:00Z"));
+    expect(watch(fakeDocument(), refresh, null)).toBeUndefined();
   });
 });
 

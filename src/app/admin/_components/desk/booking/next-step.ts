@@ -1,3 +1,4 @@
+import { quietPollMs } from "@/lib/quiet-poll";
 import type { DeskFileView, DeskPhase } from "@/server/staffdesk/contracts";
 
 /**
@@ -130,6 +131,17 @@ export function pollDelay(unchangedMs: number, base = 5_000): number {
   if (unchangedMs >= 10 * MINUTE) return Math.max(base, 30_000);
   if (unchangedMs >= 2 * MINUTE) return Math.max(base, 15_000);
   return base;
+}
+
+/**
+ * When the open screen asks again, or null for not by itself. A ticket that is ready waits for nothing, but the booking
+ * may still be cancelled elsewhere: the screen then looks now and then until the activity is over.
+ */
+export function nextAskMs(view: Pick<DeskFileView, "draft" | "pollAfterMs" | "status">, waiting: boolean, unchangedMs: number, now: number): number | null {
+  if (waiting) return pollDelay(unchangedMs, view.pollAfterMs || undefined);
+  if (view.status.phase !== "ticket_ready") return null;
+  const days = view.draft.lines.flatMap((l) => l.serviceDate ?? []).sort();
+  return quietPollMs(unchangedMs, days.at(-1) ?? null, now);
 }
 
 /** Whole minutes to name in "No change for N minutes", or null while it is too early to say so. */

@@ -6,18 +6,19 @@ import { partialRefundMinor } from "@/lib/refund-steps";
  * A cancellation our team has TravelDesk operations make by hand (doc 32): the
  * supplier's API cancels at a 100% refund only, so one inside a 75% or 50%
  * step is never sent through it. Such a request carries three keys in its
- * eligibility snapshot, written once when it was made. Kept apart from the two
- * services that read them (cancellation and the booking engine), so both ask
- * the same question.
+ * eligibility snapshot, written once when it was made. A full cancellation gets
+ * them later, at 100%, when the API could not make it (`handToStaff` in
+ * cancellation.service.ts). Kept apart from the two services that read them
+ * (cancellation and the booking engine), so both ask the same question.
  *
  * Any one of the keys makes the request a manual one. So a damaged snapshot
  * still never sends an API cancel and never reads as a full refund: its
  * percent is null, and whoever needs an amount must stop and tell staff.
  */
 export interface ManualLock {
-  /** The refund percent fixed for this request, 1 to 99; null when the snapshot cannot be trusted. */
+  /** The refund percent fixed for this request, 1 to 100; null when the snapshot cannot be trusted. */
   percent: number | null;
-  /** The end of the step it was asked in; null when unreadable. Used for alerts and shown to staff only. */
+  /** The end of the step it was asked in; null when unreadable or none was stored. Used for alerts and shown to staff only. */
   stepUntilUtc: string | null;
 }
 
@@ -41,8 +42,8 @@ export const REFUND_MISMATCH_REASON = "refund_provider_mismatch" satisfies Refun
 /** The provider holds two refunds with our reference, or one with another amount. Only a person can tell what happened. */
 export const REFUND_REFERENCE_REASON = "refund_reference_mismatch";
 
-/** The snapshot keys of a request made inside a partial refund step. No amounts. */
-export function manualLockSnapshot(percent: number, stepUntilUtc: string) {
+/** The snapshot keys of a request TravelDesk operations must make by hand. No amounts. */
+export function manualLockSnapshot(percent: number, stepUntilUtc: string | null) {
   return { mode: "manual", lockedPercent: percent, lockedStepUntilUtc: stepUntilUtc };
 }
 
@@ -52,7 +53,7 @@ export function readManualLock(eligibility: unknown): ManualLock | null {
   if (!("mode" in eligibility) && !("lockedPercent" in eligibility) && !("lockedStepUntilUtc" in eligibility)) return null;
   const { mode, lockedPercent: p, lockedStepUntilUtc: until } = eligibility as { mode?: unknown; lockedPercent?: unknown; lockedStepUntilUtc?: unknown };
   return {
-    percent: mode === "manual" && typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 99 ? p : null,
+    percent: mode === "manual" && typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 100 ? p : null,
     stepUntilUtc: typeof until === "string" && Number.isFinite(Date.parse(until)) ? until : null,
   };
 }

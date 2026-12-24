@@ -23,6 +23,7 @@ const SUMMARY: PayLinkSummary = {
   cancellation: "Free cancellation until Thu 24 Dec, 15:00.",
   strict: false,
   payBefore: "2026-12-24T14:00:00.000Z",
+  lastDay: null,
   seller: "Synthetic Tours LLC",
 };
 

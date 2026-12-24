@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkIsLive, nextSteps, pollDelay, quietMinutes, replaceStep, wayBack } from "../next-step";
+import { checkIsLive, nextAskMs, nextSteps, pollDelay, quietMinutes, replaceStep, wayBack } from "../next-step";
 import { approvalRefused } from "../text";
 import { ALL_PHASES, approval, linkPayment, NOW, qrPayment, viewOf } from "./_view";
 
@@ -127,6 +127,25 @@ describe("clock and polling", () => {
     expect([pollDelay(0), pollDelay(119_999), pollDelay(120_000), pollDelay(599_999), pollDelay(600_000)]).toEqual([5_000, 5_000, 15_000, 15_000, 30_000]);
     expect(pollDelay(0, 30_000)).toBe(30_000);
     expect([quietMinutes(599_999), quietMinutes(600_000), quietMinutes(790_000)]).toEqual([null, 10, 13]);
+  });
+});
+
+describe("a booking that is done", () => {
+  const MIN = 60_000;
+  const LAST_DAY = Date.parse("2026-12-26T00:00:00+04:00");
+
+  it("is looked at now and then, slower when nothing happens, and not after the day that follows the activity", () => {
+    const ready = viewOf("ticket_ready");
+    expect([0, 10, 60, 600].map((m) => nextAskMs(ready, false, m * MIN, NOW))).toEqual([MIN, 2 * MIN, 5 * MIN, 5 * MIN]);
+    expect(nextAskMs(ready, false, 0, LAST_DAY + 48 * 60 * MIN - 1)).toBe(MIN);
+    expect(nextAskMs(ready, false, 0, LAST_DAY + 48 * 60 * MIN)).toBeNull();
+    expect(nextAskMs({ ...ready, draft: { lines: [] } }, false, 0, NOW)).toBeNull();
+  });
+
+  it("goes at the usual pace once something is waited for, and nothing else asks without that", () => {
+    expect(nextAskMs(viewOf("ticket_ready"), true, 0, NOW)).toBe(5_000);
+    expect(nextAskMs(viewOf("cancel_waiting"), true, 0, LAST_DAY + 96 * 60 * MIN)).toBe(5_000);
+    for (const phase of ALL_PHASES.filter((p) => p !== "ticket_ready")) expect(nextAskMs(viewOf(phase), false, 0, NOW), phase).toBeNull();
   });
 });
 

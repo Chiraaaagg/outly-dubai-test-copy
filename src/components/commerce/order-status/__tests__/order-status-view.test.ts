@@ -121,6 +121,59 @@ describe("OrderStatusView: honest unlock (A1)", () => {
   });
 });
 
+describe("OrderStatusView: while the operator is asked to cancel", () => {
+  const HEADLINE = "We are cancelling your booking with the operator.";
+  const cancelling = (over: Partial<CustomerItemStatus> = {}) => item({ state: "cancellation_processing", tickets: { fulfilment: "issued", documents: [] }, ...over });
+  const page = (over: Partial<CustomerOrderStatus> = {}) =>
+    render(status({ state: "cancellation_processing", tone: "progress", headline: HEADLINE, nextStep: "This page updates by itself.", canDownload: false, unlockChannels: ["email"], items: [cancelling()], ...over }));
+  const PRIMARY = "bg-sun-500";
+
+  it("the cancellation leads; the voucher that is still valid opens from its own item, as a side action", () => {
+    const html = page();
+    expect(html).toContain(HEADLINE);
+    expect(html).toContain("Your voucher stays valid until the operator confirms the cancellation. To open it, confirm it&#x27;s you.");
+    expect(html).not.toContain("Your voucher is ready");
+    expect(html.match(/Send me a code/g)).toHaveLength(1);
+    expect(html.indexOf("Send me a code")).toBeGreaterThan(html.indexOf("What you booked"));
+    expect(html).not.toContain(PRIMARY);
+  });
+
+  it("a viewer who may download: a plain link in the item, no download key and no ticket email on top", () => {
+    const html = page({
+      canDownload: true,
+      items: [cancelling({ tickets: { fulfilment: "issued", documents: [doc] } })],
+      delivery: { channel: "email", state: "sent", recipientMasked: "j•••@example.com", at: null, canResend: true, resendAvailableAt: null },
+    });
+    expect(html).not.toContain('data-testid="voucher-actions"');
+    expect(html).not.toContain('data-testid="ticket-delivery"');
+    expect(html.match(new RegExp(`href="${DOC_HREF}"`, "g"))).toHaveLength(1);
+    expect(html).toContain("Your voucher stays valid until the operator confirms the cancellation.");
+  });
+
+  it("no voucher to open once the operator may have cancelled", () => {
+    const html = page({ items: [cancelling({ tickets: { fulfilment: "not_applicable", documents: [] } })] });
+    expect(html).not.toMatch(/Send me a code|stays valid/);
+  });
+
+  it("another booked activity keeps the main button, and the code is offered once", () => {
+    const html = page({ items: [cancelling(), item({ orderItemId: "0190a000-0000-7000-8000-0000000000a2", title: "Museum" })] });
+    expect(html.match(/Send me a code/g)).toHaveLength(1);
+    expect(html.indexOf("Send me a code")).toBeLessThan(html.indexOf("What you booked"));
+    expect(html).toContain(PRIMARY);
+  });
+
+  it("refused: the voucher leads again", () => {
+    const html = render(status({ canDownload: false, unlockChannels: ["email"], items: [item()] }));
+    expect(html).toContain("Your voucher is ready. To keep it private, confirm it&#x27;s you.");
+    expect(html.indexOf("Send me a code")).toBeLessThan(html.indexOf("What you booked"));
+    expect(html).toContain(PRIMARY);
+  });
+
+  it("the headline can take the focus", () => {
+    expect(page()).toMatch(/<h1[^>]*tabindex="-1"/i);
+  });
+});
+
 describe("OrderStatusView: confirmation card", () => {
   it("a confirmed single item with a start time shows it, with the meeting-point line once the voucher is listed", () => {
     const html = render(status());

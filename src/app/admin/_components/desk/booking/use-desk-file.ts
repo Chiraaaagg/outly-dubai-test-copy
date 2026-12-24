@@ -6,7 +6,7 @@ import { deskStatus, updateDraft } from "@/app/admin/_actions/desk";
 import type { ActionResult } from "@/app/admin/_actions/result";
 import type { DeskDraft, DeskFileView } from "@/server/staffdesk/contracts";
 import { reach, refusalText } from "../home/reach";
-import { pollDelay, quietMinutes } from "./next-step";
+import { nextAskMs, quietMinutes } from "./next-step";
 
 /**
  * How the booking screen talks to the server. The page is drawn by the server from stored facts; every action is
@@ -147,12 +147,17 @@ export function useDraft(view: DeskFileView): DraftEditor {
 }
 
 /**
- * The light poll (plan 2.14): only while the server says something is waited for, never in a hidden tab, slower the longer
- * nothing changes. Coming back to the tab asks once in any case. A changed token reads the page again.
+ * The light poll (plan 2.14): while the server says something is waited for, and rarely while a ticket is ready
+ * (`nextAskMs`). Never in a hidden tab, slower the longer nothing changes. Coming back to the tab asks once in any case. A changed token reads the page again.
  */
 export function useStatusPoll(view: DeskFileView): { quiet: number | null; offline: boolean } {
   const router = useRouter();
   const { id: fileId, pollAfterMs } = view;
+  // The effect starts again on the token, not on every fresh view object.
+  const latest = useRef(view);
+  useEffect(() => {
+    latest.current = view;
+  });
   const { token, waiting } = view.status;
   const [quiet, setQuiet] = useState<number | null>(null);
   const [offline, setOffline] = useState(false);
@@ -166,7 +171,10 @@ export function useStatusPoll(view: DeskFileView): { quiet: number | null; offli
     let more = waiting;
     const plan = () => {
       window.clearTimeout(timer);
-      if (more && !over && !document.hidden) timer = window.setTimeout(ask, pollDelay(Date.now() - since, pollAfterMs || undefined));
+      if (over || document.hidden) return;
+      const now = Date.now();
+      const delay = nextAskMs(latest.current, more, now - since, now);
+      if (delay !== null) timer = window.setTimeout(ask, delay);
     };
     async function ask() {
       if (asking) return;

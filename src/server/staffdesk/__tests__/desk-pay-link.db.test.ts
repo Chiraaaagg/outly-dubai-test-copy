@@ -521,6 +521,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
 
     const question = await ask({ kind: "exception", status: "exception_open", requestedVia: "guest" });
     expect(await shown()).toEqual(["booked", "asked"]);
+    expect((await links.view(link.token)).summary?.lastDay).toBe(SERVICE_DATE);
     await prisma.cancellationRequest.update({ where: { id: question.id }, data: { status: "exception_closed", closedAt: new Date() } });
     const request = await ask({ kind: "supported", status: "requested", requestedVia: "staff" });
     expect(await shown()).toEqual(["cancelling", "waiting"]);
@@ -662,7 +663,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
     await prisma.product.update({ where: { id: product.id }, data: { title: "zz renamed later" } });
     const { summary, state } = await links.view(link.token);
     expect(state).toBe("open");
-    expect(summary).toMatchObject({ activity: `zz desk tour ${run}`, option: "Standard", guests: "2 adults", totalMinor: 20_000, currency: "AED", strict: false, payBefore: link.expiresAt });
+    expect(summary).toMatchObject({ activity: `zz desk tour ${run}`, option: "Standard", guests: "2 adults", totalMinor: 20_000, currency: "AED", strict: false, payBefore: link.expiresAt, lastDay: null });
     expect(summary!.when).toMatch(/15 Jan.*, 15:00$/);
     expect(summary!.lines).toEqual([{ label: "2 adults", amountMinor: 20_000 }]);
     expect(summary!.cancellation).toContain("Free cancellation until");

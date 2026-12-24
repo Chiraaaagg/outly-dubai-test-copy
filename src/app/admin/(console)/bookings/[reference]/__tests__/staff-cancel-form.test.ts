@@ -18,7 +18,7 @@ vi.mock("@/app/admin/_actions/bookings", () => ({
 
 const { CloseManualRequestForm, ManualCancelPanel, StaffCancelForm } = await import("../booking-actions");
 type Offer = Parameters<typeof StaffCancelForm>[0]["offer"];
-const render = (offer: Offer) => renderToStaticMarkup(h(StaffCancelForm, { orderId: "order-1", orderItemId: "item-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", offer }));
+const render = (offer: Offer) => renderToStaticMarkup(h(StaffCancelForm, { orderId: "order-1", orderItemId: "item-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", offer, request: null }));
 
 describe("StaffCancelForm", () => {
   it("draws nothing without an offer", () => {
@@ -108,8 +108,23 @@ describe("CloseManualRequestForm", () => {
   });
 });
 
+const src = readFileSync(join(process.cwd(), "src/app/admin/(console)/bookings/[reference]/booking-actions.tsx"), "utf8");
+
+describe("answers and typed fields", () => {
+  it("every form that asks for evidence keeps what was typed when it is refused", () => {
+    const forms = src.split("<form ").slice(1).filter((f) => f.split("</form>")[0].includes("<EvidenceField"));
+    expect(forms).toHaveLength(4);
+    for (const f of forms) expect(f).toMatch(/^action=\{action\} onSubmit=\{keepTyped\(action\)\}/);
+  });
+
+  it("cancelled at TravelDesk after all is good news, not an error", () => {
+    const branch = src.split('r.reason === "supplier_shows_cancelled")')[1].split(");")[0];
+    expect(branch).toContain('role="status"');
+    expect(branch).toContain("--color-success");
+  });
+});
+
 describe("keyboard focus", () => {
-  const src = readFileSync(join(process.cwd(), "src/app/admin/(console)/bookings/[reference]/booking-actions.tsx"), "utf8");
 
   it("a pressed submit button is never switched off while its form runs: aria-disabled and a click guard", () => {
     expect(src.match(/type="submit"/g)).toHaveLength(1);

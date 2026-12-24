@@ -43,6 +43,8 @@ export interface PayLinkSummary {
   strict: boolean;
   /** ISO 8601, UTC; the page shows it in Dubai time. */
   payBefore: string;
+  /** The last activity day ("2026-12-30") of a paid booking: the open page stops asking after it. Null before payment. */
+  lastDay: string | null;
   seller: string;
 }
 

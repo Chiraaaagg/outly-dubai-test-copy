@@ -225,6 +225,11 @@ export function ticketStatusText(
   const { noun, is, it } = ORDER_WORD[word];
   switch (tickets.fulfilment) {
     case "issued":
+      // Issued means the operator still has the booking: the file is good until it answers.
+      if (itemState === "cancellation_processing") {
+        const valid = `Your ${noun} ${word === "tickets" ? "stay" : "stays"} valid until the operator confirms the cancellation.`;
+        return canDownload ? valid : `${valid} To open ${it}, confirm it's you.`;
+      }
       if (tickets.documents.length) return `Your ${noun} ${is} ready. Download ${it} and keep ${it} with you on the day.`;
       return canDownload
         ? `Your ${noun} ${is} being prepared. ${word === "tickets" ? "They appear" : "It appears"} here as soon as the file is ready.`
@@ -247,6 +252,11 @@ export function ticketStatusText(
 export function lockedVoucherItems(status: Pick<CustomerOrderStatus, "items" | "canDownload">): CustomerItemStatus[] {
   if (status.canDownload !== false) return [];
   return status.items.filter((i) => i.tickets.fulfilment === "issued" && i.tickets.documents.length === 0);
+}
+
+/** The item waits for the operator to cancel it: that leads, and its voucher is only a side action. */
+export function isCancelling(item: Pick<CustomerItemStatus, "state">): boolean {
+  return item.state === "cancellation_processing";
 }
 
 /** The items with a voucher this viewer can download now, in page order. */

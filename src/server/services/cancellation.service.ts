@@ -84,6 +84,10 @@ import type { CancellationIneligibleReason, CancellationRequestStatus, Cancellat
  * request is open, staff get the percent of the step they asked in, however
  * late they act (`clientAskedAt`). The staff cancel closes that request, so it
  * counts once.
+ *
+ * A full cancellation the API could not make (the call failed and TravelDesk
+ * still shows the booking confirmed) is never sent again by itself. It becomes
+ * a manual request at 100% (`handToStaff`), so it ends the same three ways.
  */
 
 type Db = Tx | typeof prisma;
@@ -97,6 +101,11 @@ const WAITING_ON_OPERATOR: CancellationRequestStatus[] = ["requested", "cancelli
  * the operator this long after it was made is flagged for staff.
  */
 export const CANCEL_STUCK_AFTER_MS = 30 * 60_000;
+/**
+ * How long a sent request must have been left alone before `handToStaff` takes it: `sendCancel` writes `cancelling` just
+ * before it queues the job, and a run in between must not take that for a cancel nobody will send.
+ */
+export const CANCEL_HANDOVER_AFTER_MS = 30_000;
 /**
  * Manual requests (doc 32) wait for people, for days, and reading one's payment can take a provider's whole timeout. So
  * each run of the progress step visits only this many, for this long, after every other request.
@@ -962,7 +971,8 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * Why a request still waiting on the operator needs a human now, or null
    * (R-B5-1): close to the free-cancellation deadline or the activity start,
    * older than `CANCEL_STUCK_AFTER_MS`, or (booking still `confirmed`) no
-   * cancel job queued or running for its booking, so nothing will send it.
+   * cancel job queued or running for its booking, so nothing will send it
+   * (`handToStaff` takes it over a little later).
    *
    * A manual request (doc 32) has no cancel job and is meant to wait for our
    * team, so neither of those two applies: it was flagged when it was made,
@@ -1208,6 +1218,35 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     return to;
   }
 
+  /**
+   * An ordinary request whose booking is still `confirmed` with no cancel job
+   * left: the call failed and a read shows it still booked, or the job died.
+   * Nothing would ever move it again, and no second cancel is sent by itself.
+   * So it becomes a manual request (doc 32) at the full refund, flagged for
+   * staff: "Check with TravelDesk", "TravelDesk refused" or the privileged
+   * close ends it. Null when it is not that case. The booking is locked as for
+   * any manual request, so no API cancel passes it (`startSend`).
+   */
+  async function handToStaff(row: Row, now: Date): Promise<CancellationRequestStatus | null> {
+    if (now.getTime() - row.updatedAt.getTime() < CANCEL_HANDOVER_AFTER_MS) return null;
+    const handed = await prisma.$transaction(async (tx) => {
+      const [locked] = await tx.$queryRaw<{ status: string; eligibility: Prisma.JsonObject }[]>`SELECT "status", "eligibility" FROM "cancellation_requests" WHERE "id" = ${row.id}::uuid FOR UPDATE`;
+      if (locked?.status !== row.status || !(await lockConfirmed(tx, row.supplierBookingId!))) return false;
+      if (await tx.supplierJob.count({ where: { supplierBookingId: row.supplierBookingId!, kind: "cancel", status: { in: ["queued", "running"] } } })) return false;
+      const until = locked.eligibility.freeCancellationUntilUtc;
+      const lock = manualLockSnapshot(100, typeof until === "string" ? until : null);
+      await tx.cancellationRequest.update({
+        where: { id: row.id },
+        data: { status: "requested", eligibility: { ...locked.eligibility, ...lock }, reasonCode: MANUAL_CANCEL_REASON, attentionRequiredAt: now, updatedAt: now },
+      });
+      await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_handed_to_staff", { type: "cancellation_request", id: row.id }, { fields: ["attentionRequiredAt", "eligibility", "reasonCode", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, counts: { refundPercent: 100 } }, tx);
+      return true;
+    }, TX_OPTIONS);
+    if (!handed) return null;
+    emitEvent("cancellation.stuck", { requestId: row.id, reason: MANUAL_CANCEL_REASON }, "warn");
+    return "requested";
+  }
+
   async function step(row: Row, state: string): Promise<CancellationRequestStatus> {
     const now = deps.now();
     const set = async (to: CancellationRequestStatus, extra: Prisma.CancellationRequestUpdateManyMutationInput = {}) => {
@@ -1241,8 +1280,8 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       return to;
     }
     if (state === "cancelling") return set("cancelling");
-    // The cancel job has not run yet, or was not sent and is queued again.
-    if (state === "confirmed") return row.status as CancellationRequestStatus;
+    // The cancel job has not run yet, or was not sent and is queued again. Without a job it is for our team.
+    if (state === "confirmed") return (await handToStaff(row, now)) ?? (row.status as CancellationRequestStatus);
     // Any other state (manual review, a vanished row) is for a human.
     await flag(row, "cancel_needs_review", now, { status: row.status });
     return row.status as CancellationRequestStatus;

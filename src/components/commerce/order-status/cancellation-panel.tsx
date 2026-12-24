@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/primitives";
 import type { CancellationIneligibleReason, CancellationView } from "@/lib/customer-status";
 import { OrderRequestError, requestCancellation } from "@/lib/api/order-status";
+import { focusIfLost } from "./focus-if-lost";
 import { DubaiTime } from "./status-timeline";
 import { PriceText } from "../dirham-sign";
 import { cancellationProgressText, formatMinor, ineligibleReasonText } from "./presenters";
@@ -57,13 +58,19 @@ export function CancellationPanel({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   const progressRef = useRef<HTMLParagraphElement>(null);
+  const onCheckAgain = useRef(false);
   const id = useId();
 
   const waiting = sent !== null && sent.from === requestOf(view);
 
-  // After a request is accepted the buttons disappear; focus follows to the progress line.
+  // After a request is accepted the buttons disappear; focus follows to the progress line. So it does when the new
+  // status takes "Check again" away.
   useEffect(() => {
     if (waiting) progressRef.current?.focus();
+    else if (onCheckAgain.current) {
+      onCheckAgain.current = false;
+      focusIfLost(progressRef.current ?? panelRef.current);
+    }
   }, [waiting]);
 
   // The refresh failed, or answered from before the request: ask once more, then leave it to a button.
@@ -239,7 +246,16 @@ export function CancellationPanel({
             {waiting ? (late ? SENT_LATE_TEXT : "We have your request. This page is updating.") : null}
           </p>
           {waiting && late && (
-            <Button variant="outline" size="md" className="mt-3" onClick={onChanged}>
+            <Button
+              variant="outline"
+              size="md"
+              className="mt-3"
+              onFocus={() => (onCheckAgain.current = true)}
+              onClick={() => {
+                onCheckAgain.current = true;
+                onChanged();
+              }}
+            >
               Check again
             </Button>
           )}

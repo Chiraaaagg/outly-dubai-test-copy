@@ -623,7 +623,7 @@ async function writeEvent(
 
 /**
  * Whether an open manual cancellation request (doc 32) names this booking:
- * TravelDesk operations cancel it by hand, at a partial refund. No API cancel
+ * TravelDesk operations cancel it by hand, at the locked refund. No API cancel
  * may then be sent, whoever asks for it.
  */
 async function cancelledByHand(db: Db, bookingId: string): Promise<boolean> {
@@ -3218,7 +3218,8 @@ export const supplierBookingService = {
     if (found.status === "ON_HOLD" && lastOp?.operation === OPERATION.confirm) {
       return this.applySupplierState(b, found, deps, "recovered", { errorCode: "confirm_unknown_still_reserved", errorMessage: "Confirm outcome unknown; still a reservation" });
     }
-    // A cancel whose outcome was unknown and that did not take: the booking is live; a human decides whether to cancel again.
+    // A cancel whose outcome was unknown and that did not take: the booking is live. No second
+    // cancel is sent: an open cancellation request goes to our team (cancellation.service.ts, `handToStaff`).
     if (lastOp?.operation === OPERATION.cancel && found.status !== "CANCELLED" && found.status !== "EXPIRED") {
       return this.applySupplierState(b, found, deps, "recovered", { errorCode: "cancel_unknown_not_cancelled", errorMessage: "Cancel outcome unknown; the booking is still live" });
     }

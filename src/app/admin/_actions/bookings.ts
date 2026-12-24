@@ -110,7 +110,8 @@ export async function approveResolutionAction(_prev: ResolutionActionResult | nu
   });
 }
 
-export type CancelDeskBookingResult = ActionResult<{ message: string; created: boolean }>;
+/** `request`: the request it is about, as it stood. The page shows the message only while that is still so. */
+export type CancelDeskBookingResult = ActionResult<{ message: string; request: { id: string; status: string; manual: boolean } }>;
 
 const CANCEL_PROGRESS_TEXT: Record<string, string> = {
   requested: "Cancelling with TravelDesk",
@@ -137,7 +138,7 @@ export async function cancelDeskBookingAction(_prev: CancelDeskBookingResult | n
     refreshPaths(input.reference);
     if (!r.ok) throw r.reason === "not_found" ? Errors.notFound("Booking") : Errors.conflict(r.message);
     const message = r.manual && r.status === "requested" ? "Saved. Now ask TravelDesk operations to cancel it by hand." : (CANCEL_PROGRESS_TEXT[r.status] ?? "Cancelling with TravelDesk");
-    return { message, created: r.created };
+    return { message, request: { id: r.requestId, status: r.status, manual: r.manual } };
   });
 }
 
