@@ -12,6 +12,7 @@ import {
   mappingForVariant,
   pickupAgrees,
   policyTextAgrees,
+  tieredTextAgrees,
   policyWithinSupplier,
   readinessService,
   slotTimesAgree,
@@ -82,7 +83,8 @@ export function deskOfferVerdict(assessed: Assessed, variantId: string): DeskOff
   if (activity.addOns.length > 0) return no("Has extras the Desk cannot book.");
   if (!pickupAgrees(activity.pickupIncluded, mapping.pickupOffered ?? null)) return no("The pickup details do not match the supplier's.");
   const hours = activity.freeCancellationHours;
-  if (!policyWithinSupplier(hours, mapping) || !policyTextAgrees(activity.cancellationPolicy, hours) || (mapping.openDatedSellable === true && hours !== 0)) {
+  const termsAgree = policyTextAgrees(activity.cancellationPolicy, hours) || tieredTextAgrees(activity.cancellationPolicy, hours, mapping);
+  if (!policyWithinSupplier(hours, mapping) || !termsAgree || (mapping.openDatedSellable === true && hours !== 0)) {
     return no("The cancellation terms need a review first.");
   }
   if (!units.every((u) => unitPriceShown(activity, variant, u))) return no("The website price needs a review first.");

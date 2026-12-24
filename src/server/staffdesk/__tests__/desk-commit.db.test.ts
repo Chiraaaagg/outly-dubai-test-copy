@@ -317,6 +317,21 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       expect(JSON.stringify(w.client.callsOf("sessions.create")[0].params)).toContain("/booking/confirmation?result=success");
     });
 
+    it("the item keeps the partial refund steps it was sold with; without them, or with unreadable ones, the snapshot is as before (doc 32)", async () => {
+      const w = deskWorld();
+      const refundSteps = { v: 1, basis: "slot_start", startUtc: "2030-01-15T11:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2030-01-13T11:00:00.000Z" }, { percent: 50, moreThanHours: 24, untilUtc: "2030-01-14T11:00:00.000Z" }] };
+      const terms = { freeCancellationUntilUtc: "2030-01-12T11:00:00.000Z", nonRefundableAfterConfirm: false };
+      for (const [line, snapshot] of [
+        [{ ...terms, refundSteps }, { ...terms, refundSteps }],
+        [terms, terms],
+        [{ ...terms, refundSteps: { ...refundSteps, v: 9 } }, terms],
+      ]) {
+        const fileId = await newFile();
+        await take(w, fileId, await quote(w, fileId, agent, { line }));
+        expect((await ordersOf(fileId))[0].items[0].cancellationPolicySnapshot).toEqual(snapshot);
+      }
+    });
+
     it("works out the total from the lines: a stored total that differs is refused", async () => {
       const w = deskWorld();
       const fileId = await newFile();

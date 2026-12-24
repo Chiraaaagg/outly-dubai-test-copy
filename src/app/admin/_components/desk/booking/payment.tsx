@@ -41,7 +41,7 @@ export function QrPayment({ view, payment, now, qr, busy, mainButton, onCancel, 
               <b className="tnum">
                 <PriceText text={total} />
               </b>
-              .{view.check ? ` ${termsOf(view.check).text}.` : ""}
+              .{view.check ? ` ${termsOf(view.check).text.replace(/\.$/, "")}.` : ""}
             </p>
           </div>
           <div className="flex justify-center rounded-[var(--radius-control)] border border-ink-200 p-2">{qr ?? <p className="p-4 text-sm">The QR code could not be drawn. Cancel this payment and take it again.</p>}</div>

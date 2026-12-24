@@ -79,6 +79,7 @@ describe.skipIf(!enabled)("prismaQuoteStore (CR-B2-2)", () => {
       store: mod.prismaQuoteStore,
       isFirstBooking: async () => false,
       instantOrderCap: async () => ({ capAedMinor: 1_000_000_000, inrPerAed: "25.00" }),
+      partialRefundSteps: async () => false,
       now: () => now,
     });
   }

@@ -69,6 +69,7 @@ describe("live-book slot quote (SUP-14)", () => {
       issuesTicketsAtConfirm: "unknown",
       // 72 h before the 21:00 Asia/Dubai start (2026-11-12T17:00Z), doc 29 §8.7.
       supplierFreeCancellationUntilUtc: "2026-11-09T17:00:00.000Z",
+      supplierRefundRules: policy,
       ticketValidUntil: null,
     });
   });
@@ -319,6 +320,9 @@ describe("TicketOnly (Q-T2)", () => {
     const s = slot([row()]);
     expect(s.ok && s.supplierFreeCancellationUntilUtc).not.toBeNull();
     expect(s.ok && "openDatedTicket" in s).toBe(false);
+    // Doc 32: the same split for the refund rules behind the partial steps.
+    expect(r).not.toHaveProperty("supplierRefundRules");
+    expect(s).toMatchObject({ supplierRefundRules: policy });
   });
 
   it("Batch 5 (OpenAPI isSameTicketForAdultAndChild): one shared stock is counted once for adults and children, never twice", () => {
@@ -393,6 +397,7 @@ describe("readiness facts from the stored offer", () => {
       supplierUnits: ["adult", "child", "infant"],
       netAedMinorByUnit: { adult: 11_000n, child: 6_000n, infant: 0n, trip: 0n }, // the expired period is ignored
       supplierFreeCancellationHours: 72,
+      supplierRefundRules: policy,
       isDirectReporting: true,
       slotStartMinutes: [1260],
       anyTimeSlots: false,
@@ -422,7 +427,7 @@ describe("readiness facts from the stored offer", () => {
     expect(offerReadinessFacts(offerOf(), [{ moreThanHours: 24, refundPercent: 50 }], TODAY).supplierFreeCancellationHours).toBe(0);
     expect(offerReadinessFacts(offerOf(), [{ moreThanHours: 0, refundPercent: 100 }], TODAY).supplierFreeCancellationHours).toBe(0);
     expect(offerReadinessFacts(offerOf(), null, TODAY).supplierFreeCancellationHours).toBeNull();
-    expect(offerReadinessFacts(null, policy, TODAY)).toEqual({ supplierUnits: [], netAedMinorByUnit: null, supplierFreeCancellationHours: 72, isDirectReporting: null, slotStartMinutes: null, anyTimeSlots: null });
+    expect(offerReadinessFacts(null, policy, TODAY)).toEqual({ supplierUnits: [], netAedMinorByUnit: null, supplierFreeCancellationHours: 72, supplierRefundRules: policy, isDirectReporting: null, slotStartMinutes: null, anyTimeSlots: null });
   });
 });
 

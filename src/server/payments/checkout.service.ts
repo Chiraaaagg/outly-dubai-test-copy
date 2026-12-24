@@ -11,6 +11,7 @@ import { contactHash, contactVerificationService, normaliseContact } from "../se
 import { readinessService } from "../services/readiness.service";
 import { bookingAccountId, bookingControl } from "../services/supplier-booking.service";
 import { MAX_INSTANT_ITEMS_PER_ORDER, QUOTE_TTL_MS, repeatsInstantLine, type ReadinessService } from "../quotes/contracts";
+import { cancellationPolicySnapshotOf, storedRefundStepsSchema } from "../quotes/supplier-line-rules";
 import type { Currency, PaxCount } from "@/lib/types";
 import type { CheckoutService, PaymentRail } from "./contracts";
 import { UnsupportedMethodError } from "./fake-gateways";
@@ -134,6 +135,8 @@ const storedLineSchema = z.object({
   margin: z.record(z.string(), z.unknown()),
   freeCancellationUntilUtc: z.string().nullable(),
   nonRefundableAfterConfirm: z.boolean(),
+  // Doc 32. Absent on lines without partial refund steps and on older quotes.
+  refundSteps: storedRefundStepsSchema,
   // Batch 3: the accepted pickup hotel. Absent on lines quoted before pickup snapshots, and then read as none.
   pickup: z.object({ hotelRef: z.string(), hotelName: z.string().nullable().optional() }).nullable().optional(),
 });
@@ -371,7 +374,7 @@ export function createCheckoutService(deps: CheckoutDeps): CheckoutService & { e
         slugSnapshot: product.slug,
         kindSnapshot: "activity",
         variantNameSnapshot: variantName,
-        cancellationPolicySnapshot: { freeCancellationUntilUtc: line.freeCancellationUntilUtc, nonRefundableAfterConfirm: line.nonRefundableAfterConfirm },
+        cancellationPolicySnapshot: cancellationPolicySnapshotOf(line),
         confirmationSnapshot: "instant",
         fulfilmentModeSnapshot: "instant",
         freeCancellationHoursSnapshot: typeof content.freeCancellationHours === "number" ? content.freeCancellationHours : 0,

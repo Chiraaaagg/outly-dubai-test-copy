@@ -83,6 +83,7 @@ import {
   walletSpendable,
   type WalletFigures,
 } from "../suppliers/wallet-funds";
+import { NOT_MANUAL_SQL, readManualLock } from "./manual-cancellation";
 import { APPROVAL_TTL_MS, canonicalPayload, OPERATION_PERMISSION, privilegedPayloadHash } from "./approval.service";
 
 /**
@@ -255,7 +256,7 @@ export interface EngineDeps {
    * CR-B3-5), and the confirm, which the confirm job sends only on
    * provider-verified capture. B5 adds one cancel: an order-item attempt's
    * cancel, sent only while an open supported customer cancellation request
-   * names that attempt (`cancelRequested`). Doc 22 §32.22 (owner, 4 Nov
+   * names that attempt (`cancelRequested`; never a manual one, doc 32). Doc 22 §32.22 (owner, 4 Nov
    * 2026) adds the payment saga's hold release: an order-item attempt's
    * cancel after `releaseHold` recorded `release_requested` and while no
    * confirm was ever sent for it (`releaseCancelDue`), so a failed order's
@@ -286,6 +287,19 @@ export interface EngineDeps {
    */
   afterConfirmed?: (booking: SupplierBooking) => Promise<unknown>;
 }
+
+/** What "Check with TravelDesk" reads through (`checkCancelledByHand`). */
+export type HandCancelDeps = Pick<EngineDeps, "adapter" | "environment" | "accountId" | "supplierCode" | "readLimits" | "holder" | "now">;
+
+/**
+ * What that check found. Only `cancelled` changed anything (or it was so
+ * already). `unknown`: no answer about this booking; `busy`: the supplier
+ * account is in use, ask again; `other_account`: the booking belongs to
+ * another environment or account than this deployment's; `payment_open`: the
+ * order's payment is not finished; `not_open`: no open manual request, or the
+ * booking is in some other state.
+ */
+export type HandCancelCheck = "cancelled" | "not_cancelled" | "unknown" | "busy" | "other_account" | "payment_open" | "not_open";
 
 type Deps = EngineDeps & { now: () => Date; holder: string; mutationTimeoutMs: number; confirmedInRun?: SupplierBooking[] };
 interface Lease {
@@ -593,6 +607,16 @@ async function writeEvent(
       detail: safeEventDetail(data.detail) as Prisma.InputJsonValue,
     },
   });
+}
+
+/**
+ * Whether an open manual cancellation request (doc 32) names this booking:
+ * TravelDesk operations cancel it by hand, at a partial refund. No API cancel
+ * may then be sent, whoever asks for it.
+ */
+async function cancelledByHand(db: Db, bookingId: string): Promise<boolean> {
+  const open = await db.cancellationRequest.findMany({ where: { supplierBookingId: bookingId, kind: "supported", closedAt: null }, select: { eligibility: true } });
+  return open.some((r) => readManualLock(r.eligibility) !== null);
 }
 
 /** Whether the payment saga asked for this attempt's hold to be released (`releaseHold`). Once asked, no confirm is sent. */
@@ -2207,6 +2231,7 @@ export const supplierBookingService = {
     if (!b) throw Errors.notFound("Supplier booking");
     if (!b.supplierBookingId || !CANCELLABLE.includes(b.state)) throw Errors.conflict(`A booking in state ${b.state} cannot be cancelled`, { bookingId });
     if (ticketCancelRefused(b)) throw Errors.conflict("Issued tickets cannot be cancelled with the operator; a refund is a goodwill exception for our team", { bookingId, reason: "tickets_issued" });
+    if (await cancelledByHand(prisma, b.id)) throw Errors.conflict("TravelDesk operations cancel this booking by hand; no cancel is sent through the API", { bookingId, reason: "manual_cancellation" });
     await enqueue(prisma, "cancel", b.id, (opts.now ?? (() => new Date()))());
   },
 
@@ -2267,7 +2292,9 @@ export const supplierBookingService = {
             AND (${paidOnly}::boolean = false OR j.kind <> 'cancel' OR EXISTS (
               SELECT 1 FROM cancellation_requests cr
               WHERE cr.supplier_booking_id = b.id AND cr.order_item_id = b.order_item_id
-                AND cr.kind = 'supported' AND cr.status IN ('requested', 'cancelling', 'cancel_unverified') AND cr.closed_at IS NULL)
+                AND cr.kind = 'supported' AND cr.status IN ('requested', 'cancelling', 'cancel_unverified') AND cr.closed_at IS NULL
+                -- Doc 32: a manual request is cancelled by TravelDesk operations, never by this job.
+                AND ${NOT_MANUAL_SQL})
               -- The saga's hold release (doc 22 §32.22): asked for, and no confirm ever sent (releaseCancelDue).
               -- Only while the attempt holds or is still being looked up, never once confirmed (review P3-6).
               OR (b.state::text = ANY(${RELEASE_CANCEL_STATES}::text[])
@@ -2448,7 +2475,7 @@ export const supplierBookingService = {
    * authorisation is locked the same way, so a revoke or the confirm wins.
    */
   async startSend(b: SupplierBooking, to: SupplierBookingState, lease: Lease, operation: string, deps: Deps, detail?: Record<string, unknown>) {
-    const result = await prisma.$transaction(async (tx): Promise<SupplierBooking | "lease_lost" | "deadline_too_close" | "released" | "no_payment_evidence" | null> => {
+    const result = await prisma.$transaction(async (tx): Promise<SupplierBooking | "lease_lost" | "deadline_too_close" | "released" | "no_payment_evidence" | "manual_cancellation" | null> => {
       const owned = await tx.$queryRaw<{ n: number; db_now: Date }[]>`
         SELECT 1 AS n, now() AS db_now FROM supplier_account_leases
         WHERE supplier_id = ${b.supplierId}::uuid AND environment = ${b.environment}::supplier_environment AND account_id = ${b.accountId}
@@ -2470,6 +2497,11 @@ export const supplierBookingService = {
         if (pastConfirmSendBy(b, deps, await reserveSkewMs(tx, b.id), sentAt, dbNow)) return "deadline_too_close";
         // PAY-1, CR-B3-1: the last evidence read, under the locks above.
         if (needsPayment(b) && !(await this.paymentEvidence(b, { payments: deps.paymentsInTx?.(tx) ?? deps.payments, staff: deps.staffInTx?.(tx) ?? deps.staff }))) return "no_payment_evidence";
+      }
+      if (operation === OPERATION.cancel) {
+        // Doc 32: a manual request is written under this same lock, so it either stops the send here or finds the booking no longer confirmed.
+        await tx.$queryRaw`SELECT 1 FROM supplier_bookings WHERE id = ${b.id}::uuid FOR UPDATE`;
+        if (await cancelledByHand(tx, b.id)) return "manual_cancellation";
       }
       const res = await tx.supplierBooking.updateMany({ where: { id: b.id, state: b.state }, data: { state: to, requestSentAt: sentAt } });
       if (res.count === 0) return null;
@@ -2819,14 +2851,16 @@ export const supplierBookingService = {
    * Whether an open supported customer cancellation request names this
    * order-item attempt (B5): `kind = 'supported'`, still `requested`,
    * `cancelling` or `cancel_unverified`. An exception request, a closed one
-   * or one for another attempt does not count. Read-only.
+   * or one for another attempt does not count, nor does a manual one (doc
+   * 32), which TravelDesk operations cancel by hand. Read-only.
    */
   async cancelRequested(b: Pick<SupplierBooking, "id" | "orderItemId">): Promise<boolean> {
     if (!b.orderItemId) return false;
-    const n = await prisma.cancellationRequest.count({
+    const open = await prisma.cancellationRequest.findMany({
       where: { supplierBookingId: b.id, orderItemId: b.orderItemId, kind: "supported", status: { in: [...PAID_ONLY_CANCEL_STATUSES] }, closedAt: null },
+      select: { eligibility: true },
     });
-    return n > 0;
+    return open.some((r) => readManualLock(r.eligibility) === null);
   },
 
   /**
@@ -3015,7 +3049,7 @@ export const supplierBookingService = {
     if (sending === "released") return "released";
     // The evidence went away after the read above (the saga released, refunded or flagged): nothing is sent.
     if (sending === "no_payment_evidence") return "awaiting_payment";
-    if (!sending) return "lost_race";
+    if (!sending || typeof sending === "string") return "lost_race";
     const t0 = Date.now();
     const o = await deps.adapter.confirm(refOf(b));
     await this.responseEvent(b, OPERATION.confirm, o, t0, deps);
@@ -3048,6 +3082,8 @@ export const supplierBookingService = {
    * (`outcome_unknown` with attention), never a refusal.
    */
   async doCancel(b: SupplierBooking, lease: Lease, deps: Deps) {
+    // Doc 32, in every mode, the operator's manual run too: this one is cancelled by TravelDesk operations. The job ends here.
+    if (await cancelledByHand(prisma, b.id)) return "skip:manual_cancellation";
     // B5, doc 22 §32.22: the scheduled run cancels only what a customer asked for, or a hold the payment saga released
     // before any confirm was sent; the claim checked it, this re-checks it under the lease.
     if (deps.mutations === "paid_only" && !(await this.cancelRequested(b)) && !(await this.releaseCancelDue(b))) {
@@ -3078,6 +3114,7 @@ export const supplierBookingService = {
       await enqueue(prisma, "cancel", b.id, new Date(deps.now().getTime() + 15_000), deps.holder);
       return "lease_lost";
     }
+    if (sending === "manual_cancellation") return "skip:manual_cancellation";
     if (!sending || typeof sending === "string") return "lost_race";
     const t0 = Date.now();
     const o = await deps.adapter.cancel(refOf(b));
@@ -3229,6 +3266,71 @@ export const supplierBookingService = {
     }
     await enqueue(prisma, "recover", b.id, next, deps.holder);
     return "cancel_unverified";
+  },
+
+  /**
+   * "Check with TravelDesk" (doc 32): one read of a booking our team asked
+   * TravelDesk operations to cancel by hand, under the rules of every engine
+   * read (this deployment's environment and account only, no read beside a
+   * running mutation, the shared read budget). It moves the booking to
+   * `cancelled` only when TravelDesk shows this same booking cancelled, and
+   * changes nothing on any other answer.
+   *
+   * The payment saga refunds an item in full when it finds its booking
+   * `cancelled` with no open cancellation request, or while a one-item order
+   * still waits for its confirmation. So the move commits only while, all
+   * locked in one transaction:
+   *  - the order's saga is `fulfilled`, an end state it never leaves;
+   *  - the request is still an open manual one waiting on the operator;
+   *  - the booking is still `confirmed`.
+   * The request stays open, and its own progress step refunds the locked
+   * percent. `onCancelled` (the audit) runs in that transaction.
+   *
+   * The supplier wallet book gets TravelDesk's own refund figure when the
+   * answer has one (`recordWallet`): missing or zero writes nothing.
+   */
+  async checkCancelledByHand(requestId: string, deps: HandCancelDeps, onCancelled?: (tx: Tx) => Promise<void>): Promise<HandCancelCheck> {
+    const now = deps.now ?? (() => new Date());
+    const code = deps.supplierCode ?? TRAVELDESK_SUPPLIER_CODE;
+    const holder = deps.holder ?? `check-${uuidv7().slice(-8)}`;
+    const req = await prisma.cancellationRequest.findUnique({ where: { id: requestId }, select: { status: true, eligibility: true, supplierBookingId: true } });
+    const b = req?.supplierBookingId ? await prisma.supplierBooking.findUnique({ where: { id: req.supplierBookingId } }) : null;
+    if (!req || !b || !readManualLock(req.eligibility)) return "not_open";
+    if (b.state === "cancelled") return "cancelled";
+    if (req.status !== "requested" || b.state !== "confirmed" || !b.supplierBookingId || !b.orderId) return "not_open";
+    if (b.environment !== deps.environment || b.accountId !== engineAccount(deps) || b.supplierId !== (await supplierFor(code)).id) return "other_account";
+    if (await mutationInFlight(b.supplierId, b.environment, { accountId: b.accountId, except: holder })) return "busy";
+    if (!(await takeReadToken(code, b.environment, b.accountId, deps.readLimits))) return "busy";
+    const adapter = gated(deps.adapter, readGateFor({ ...b, laneAccountId: b.accountId }, { ...deps, holder }, "enforce", 1));
+    const r = await adapter.readStatus(refOf(b)).catch(() => null);
+    if (r?.kind === "failed" && r.reason === READ_BUDGET_REASON) return "busy";
+    if (r?.kind !== "found" || r.snapshot.status === "UNKNOWN" || !isSameBooking(b, r.snapshot)) return "unknown";
+    const s = r.snapshot;
+    if (s.status !== "CANCELLED") return "not_cancelled";
+
+    return prisma.$transaction(async (tx): Promise<HandCancelCheck> => {
+      const [saga] = await tx.$queryRaw<{ state: string }[]>`SELECT state::text AS state FROM payment_sagas WHERE order_id = ${b.orderId}::uuid FOR SHARE`;
+      const [open] = await tx.$queryRaw<{ status: string; eligibility: unknown }[]>`
+        SELECT status, eligibility FROM cancellation_requests WHERE id = ${requestId}::uuid AND supplier_booking_id = ${b.id}::uuid AND closed_at IS NULL FOR UPDATE`;
+      await tx.$queryRaw`SELECT 1 FROM supplier_bookings WHERE id = ${b.id}::uuid FOR UPDATE`;
+      const current = await tx.supplierBooking.findUniqueOrThrow({ where: { id: b.id } });
+      // Another press found it first.
+      if (open && current.state === "cancelled") return "cancelled";
+      if (open?.status !== "requested" || !readManualLock(open.eligibility) || current.state !== "confirmed") return "not_open";
+      if (saga?.state !== "fulfilled") return "payment_open";
+      const t = now();
+      const moved = await transitionWithEvent(
+        current,
+        "cancelled",
+        { ...responseData(s), errorCode: null, errorMessage: null, cancelledAt: t },
+        { tx, detail: { via: "hand_cancel_check", supplierStatus: s.status, rawStatus: s.rawStatus }, wallet: { snapshot: s, supplierCode: code, at: t } },
+      );
+      if (!moved) return "not_open";
+      // Our team's part is done. A refund that does not go through flags the request again.
+      await tx.cancellationRequest.update({ where: { id: requestId }, data: { attentionRequiredAt: null, updatedAt: t } });
+      await onCancelled?.(tx);
+      return "cancelled";
+    }, TX_OPTIONS);
   },
 
   /** External-confirmation polling (with backoff, SUP-17) and the reservation watchdog. */

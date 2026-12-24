@@ -11,6 +11,7 @@ import {
   READINESS_RULES_VERSION,
   slotTimesAgree,
   statedPolicyHours,
+  tieredTextAgrees,
   unitRestricted,
   type EligibilityRow,
   type MappingReadiness,
@@ -21,6 +22,7 @@ import { activitySchema } from "../../schemas/activity.schema";
 import { activities } from "@/lib/data/activities";
 import { ADULT, CHILD, fakeMargin, instantDoc, mapping, policyText, product, PRODUCT_ID } from "./_b2-fakes";
 import type { UnitDefinition } from "../../quotes/contracts";
+import { tieredPolicyText } from "../../quotes/supplier-line-rules";
 import { PAGE_PAX_AGES, variantPaxAges } from "@/lib/pax-ages";
 
 /**
@@ -259,6 +261,48 @@ describe("cancellation text against freeCancellationHours (CR-B2-7)", () => {
     ["no refund wording at all", "Tickets are issued at once.", 0, true],
   ])("%s → %s", (_n, text, hours, ok) => {
     expect(policyTextAgrees(text, hours)).toBe(ok);
+  });
+
+  describe("the sentence with the supplier's own partial steps (doc 32)", () => {
+    const RULES = [{ moreThanHours: 72, refundPercent: 100 }, { moreThanHours: 48, refundPercent: 75 }, { moreThanHours: 24, refundPercent: 50 }];
+    const TEXT = tieredPolicyText(72, RULES, false)!;
+    const page = (text: string, over: Parameters<typeof instantDoc>[0] = {}) => product({}, instantDoc({ freeCancellationHours: 72, cancellationPolicy: text, ...over }));
+    const offer = (over: Partial<MappingReadiness> = {}) => mapping({ issuesTicketsAtConfirm: "no", supplierFreeCancellationHours: 72, supplierRefundRules: RULES, ...over });
+    const reasons = async (text: string, over: Partial<MappingReadiness> = {}) => (await reasonsFor(page(text), [offer(over)])).reasons;
+
+    it("passes as the exact sentence, and the plain one still does", async () => {
+      expect(await reasons(TEXT)).toEqual([]);
+      expect(await reasons(policyText(72))).toEqual([]);
+    });
+
+    it("every other tiered text fails as before", async () => {
+      expect(await reasons(TEXT.replace("75%", "80%"))).toEqual(["safety_fact_unknown"]);
+      expect(await reasons(`${TEXT} Ask us.`)).toEqual(["safety_fact_unknown"]);
+      expect(await reasons(tieredPolicyText(72, RULES, true)!)).toEqual(["safety_fact_unknown"]);
+    });
+
+    it("fails when the supplier's steps are unknown or changed", async () => {
+      expect(await reasons(TEXT, { supplierRefundRules: null })).toEqual(["safety_fact_unknown"]);
+      expect(await reasons(TEXT, { supplierRefundRules: undefined })).toEqual(["safety_fact_unknown"]);
+      expect(await reasons(TEXT, { supplierRefundRules: [RULES[0], RULES[2]] })).toEqual(["safety_fact_unknown"]);
+    });
+
+    it("fails for an offer whose quote never promises steps", () => {
+      expect(tieredTextAgrees(TEXT, 72, offer())).toBe(true);
+      for (const over of [{ pickupOffered: true }, { pickupOffered: null }, { issuesTicketsAtConfirm: "yes" }, { issuesTicketsAtConfirm: "unknown" }, { openDatedSellable: true }] as Partial<MappingReadiness>[]) {
+        expect(tieredTextAgrees(TEXT, 72, offer(over)), JSON.stringify(over)).toBe(false);
+      }
+      expect(tieredTextAgrees(TEXT, 72, offer({ dateOnlySellable: true }))).toBe(false);
+      expect(tieredTextAgrees(tieredPolicyText(72, RULES, true)!, 72, offer({ dateOnlySellable: true }))).toBe(true);
+    });
+
+    it("must hold for every option of the page", async () => {
+      const [v] = instantDoc().variants;
+      const two = page(TEXT, { variants: [v, { ...v, id: "private" }] });
+      const other = (over: Partial<MappingReadiness> = {}) => offer({ mappingId: "0190a000-0000-7000-8000-0000000000ab", variantId: "private", ...over });
+      expect((await reasonsFor(two, [offer(), other()])).reasons).toEqual([]);
+      expect((await reasonsFor(two, [offer(), other({ supplierRefundRules: [RULES[0], RULES[1]] })])).reasons).toEqual(["safety_fact_unknown"]);
+    });
   });
 
   it("a page whose text disagrees with its hours is safety_fact_unknown", async () => {
@@ -536,6 +580,13 @@ describe("fromCatalogReadiness: the supplier catalogue's states as readiness fac
     expect(out).toMatchObject({ supplierUnits: ["adult", "child"], netAedMinorByUnit: { adult: 10_000n, child: 8_000n }, supplierFreeCancellationHours: 24 });
     const r = await assessReadiness({ product: product(), mappings: [{ ...out, issuesTicketsAtConfirm: "yes" }], releaseEnabled: true, margin: fakeMargin() });
     expect(r.reasons).toEqual([]);
+  });
+
+  it("keeps readable refund rules, and none when one of them is not readable (doc 32)", () => {
+    const rules = [{ moreThanHours: 72, refundPercent: 100 }, { moreThanHours: 24, refundPercent: 50 }];
+    const read = (supplierRefundRules?: unknown) => wrap([{ variantCode: "shared", mapping: m({ supplierRefundRules }), blockers: [] }])[0].supplierRefundRules;
+    expect(read(rules)).toEqual(rules);
+    for (const bad of [undefined, null, "72", [...rules, null], [...rules, { moreThanHours: "12", refundPercent: 10 }]]) expect(read(bad)).toBeNull();
   });
 
   it("a catalogue_stale blocker reads as a stale catalogue and keeps the product inquiry (doc 29 Batch 1b)", async () => {

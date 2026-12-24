@@ -15,6 +15,7 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal } from "./cancellation.service";
+import { readManualLock, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -735,7 +736,8 @@ type Plain<T> = T extends bigint ? string : T extends Date ? string : T extends 
 
 /** What staff may do about cancelling one Desk item, from the stored policy (doc 31 §2.7). Never a supplier figure. */
 type StaffCancellationOffer =
-  | { allowed: true; refundMinor: string; currency: string; untilUtc: string }
+  /** `percent`: 100 in free cancellation; less inside a refund step (doc 32), which TravelDesk operations cancel by hand. */
+  | { allowed: true; percent: number; refundMinor: string; currency: string; untilUtc: string }
   /** `canAskManager`: the exception request ("Send to a manager") is open to them. */
   | { allowed: false; message: string; canAskManager: boolean };
 
@@ -752,8 +754,45 @@ async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds
     const offer = evaluateCancellation(facts, now, "staff");
     // Not confirmed (or cancelled already): there is nothing to offer.
     if (offer.kind === "none") continue;
-    if (offer.kind === "eligible") out.set(itemId, { allowed: true, refundMinor: offer.refundMinor, currency: offer.currency, untilUtc: offer.untilUtc });
+    if (offer.kind === "eligible" || offer.kind === "partial") out.set(itemId, { allowed: true, percent: offer.kind === "partial" ? offer.percent : 100, refundMinor: offer.refundMinor, currency: offer.currency, untilUtc: offer.untilUtc });
     else out.set(itemId, { allowed: false, message: STAFF_CANCELLATION_REFUSAL_TEXT[staffCancellationRefusal(offer) ?? "not_supported"], canAskManager: offer.exceptionAllowed });
+  }
+  return out;
+}
+
+/** An open manual cancellation (doc 32) as staff see it: what the client was promised, and whether TravelDesk already shows it cancelled. */
+type ManualCancellation = { requestId: string; percent: number | null; refundMinor: string | null; currency: string; stepUntilUtc: string | null; supplierRef: string | null; supplierCancelled: boolean };
+
+/**
+ * The manual requests still waiting on TravelDesk, by order item. Built here
+ * so the stored eligibility never reaches the page. A lock that cannot be
+ * read gives no percent and no amount.
+ */
+async function manualCancellations(
+  orderId: string,
+  requests: { id: string; orderItemId: string; supplierBookingId: string | null; status: string; eligibility: unknown }[],
+  bookings: { id: string; state: string; clientRef: string; supplierBookingId: string | null }[],
+): Promise<Map<string, ManualCancellation>> {
+  const out = new Map<string, ManualCancellation>();
+  const open = requests.flatMap((r) => {
+    const lock = r.status === "requested" ? readManualLock(r.eligibility) : null;
+    return lock ? [{ ...r, lock }] : [];
+  });
+  if (!open.length) return out;
+  const facts = await loadCancellationFacts(orderId);
+  for (const r of open) {
+    const f = facts.get(r.orderItemId);
+    if (!f) continue;
+    const booking = bookings.find((b) => b.id === r.supplierBookingId);
+    out.set(r.orderItemId, {
+      requestId: r.id,
+      percent: r.lock.percent,
+      refundMinor: requestRefundMinor(r.eligibility, f.payableMinor)?.toString() ?? null,
+      currency: f.currency,
+      stepUntilUtc: r.lock.stepUntilUtc,
+      supplierRef: booking ? (booking.supplierBookingId ?? booking.clientRef) : null,
+      supplierCancelled: booking?.state === "cancelled",
+    });
   }
   return out;
 }
@@ -767,7 +806,7 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   const linkNoticeIds = (await prisma.orderAccountLink.findMany({ where: { orderId: order.id, notificationId: { not: null } }, select: { notificationId: true } }))
     .map((l) => l.notificationId)
     .filter((id): id is string => Boolean(id));
-  const [items, bookings, sagas, refunds, remedies, cancellations, documents, notifications, wallet, pending] = await Promise.all([
+  const [items, bookings, sagas, refunds, remedies, requests, documents, notifications, wallet, pending] = await Promise.all([
     prisma.orderItem.findMany({ where: { orderId: order.id }, select: itemDetailSelect(v), orderBy: { serviceDate: "asc" } }),
     prisma.supplierBooking.findMany({ where: { orderId: order.id }, select: bookingDetailSelect(v), orderBy: [{ orderItemId: "asc" }, { attempt: "asc" }] }),
     prisma.paymentSaga.findMany({
@@ -788,7 +827,7 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
     prisma.customerRemedy.findMany({ where: { orderId: order.id }, select: { id: true, orderItemId: true, kind: true, status: true, amountMinor: true, currency: true, reason: true, createdAt: true, updatedAt: true }, orderBy: { createdAt: "asc" } }),
     prisma.cancellationRequest.findMany({
       where: { orderId: order.id },
-      select: { id: true, orderItemId: true, supplierBookingId: true, kind: true, status: true, requestedVia: true, reasonCode: true, attentionRequiredAt: true, createdAt: true, updatedAt: true, closedAt: true },
+      select: { id: true, orderItemId: true, supplierBookingId: true, kind: true, status: true, requestedVia: true, reasonCode: true, attentionRequiredAt: true, createdAt: true, updatedAt: true, closedAt: true, eligibility: true },
       orderBy: { createdAt: "asc" },
     }),
     prisma.supplierDocument.findMany({
@@ -818,6 +857,8 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   ]);
 
   const isDesk = items.some((i) => i.fulfilmentOrigin === "staff_desk");
+  const cancellations = requests.map(({ eligibility: _facts, ...c }) => c);
+  const manual = await manualCancellations(order.id, requests, bookings);
   const openItemIds = new Set(cancellations.filter((c) => c.closedAt === null).map((c) => c.orderItemId));
   const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, now) : new Map<string, StaffCancellationOffer>();
 
@@ -831,7 +872,7 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
     viewer: v,
     // `desk`: sold on the staff Desk, with its Desk file; null for every other order.
     order: { ...orderPublic, contact, desk: isDesk ? { fileId: sourceInquiryId } : null },
-    items: items.map((i) => ({ ...i, originLabel: originLabel(i.fulfilmentOrigin), staffCancellation: offers.get(i.id) ?? null })),
+    items: items.map((i) => ({ ...i, originLabel: originLabel(i.fulfilmentOrigin), staffCancellation: offers.get(i.id) ?? null, manualCancellation: manual.get(i.id) ?? null })),
     bookings,
     sagas,
     refunds,

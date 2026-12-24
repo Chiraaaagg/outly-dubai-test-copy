@@ -3,6 +3,7 @@ import { Prisma, type DeskFile, type DeskPayLink, type DeskSaleApproval } from "
 import { z } from "zod";
 import { supplierGuestName } from "@/lib/guest-name";
 import { PAY_PATH } from "@/lib/pay-link";
+import type { RefundSteps } from "@/lib/refund-steps";
 import type { Currency, PaxCount } from "@/lib/types";
 import { dubaiDayStartUtc, dubaiToday } from "@/lib/utils";
 import { requirePermission, SYSTEM_ACTOR, type Actor } from "../lib/actor";
@@ -23,6 +24,7 @@ import { RESERVE_BUDGET_MS } from "../payments/saga";
 import { cancelRequested, PAYMENT_CANCELLED, payLinkIdFor, revokeAuthorisations } from "../payments/staff-authorisation";
 import { CHECKOUT_REQUESTED_MIN_LIFETIME_MS, StripeUnsupportedMethodError } from "../payments/stripe/stripe-gateway";
 import type { MarginPolicy, MarginService, UnitDefinition } from "../quotes/contracts";
+import { cancellationPolicySnapshotOf, storedRefundStepsSchema } from "../quotes/supplier-line-rules";
 import { adminRepo } from "../repositories/admin.repo";
 import { inquiryRepo } from "../repositories/inquiry.repo";
 import { marginService } from "../services/margin.service";
@@ -133,6 +135,8 @@ const storedLineSchema = z.object({
     .passthrough(),
   freeCancellationUntilUtc: z.string().nullable(),
   nonRefundableAfterConfirm: z.boolean(),
+  // Doc 32. Absent on lines without partial refund steps and on older quotes.
+  refundSteps: storedRefundStepsSchema,
   pickup: z.object({ hotelRef: z.string(), hotelName: z.string().nullable().optional() }).nullable().optional(),
 });
 export type DeskQuoteLine = z.infer<typeof storedLineSchema>;
@@ -202,6 +206,8 @@ export interface DeskLineTerms {
   termsHash: string;
   freeCancellationUntil: string | null;
   nonRefundableAfterConfirm: boolean;
+  /** Doc 32: the partial refund steps; absent when there are none, and in terms stored before they existed. */
+  refundSteps?: RefundSteps;
   /** The supplier's hotel id. Never a name: approvals and links outlive an erasure. */
   pickupHotelRef: string | null;
 }
@@ -227,6 +233,7 @@ export function deskTermsOf(quote: Pick<DeskQuoteFacts, "currency" | "totalMinor
       termsHash: l.approvedOfferHash,
       freeCancellationUntil: l.freeCancellationUntilUtc,
       nonRefundableAfterConfirm: l.nonRefundableAfterConfirm,
+      ...(l.refundSteps ? { refundSteps: l.refundSteps } : {}),
       pickupHotelRef: l.pickup?.hotelRef ?? null,
     })),
   };
@@ -236,6 +243,22 @@ type Side = Partial<DeskLineTerms> | undefined;
 const money = (t: Partial<DeskTerms> | null) => (typeof t?.totalMinor === "number" && t.currency ? plainMoney(t.totalMinor, t.currency) : "Not known");
 const guests = (l: Side) => Object.values(l?.party ?? {}).reduce((s, n) => s + n, 0);
 const instant = (iso: string | null | undefined) => (iso ? Date.parse(iso) : null);
+
+/** The steps as the client was told them: percent and deadline. "" for none, so terms stored before doc 32 compare as before. */
+const stepsKey = (r: RefundSteps | null | undefined) => (r?.steps ?? []).map((s) => `${s.percent}@${Date.parse(s.untilUtc)}`).join("|");
+
+/** The one statement for a booking with several lines: their steps when all lines have the same, else none. Never a step one line does not have. */
+export function commonRefundSteps(lines: readonly (RefundSteps | null | undefined)[]): RefundSteps | null {
+  const first = lines[0] ?? null;
+  return lines.every((l) => stepsKey(l) === stepsKey(first)) ? first : null;
+}
+
+/** "Free until X, then 75% until Y, 50% until Z", as far as the line offers each. */
+function refundWords(l: Side): string {
+  const free = l?.freeCancellationUntil ? `Free until ${dubaiDayTime(l.freeCancellationUntil)}` : "";
+  const steps = (l?.refundSteps?.steps ?? []).map((s) => `${s.percent}% until ${dubaiDayTime(s.untilUtc)}`).join(", ");
+  return [free, steps].filter(Boolean).join(", then ") || "No refund after booking";
+}
 
 /** The compared fields of one line: whether they are the same, and the words for each side. */
 const LINE_FIELDS: { field: Exclude<DeskChangedField["field"], "total">; same(a: Side, b: Side): boolean; show(l: Side, other: Side): string }[] = [
@@ -253,8 +276,8 @@ const LINE_FIELDS: { field: Exclude<DeskChangedField["field"], "total">; same(a:
   { field: "terms", same: (a, b) => a?.termsHash === b?.termsHash, show: () => "" },
   {
     field: "cancellation",
-    same: (a, b) => instant(a?.freeCancellationUntil) === instant(b?.freeCancellationUntil) && a?.nonRefundableAfterConfirm === b?.nonRefundableAfterConfirm,
-    show: (l) => (l?.freeCancellationUntil ? `Free until ${dubaiDayTime(l.freeCancellationUntil)}` : "No refund after booking"),
+    same: (a, b) => instant(a?.freeCancellationUntil) === instant(b?.freeCancellationUntil) && a?.nonRefundableAfterConfirm === b?.nonRefundableAfterConfirm && stepsKey(a?.refundSteps) === stepsKey(b?.refundSteps),
+    show: refundWords,
   },
   {
     field: "pickup",
@@ -702,7 +725,7 @@ export function createDeskCommit(deps: DeskCommitDeps) {
         slugSnapshot: product.slug,
         kindSnapshot: "activity",
         variantNameSnapshot: content.variants?.find((v) => v.id === line.variantId)?.name,
-        cancellationPolicySnapshot: { freeCancellationUntilUtc: line.freeCancellationUntilUtc, nonRefundableAfterConfirm: line.nonRefundableAfterConfirm },
+        cancellationPolicySnapshot: cancellationPolicySnapshotOf(line),
         confirmationSnapshot: "instant",
         fulfilmentModeSnapshot: "instant",
         freeCancellationHoursSnapshot: typeof content.freeCancellationHours === "number" ? content.freeCancellationHours : 0,

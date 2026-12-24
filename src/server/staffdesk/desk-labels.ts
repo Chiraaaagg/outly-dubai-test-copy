@@ -457,6 +457,8 @@ const HISTORY: Record<string, string> = {
   "desk.cancel_requested": "Cancellation requested",
   "desk.cancel_exception_requested": "Cancellation requested outside the free period",
   // The money is on its way, not back yet.
+  "desk.supplier_cancelled": "TravelDesk cancelled the booking",
+  "desk.supplier_refused_cancel": "TravelDesk refused the cancellation",
   "desk.refund_opened": "Refund started",
   "desk.lead_won": "Lead marked as won",
   "desk.delivery_chosen": "Changed how the ticket is given",

@@ -23,7 +23,7 @@ import {
   type OrderOpsDetail,
   type QueueSource,
 } from "@/server/services/ops-queue.service";
-import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseRefundFailedForm, DeliberateReadForm, RefetchForm, StaffCancelForm } from "./booking-actions";
+import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseRefundFailedForm, DeliberateReadForm, ManualCancelPanel, RefetchForm, StaffCancelForm } from "./booking-actions";
 
 /**
  * /admin/bookings/[reference] — one order's instant booking, item by item
@@ -41,7 +41,9 @@ import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseRef
  * `bookings.privileged_resolution`, and the server actions check again. An
  * order sold on the Desk links back to it, and its items can be
  * cancelled here when the service offers it (doc 31 §2.7), and an admin can
- * close it once its stopped payment was cleared (doc 31 §2.5).
+ * close it once its stopped payment was cleared (doc 31 §2.5). A cancellation
+ * TravelDesk operations must make by hand (doc 32) shows on any order, with
+ * what was promised and, for staff who may cancel, how to finish it.
  */
 export const dynamic = "force-dynamic";
 
@@ -94,6 +96,8 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
 
   const canTickets = hasPermission(actor, "tickets.resend");
   const canResolve = hasPermission(actor, "bookings.privileged_resolution");
+  // The same two permissions a staff cancel needs (cancellation.service checks them again).
+  const mayCancel = hasPermission(actor, "orders.cancel") && hasPermission(actor, "refunds.initiate");
   const reasons = CLEAR_REASONS.map((r) => ({ value: r, label: CLEAR_REASON_LABELS[r] }));
   const refetchReasons = REFETCH_REASONS.map((r) => ({ value: r, label: REFETCH_LABELS[r] }));
   const { order, viewer } = detail;
@@ -205,6 +209,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
         const refunds = detail.refunds.filter((r) => r.orderItemId === item.id);
         const remedies = detail.remedies.filter((r) => r.orderItemId === item.id);
         const confirmed = bookings.filter((b) => b.state === "confirmed");
+        const bookingText = `${item.titleSnapshot}, ${fmtDate(item.serviceDate.slice(0, 10))}${item.timeslot ? `, ${customerTimeslot(item.timeslot)}` : ""}`;
         return (
           <section key={item.id} id={`item-${item.id}`} aria-labelledby={`item-${item.id}-title`} className="scroll-mt-20">
             <Panel>
@@ -223,10 +228,11 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     orderId={order.id}
                     orderItemId={item.id}
                     reference={order.reference}
-                    booking={`${item.titleSnapshot}, ${fmtDate(item.serviceDate.slice(0, 10))}${item.timeslot ? `, ${customerTimeslot(item.timeslot)}` : ""}`}
+                    booking={bookingText}
                     offer={item.staffCancellation}
                   />
                 )}
+                <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} mayAct={mayCancel} />
                 <Sub title="Operator booking">
                   <DataTable columns={bookingColumns} rows={bookings} rowKey={(b) => b.id} empty="No operator booking for this item." caption="Operator booking attempts" />
                   {bookings.map((b) => (

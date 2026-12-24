@@ -255,6 +255,8 @@ export interface OfferReadinessFacts {
   netAedMinorByUnit: Record<string, bigint> | null;
   /** Full-refund hours before the activity starts (Asia/Dubai, doc 29 §8.7): 0 = never, null = unknown. */
   supplierFreeCancellationHours: number | null;
+  /** The tour's refund rules as stored (doc 32: readiness checks a page text that names the partial steps); null = unknown. */
+  supplierRefundRules: TravelDeskCancellationRule[] | null;
   /** True: the guest makes their own way, no pickup. False: the offer collects from hotels. Null: offer unknown. */
   isDirectReporting: boolean | null;
   /** The stored slots' start times, minutes after midnight, unique and ascending; null when the offer is unknown (doc 29 Batch 0). */
@@ -329,7 +331,7 @@ export function offerReadinessFacts(offer: StoredOffer | null, policy: TravelDes
     const full = policy.filter((r) => r.refundPercent >= 100 && r.moreThanHours >= 0).map((r) => r.moreThanHours);
     supplierFreeCancellationHours = full.length ? Math.min(...full) : 0;
   }
-  if (!offer) return { supplierUnits: [], netAedMinorByUnit: null, supplierFreeCancellationHours, isDirectReporting: null, slotStartMinutes: null, anyTimeSlots: null };
+  if (!offer) return { supplierUnits: [], netAedMinorByUnit: null, supplierFreeCancellationHours, supplierRefundRules: policy, isDirectReporting: null, slotStartMinutes: null, anyTimeSlots: null };
 
   const periods = offer.pricingPeriods.filter((p) => p.dateEnd === null || p.dateEnd.slice(0, 10) >= today);
   const prices = periods.flatMap((p) => (p.price ? [p.price] : []));
@@ -355,7 +357,7 @@ export function offerReadinessFacts(offer: StoredOffer | null, policy: TravelDes
     : null;
   const slotStartMinutes = [...new Set(offer.timeSlots.map((s) => s.startMinutes))].sort((a, b) => a - b);
   const anyTimeSlots = offer.timeSlots.some((s) => s.isAnyTime);
-  return { supplierUnits, netAedMinorByUnit, supplierFreeCancellationHours, isDirectReporting: offer.isDirectReporting, slotStartMinutes, anyTimeSlots };
+  return { supplierUnits, netAedMinorByUnit, supplierFreeCancellationHours, supplierRefundRules: policy, isDirectReporting: offer.isDirectReporting, slotStartMinutes, anyTimeSlots };
 }
 
 /**
@@ -870,5 +872,7 @@ function ok(
     checkedAt: input.now.toISOString(),
     issuesTicketsAtConfirm: input.issuesTicketsAtConfirm,
     supplierFreeCancellationUntilUtc: free === null ? null : new Date(free).toISOString(),
+    // Doc 32: the tour's own rules, for the partial steps. An issued ticket is never refunded, so a ticket quote carries none.
+    ...(input.policy && !part.openDatedTicket ? { supplierRefundRules: input.policy } : {}),
   };
 }

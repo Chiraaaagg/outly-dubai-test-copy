@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { partialRefundSteps, readRefundSteps, type RefundRule, type RefundSteps } from "@/lib/refund-steps";
 import { dubaiDayStartUtc } from "@/lib/utils";
 import type { QuoteRefusalReason, SupplierQuoteResult } from "./contracts";
 
@@ -62,8 +64,53 @@ export function supplierPolicyTightened(serviceDate: string, hours: number, supp
   return promise !== null && Date.parse(supplierUntilUtc) < promise.getTime();
 }
 
+/**
+ * The page sentence that names the partial steps (doc 32), or null when there are none to
+ * name. Made by the same `partialRefundSteps` as a quote, so the page never promises a step
+ * the quote would not. `dateOnly`: the hours count from 00:00, as they do for such a line.
+ */
+export function tieredPolicyText(hours: number, rules: readonly RefundRule[] | null | undefined, dateOnly: boolean): string | null {
+  if (hours <= 0 || !rules) return null;
+  // Any start gives the same hours; this one is far enough after `now` that no step is over.
+  const start = Date.UTC(2000, 0, 1);
+  const tiers = partialRefundSteps({
+    rules,
+    startUtc: new Date(start).toISOString(),
+    basis: dateOnly ? "day_start" : "slot_start",
+    fullUntilUtc: new Date(start - hours * 3600_000).toISOString(),
+    now: new Date(0),
+  });
+  if (!tiers) return null;
+  const point = dateOnly ? "00:00 Dubai time on the day" : "the start";
+  const before = (h: number) => `${h} ${h === 1 ? "hour" : "hours"} before`;
+  const steps = tiers.steps.map((s) => `${s.percent}% back up to ${s.moreThanHours === 0 ? point : before(s.moreThanHours)}`);
+  return `Free cancellation up to ${before(hours)} ${point}, ${steps.join(", ")}. No refund after that.`;
+}
+
+/** `refundSteps` of a stored quote line, for both commit paths. Absent on older quotes; anything unreadable becomes absent. */
+export const storedRefundStepsSchema = z
+  .unknown()
+  .transform((v) => readRefundSteps(v) ?? undefined)
+  .optional();
+
+/** `order_items.cancellation_policy_snapshot`: the refund terms the line was sold with. No `refundSteps` key when it has none. */
+export function cancellationPolicySnapshotOf(line: { freeCancellationUntilUtc: string | null; nonRefundableAfterConfirm: boolean; refundSteps?: RefundSteps }) {
+  return {
+    freeCancellationUntilUtc: line.freeCancellationUntilUtc,
+    nonRefundableAfterConfirm: line.nonRefundableAfterConfirm,
+    ...(line.refundSteps ? { refundSteps: line.refundSteps } : {}),
+  };
+}
+
 export type SupplierLineVerdict =
-  | { ok: true; freeCancellationUntilUtc: string | null; nonRefundableAfterConfirm: boolean }
+  | {
+      ok: true;
+      freeCancellationUntilUtc: string | null;
+      /** True only when neither a full nor a partial refund is offered. A null deadline alone does not say so. */
+      nonRefundableAfterConfirm: boolean;
+      /** Doc 32: the partial steps after the free window, or null for none. */
+      refundSteps: RefundSteps | null;
+    }
   | {
       ok: false;
       reason: Extract<QuoteRefusalReason, "sold_out" | "availability_unknown" | "past_cutoff" | "policy_exceeds_supplier">;
@@ -79,6 +126,10 @@ export function applySupplierLineRules(input: {
   serviceDate: string;
   /** The page's own promise, in hours; 0 for none. */
   freeCancellationHours: number;
+  /** The switch for partial refund steps (`partialRefundStepsOn`). Off: the terms are exactly those before doc 32. */
+  partialSteps: boolean;
+  /** The line has a hotel pickup. The ticket then counts from the pickup time, which nobody knows yet: no steps. */
+  hasPickup: boolean;
   now: Date;
 }): SupplierLineVerdict {
   const { supplier, seats, serviceDate, freeCancellationHours: hours, now } = input;
@@ -96,12 +147,24 @@ export function applySupplierLineRules(input: {
   // Doc 29 Batch 7 (B7-02): a date-only line counts every refund window from 00:00 on the service date.
   const refundStart = supplier.availabilitySlot ? null : slotStartMinutes(supplier.slotRef);
   let freeUntil: Date | null = null;
+  let refundSteps: RefundSteps | null = null;
   if (hours > 0) {
     const supplierUntil = supplier.supplierFreeCancellationUntilUtc;
     if (supplier.issuesTicketsAtConfirm !== "no" || !supplierUntil || Number.isNaN(Date.parse(supplierUntil)) || supplierPolicyTightened(serviceDate, hours, supplierUntil, refundStart)) {
       return refuse("policy_exceeds_supplier", true);
     }
     freeUntil = freeCancellationDeadline({ serviceDate, hours, startMinutes: refundStart, supplierUntilUtc: supplierUntil, now });
+    // Doc 32. Only here, so never for a non-refundable page, an open-dated ticket or an offer that issues tickets at
+    // confirmation. A free window that is over gives null, and the steps still open are kept.
+    if (input.partialSteps && !input.hasPickup) {
+      refundSteps = partialRefundSteps({
+        rules: supplier.supplierRefundRules ?? null,
+        startUtc: new Date(dubaiDayStartUtc(serviceDate).getTime() + (refundStart ?? 0) * 60_000).toISOString(),
+        basis: refundStart === null ? "day_start" : "slot_start",
+        fullUntilUtc: freeUntil ? freeUntil.toISOString() : null,
+        now,
+      });
+    }
   }
-  return { ok: true, freeCancellationUntilUtc: freeUntil ? freeUntil.toISOString() : null, nonRefundableAfterConfirm: !freeUntil };
+  return { ok: true, freeCancellationUntilUtc: freeUntil ? freeUntil.toISOString() : null, nonRefundableAfterConfirm: !freeUntil && !refundSteps, refundSteps };
 }

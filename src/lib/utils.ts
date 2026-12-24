@@ -1,6 +1,7 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import { priceInDisplay } from "./currency";
+import { refundStepsPhrase, type RefundSteps } from "./refund-steps";
 import type { Money, PaxCount } from "./types";
 
 export function cn(...inputs: ClassValue[]) {
@@ -130,12 +131,18 @@ export const EXTERNAL_CONFIRMATION_STATEMENT =
  * own `freeCancellationUntilUtc` (CR-B2-6; checkout redesign CO-01): the
  * exact deadline in Dubai time. The quote, the review step and the status
  * page all show these words, so the customer reads the same terms at every
- * step. null means none: non-refundable once confirmed.
+ * step. null means none: non-refundable once confirmed. `partial` adds the
+ * steps after the free window (doc 32).
  */
-export function freeCancellationCopy(untilUtc: string | null): string {
-  const ms = untilUtc ? Date.parse(untilUtc) : NaN;
-  if (Number.isNaN(ms)) return NON_REFUNDABLE_STATEMENT;
-  return `Free cancellation until ${statementWords(new Date(ms + DUBAI_UTC_OFFSET_MS))} Dubai time. After that, the booking is non-refundable.`;
+export function freeCancellationCopy(untilUtc: string | null, partial: RefundSteps | null = null): string {
+  const words = (iso: string) => statementWords(new Date(Date.parse(iso) + DUBAI_UTC_OFFSET_MS));
+  const free = untilUtc !== null && !Number.isNaN(Date.parse(untilUtc)) ? `Free cancellation until ${words(untilUtc)} Dubai time.` : null;
+  if (partial) {
+    const steps = refundStepsPhrase(partial.steps, words);
+    // Doc 32: the same steps as the operator's ticket. Dubai time is named once, in the first sentence.
+    return free ? `${free} Then ${steps}. After that, no refund.` : `If you cancel, you get ${steps}, Dubai time. After that, no refund.`;
+  }
+  return free ? `${free} After that, the booking is non-refundable.` : NON_REFUNDABLE_STATEMENT;
 }
 
 /** The ticket validity line for open-dated tickets (TicketOnly), or null when the supplier gave no last day. */

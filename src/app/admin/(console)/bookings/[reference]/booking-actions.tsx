@@ -19,11 +19,14 @@ import type { OrderOpsDetail } from "@/server/services/ops-queue.service";
 import {
   approveResolutionAction,
   cancelDeskBookingAction,
+  checkManualCancelAction,
   deliberateReadAction,
+  refuseManualCancelAction,
   requestRefetchAction,
   requestResolutionAction,
   type CancelDeskBookingResult,
   type DeliberateReadResult,
+  type ManualCancelResult,
   type RefetchResult,
   type ResolutionActionResult,
 } from "../../../_actions/bookings";
@@ -288,6 +291,10 @@ type StaffCancellation = OrderOpsDetail["items"][number]["staffCancellation"];
  * the reason it cannot be done, or nothing. The page keeps this mounted for
  * every Desk item, so the answer stays after the offer is gone. A repeated
  * press is safe: the service answers with the request that is already open.
+ *
+ * Inside a refund step (doc 32) the refund is less than the full amount and
+ * TravelDesk operations cancel it by hand. The form sends the percent it
+ * shows, and the service refuses when another one is due by then.
  */
 export function StaffCancelForm({ orderId, orderItemId, reference, booking, offer }: { orderId: string; orderItemId: string; reference: string; booking: string; offer: StaffCancellation }) {
   const [result, action, pending] = useActionState<CancelDeskBookingResult | null, FormData>((prev, fd) => reach(() => cancelDeskBookingAction(prev, fd)), null);
@@ -312,6 +319,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
       <input type="hidden" name="kind" value={kind} />
     </>
   );
+  const partial = offer?.allowed === true && offer.percent < 100;
   const refund = offer?.allowed ? fmtMinor(Number(offer.refundMinor), offer.currency as Currency) : null;
 
   return (
@@ -328,19 +336,25 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
                 }
               />
               <p className="text-sm text-ink-700">
-                Free cancellation until {fmtDayTime(offer.untilUtc)}. Refund {refund}.
+                {partial ? `${offer.percent}% refund` : "Free cancellation"} until {fmtDayTime(offer.untilUtc)}. Refund {refund}.
               </p>
+              {partial && <p className="basis-full text-2xs text-ink-500">First press Cancel booking to fix this refund. Then ask TravelDesk operations to cancel it by hand.</p>}
             </div>
           )}
           <AlertDialogContent finalFocus={done ? answer : undefined}>
             <AlertDialogHeader>
               <AlertDialogTitle>Cancel this booking?</AlertDialogTitle>
               <AlertDialogDescription>
-                {booking}, order {reference}. The booking is cancelled with TravelDesk and {refund} is refunded to the client. This cannot be undone.
+                {booking}, order {reference}.{" "}
+                {partial
+                  ? `Ask TravelDesk operations to cancel it by hand. ${refund} is refunded to the client only after TravelDesk shows it cancelled.`
+                  : `The booking is cancelled with TravelDesk and ${refund} is refunded to the client.`}{" "}
+                This cannot be undone.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <form action={action} className="grid gap-3">
               {hidden("cancel")}
+              <input type="hidden" name="expectedPercent" value={offer.percent} />
               {result && !result.ok && <Problem result={result} />}
               <AlertDialogFooter>
                 <AlertDialogCancel disabled={pending}>Keep booking</AlertDialogCancel>
@@ -371,6 +385,104 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
 
       <p ref={answer} tabIndex={-1} role="status" className="text-sm font-semibold text-ink-900 outline-none">
         {result?.ok ? result.data.message : ""}
+      </p>
+    </div>
+  );
+}
+
+type ManualCancellation = OrderOpsDetail["items"][number]["manualCancellation"];
+
+/**
+ * An open cancellation TravelDesk operations make by hand (doc 32), on any
+ * order: what the client was promised, what to do first, and the two ways it
+ * ends. Mounted for every item, like `StaffCancelForm`, so the answer stays
+ * after the request is closed. `mayAct`: this person may cancel and refund.
+ */
+export function ManualCancelPanel({ orderId, reference, booking, request, mayAct }: { orderId: string; reference: string; booking: string; request: ManualCancellation; mayAct: boolean }) {
+  const [checked, check, checking] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => checkManualCancelAction(prev, fd)), null);
+  const [refused, refuse, refusing] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => refuseManualCancelAction(prev, fd)), null);
+  const [open, setOpen] = useState(false);
+  const answer = useRef<HTMLParagraphElement>(null);
+  const closed = refused?.ok === true;
+
+  useEffect(() => {
+    if (!closed) return;
+    setOpen(false);
+    // The pressed button and its dialog are gone after the refresh: the answer takes the focus.
+    answer.current?.focus();
+  }, [closed]);
+
+  if (!request && !closed && !checked?.ok) return null;
+
+  const amount = request?.refundMinor ? fmtMinor(Number(request.refundMinor), request.currency as Currency) : null;
+  const hidden = request && (
+    <>
+      <input type="hidden" name="orderId" value={orderId} />
+      <input type="hidden" name="requestId" value={request.requestId} />
+      <input type="hidden" name="reference" value={reference} />
+    </>
+  );
+  const message = refused?.ok ? refused.data.message : checked?.ok ? checked.data.message : "";
+
+  return (
+    <div className="space-y-2">
+      {request && (
+        <>
+          <p className="text-sm font-semibold text-ink-900">
+            {request.percent && amount ? `Cancellation asked. The client was promised a ${request.percent}% refund, ${amount}.` : "Cancellation asked. The promised refund cannot be read. Send this to a manager."}
+          </p>
+          {request.supplierCancelled ? (
+            <p className="text-sm text-ink-700">TravelDesk shows it cancelled. {amount ? "The refund starts by itself." : "No refund is made until a manager handles it."}</p>
+          ) : (
+            <>
+              <p className="text-sm text-ink-700">
+                First ask TravelDesk operations to cancel {request.supplierRef ? `booking ${request.supplierRef}` : "this booking"} by hand
+                {request.stepUntilUtc ? `, before ${fmtDayTime(request.stepUntilUtc)}` : ""}. When they say it is done, press Check with TravelDesk. The client is refunded only after TravelDesk shows it cancelled.
+              </p>
+              {mayAct && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <form action={check}>
+                    {hidden}
+                    <Button type="submit" size="sm" variant="secondary" loading={checking} loadingLabel="Checking" disabled={refusing}>
+                      Check with TravelDesk
+                    </Button>
+                  </form>
+                  <AlertDialog open={open} onOpenChange={(next) => !refusing && setOpen(next)}>
+                    <AlertDialogTrigger
+                      render={
+                        <Button type="button" size="sm" variant="outline" disabled={checking}>
+                          TravelDesk refused
+                        </Button>
+                      }
+                    />
+                    <AlertDialogContent finalFocus={closed ? answer : undefined}>
+                      <AlertDialogHeader>
+                        <AlertDialogTitle>Did TravelDesk refuse to cancel?</AlertDialogTitle>
+                        <AlertDialogDescription>
+                          {booking}, order {reference}. The booking stays confirmed and nothing is refunded. The client sees that it could not be cancelled. This cannot be undone.
+                        </AlertDialogDescription>
+                      </AlertDialogHeader>
+                      <form action={refuse} className="grid gap-3">
+                        {hidden}
+                        {refused && !refused.ok && <Problem result={refused} />}
+                        <AlertDialogFooter>
+                          <AlertDialogCancel disabled={refusing}>Go back</AlertDialogCancel>
+                          <Button type="submit" variant="danger" loading={refusing} loadingLabel="Saving">
+                            Yes, they refused
+                          </Button>
+                        </AlertDialogFooter>
+                      </form>
+                    </AlertDialogContent>
+                  </AlertDialog>
+                </div>
+              )}
+              {checked && !checked.ok && <Problem result={checked} />}
+            </>
+          )}
+        </>
+      )}
+      <p ref={answer} tabIndex={-1} role="status" className="text-sm font-semibold text-ink-900 outline-none">
+        {message}
       </p>
     </div>
   );

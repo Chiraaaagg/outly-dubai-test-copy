@@ -4,15 +4,20 @@ import { z } from "zod";
 import { customerActor, requirePermission, SYSTEM_ACTOR, type Actor } from "../lib/actor";
 import { audit, auditFieldChanges } from "../lib/audit";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
+import { env } from "../lib/env";
 import { Errors } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
 import { emitEvent } from "../lib/structured-events";
 import { openRefund, refundableMinor, refundedOutsideOutlyMinor, RefundRefused, refundsFrozen } from "../payments/refunds";
 import { travelDeskExternalRefSchema } from "../suppliers/traveldesk/traveldesk.adapter";
+import { TravelDeskBookingAdapter } from "../suppliers/traveldesk/traveldesk.booking-adapter";
+import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config";
 import { isSagaBookedOrigin, type Tristate } from "../suppliers/booking-port";
 import { capabilityService } from "./capability.service";
 import { itemPayableMinor } from "./order.service";
-import { supplierBookingService } from "./supplier-booking.service";
+import { MANUAL_CANCEL_REASON, MANUAL_REFUSED_REASON, manualLockSnapshot, readManualLock, requestRefundMinor } from "./manual-cancellation";
+import { bookingAccountId, supplierBookingService, type HandCancelCheck, type HandCancelDeps } from "./supplier-booking.service";
+import { currentRefundStep, partialRefundMinor, readRefundSteps, type RefundSteps } from "@/lib/refund-steps";
 import type { CancellationIneligibleReason, CancellationRequestStatus, CancellationView } from "@/lib/customer-status";
 
 /**
@@ -62,6 +67,16 @@ import type { CancellationIneligibleReason, CancellationRequestStatus, Cancellat
  * (`refunds.requested_by`). The client can still ask our team (an exception
  * request) but cannot cancel it online. Whoever asks, the request and the
  * opened refund are also written on the booking file's own history.
+ *
+ * Partial refunds (doc 32): once the free window is over, or when there never
+ * was one, a stored refund step may still be open (`partial`). TravelDesk's
+ * API cancels at 100% only, so that request is a manual one
+ * (manual-cancellation.ts): the percent is fixed when it is asked, staff are
+ * told at once, and no API cancel is ever sent for it. Our team asks
+ * TravelDesk operations; `checkManual` reads the booking once and marks it
+ * cancelled only when TravelDesk shows it so, after which the same progress
+ * step refunds the locked amount. `refuseManual` ends the request when
+ * TravelDesk says no.
  */
 
 type Db = Tx | typeof prisma;
@@ -95,7 +110,7 @@ export interface CancellationFacts {
   /** The item's latest supplier attempt; `bookingKind` absent on facts built before Batch 5 (read as live book). */
   booking: { id: string; state: string; bookingKind?: string } | null;
   /** The stored verified policy (quote line snapshot); null when none was stored. */
-  policy: { freeCancellationUntilUtc: string | null; nonRefundableAfterConfirm: boolean } | null;
+  policy: { freeCancellationUntilUtc: string | null; nonRefundableAfterConfirm: boolean; /** Doc 32: absent on orders sold before the steps existed. */ refundSteps?: RefundSteps } | null;
   issuesTicketsAtConfirm: Tristate;
   /** R-B5-8: the booking has stored ticket codes or a valid ticket document, whatever the offer's evidence says. */
   ticketsStored: boolean;
@@ -140,7 +155,7 @@ export function isDeskItem(f: Pick<CancellationFacts, "fulfilmentOrigin">): bool
 export function evaluateCancellation(f: CancellationFacts, now: Date, by: CancellationAsker = "customer"): CancellationEvaluation {
   const offer = evaluatePolicy(f, now);
   // Doc 31 §2.7: only staff cancel a Desk booking. The client is offered the request to our team instead.
-  if (isDeskItem(f) && by !== "staff" && offer.kind === "eligible") return notEligible("not_supported", true);
+  if (isDeskItem(f) && by !== "staff" && (offer.kind === "eligible" || offer.kind === "partial")) return notEligible("not_supported", true);
   return offer;
 }
 
@@ -159,15 +174,26 @@ function evaluatePolicy(f: CancellationFacts, now: Date): CancellationEvaluation
   if (started) return notEligible("activity_started", false);
   // Doc 29 Batch 5: tickets are issued at confirmation and cannot be cancelled; only a goodwill request to our team.
   if (f.booking.bookingKind === "ticket_only") return notEligible("tickets_issued", true);
-  const until = f.policy?.freeCancellationUntilUtc ? Date.parse(f.policy.freeCancellationUntilUtc) : Number.NaN;
-  if (!f.policy || f.policy.nonRefundableAfterConfirm || !Number.isFinite(until)) return notEligible("non_refundable", true);
-  if (now.getTime() >= until) return notEligible("past_deadline", true);
+  if (!f.policy || f.policy.nonRefundableAfterConfirm) return notEligible("non_refundable", true);
+  const until = f.policy.freeCancellationUntilUtc ? Date.parse(f.policy.freeCancellationUntilUtc) : Number.NaN;
+  const free = now.getTime() < until;
+  // Doc 32: the step open now, once the free window is over or when there never was one.
+  const partial = free ? null : currentRefundStep(f.policy.refundSteps, now);
+  if (!free && !partial) return notEligible(Number.isFinite(until) || f.policy.refundSteps ? "past_deadline" : "non_refundable", true);
   if (f.issuesTicketsAtConfirm !== "no" || f.ticketsStored) return notEligible("tickets_issued", true);
   const p = f.payment;
-  if (!p || !p.verified || !p.captured || p.frozen || f.payableMinor === null || f.payableMinor <= 0n || p.refundableMinor < f.payableMinor) {
+  const amount = f.payableMinor === null ? 0n : partial ? partialRefundMinor(f.payableMinor, partial.percent) : f.payableMinor;
+  if (!p || !p.verified || !p.captured || p.frozen || amount <= 0n || p.refundableMinor < amount) {
     return notEligible("payment_not_refundable", !p?.frozen);
   }
-  return { kind: "eligible", refundMinor: f.payableMinor.toString(), currency: f.currency, untilUtc: new Date(until).toISOString() };
+  const money = { refundMinor: amount.toString(), currency: f.currency };
+  if (partial) return { kind: "partial", percent: partial.percent, ...money, untilUtc: new Date(partial.untilUtc).toISOString() };
+  return { kind: "eligible", ...money, untilUtc: new Date(until).toISOString() };
+}
+
+/** The refund percent an offer pays: 100, an open step's, or null when nothing can be cancelled. */
+function offeredPercent(e: CancellationEvaluation): number | null {
+  return e.kind === "eligible" ? 100 : e.kind === "partial" ? e.percent : null;
 }
 
 /* ---------------------------------------------------------------------------
@@ -179,6 +205,7 @@ const storedPolicySchema = z.object({
   serviceDate: z.string().optional(),
   freeCancellationUntilUtc: z.string().nullable(),
   nonRefundableAfterConfirm: z.boolean(),
+  refundSteps: z.unknown().optional(),
 });
 
 type StoredPolicy = z.infer<typeof storedPolicySchema>;
@@ -187,15 +214,21 @@ function isoDay(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
+/** The policy facts of one stored copy. `refundSteps` only when it is there and readable, so an older snapshot reads as before. */
+function policyFacts(p: StoredPolicy): NonNullable<CancellationFacts["policy"]> {
+  const refundSteps = readRefundSteps(p.refundSteps);
+  return { freeCancellationUntilUtc: p.freeCancellationUntilUtc, nonRefundableAfterConfirm: p.nonRefundableAfterConfirm, ...(refundSteps ? { refundSteps } : {}) };
+}
+
 /** The quote line this item was made from: same mapping and day, or the only line. */
 function policyFor(item: { mappingId: string | null; serviceDate: Date; cancellationPolicySnapshot: unknown }, lines: unknown): CancellationFacts["policy"] {
   const parsed = (Array.isArray(lines) ? lines : []).map((l) => storedPolicySchema.safeParse(l)).filter((r) => r.success).map((r) => r.data as StoredPolicy);
   const day = isoDay(item.serviceDate);
   const line = parsed.find((l) => l.mappingId === item.mappingId && l.serviceDate === day) ?? (parsed.length === 1 ? parsed[0] : undefined);
-  if (line) return { freeCancellationUntilUtc: line.freeCancellationUntilUtc, nonRefundableAfterConfirm: line.nonRefundableAfterConfirm };
-  // The order item keeps a copy of the same two fields (checkout.service.ts).
+  if (line) return policyFacts(line);
+  // The order item keeps a copy of the same fields (checkout.service.ts).
   const copy = storedPolicySchema.safeParse(item.cancellationPolicySnapshot);
-  return copy.success ? { freeCancellationUntilUtc: copy.data.freeCancellationUntilUtc, nonRefundableAfterConfirm: copy.data.nonRefundableAfterConfirm } : null;
+  return copy.success ? policyFacts(copy.data) : null;
 }
 
 async function issuesTicketsAtConfirm(db: Db, mappingId: string | null): Promise<Tristate> {
@@ -299,8 +332,10 @@ async function sagaPaymentForItem(db: Db, orderItemId: string): Promise<{ paymen
  * of every item of the order already closed as refunded (multi-item: one
  * outside sum is never counted once per item). Only provider-synced figures
  * count; a refund nobody can see at the provider (bank transfer, credit) is
- * not evidence here. Used by the privileged `close_refund_failed` resolution,
- * which moves no money. Pure read; pass the caller's transaction.
+ * not evidence here. A manual request (doc 32) is owed its locked percent, not
+ * the whole allocation; one whose lock cannot be read is never settled here.
+ * Used by the privileged `close_refund_failed` resolution, which moves no
+ * money. Pure read; pass the caller's transaction.
  */
 /**
  * Checkout redesign batch 3 review: once every item of an order is refunded
@@ -322,7 +357,7 @@ export async function revokeCheckoutAccessIfOrderEnded(db: Db, orderId: string, 
 }
 
 export async function refundSettledElsewhere(db: Db, requestId: string): Promise<boolean> {
-  const req = await db.cancellationRequest.findUnique({ where: { id: requestId }, select: { id: true, orderId: true, orderItemId: true } });
+  const req = await db.cancellationRequest.findUnique({ where: { id: requestId }, select: { id: true, orderId: true, orderItemId: true, eligibility: true } });
   if (!req) return false;
   const saga = await sagaPaymentForItem(db, req.orderItemId);
   if (!saga?.paymentId) return false;
@@ -334,20 +369,20 @@ export async function refundSettledElsewhere(db: Db, requestId: string): Promise
   // orders reduce to the earlier rule.
   const closed = await db.cancellationRequest.findMany({
     where: { orderId: req.orderId, kind: "supported", status: "refunded", id: { not: req.id } },
-    select: { id: true, orderItemId: true },
+    select: { id: true, orderItemId: true, eligibility: true },
   });
   // Owed once per request (this one and each closed one), so an item cancelled twice is owed twice.
-  const owedRequests = [{ id: req.id, orderItemId: req.orderItemId }, ...closed];
+  const owedRequests = [req, ...closed];
   const owedItems = [...new Set(owedRequests.map((r) => r.orderItemId))];
   let owed = 0n;
-  for (const { orderItemId: id } of owedRequests) {
+  for (const { orderItemId: id, eligibility } of owedRequests) {
     const item = await db.orderItem.findUnique({
       where: { id },
       select: { chargedCurrency: true, chargedAmountMinor: true, discountAllocMinor: true, taxAllocMinor: true, order: { select: { currency: true } } },
     });
-    const payable = item ? itemPayableMinor(item) : null;
-    if (!item || payable === null || payable <= 0n || payment.currency !== (item.chargedCurrency ?? item.order.currency)) return false;
-    owed += payable;
+    const amount = item ? requestRefundMinor(eligibility, itemPayableMinor(item)) : null;
+    if (!item || amount === null || payment.currency !== (item.chargedCurrency ?? item.order.currency)) return false;
+    owed += amount;
   }
   const outside = await refundedOutsideOutlyMinor(db, saga.paymentId);
   const ours = await db.refund.aggregate({
@@ -378,6 +413,7 @@ export type StaffCancellationRefusal = CancellationIneligibleReason | "not_desk_
 /** What staff read when a cancel is refused (doc 31 §2.7). Short and plain: it is shown as it is. */
 export const STAFF_CANCELLATION_REFUSAL_TEXT: Record<StaffCancellationRefusal, string> = {
   past_deadline: "Outside free cancellation. Send to a manager.",
+  step_passed: "The refund has changed. Check the new amount and try again.",
   non_refundable: "Outside free cancellation. Send to a manager.",
   tickets_issued: "Tickets cannot be cancelled.",
   activity_started: "The activity has already started.",
@@ -390,13 +426,30 @@ export const STAFF_CANCELLATION_REFUSAL_TEXT: Record<StaffCancellationRefusal, s
 };
 
 export type StaffCancellationResult =
-  | { ok: true; status: CancellationRequestStatus; requestId: string; created: boolean; refundMinor: string | null; currency: Currency }
+  | {
+      ok: true;
+      status: CancellationRequestStatus;
+      requestId: string;
+      created: boolean;
+      /** What the client gets back for this request; null for a question to a manager, or when the request's lock cannot be read. */
+      refundMinor: string | null;
+      currency: Currency;
+      /** Doc 32: our team has TravelDesk cancel it by hand. */
+      manual: boolean;
+    }
   | { ok: false; reason: "not_found" }
   | { ok: false; reason: "refused"; refusal: StaffCancellationRefusal; message: string };
 
+/** What `checkManual` found; `not_configured`: this deployment has no TravelDesk connection. */
+export type ManualCheckOutcome = HandCancelCheck | "not_configured";
+export type ManualCheckResult = { ok: true; outcome: ManualCheckOutcome; refundMinor: string | null; currency: Currency } | { ok: false; reason: "not_found" };
+
+/** What "TravelDesk refused" did: ended the request now or before, or nothing because the booking or the request moved on. */
+export type ManualRefusalResult = { ok: true; created: boolean } | { ok: false; reason: "not_found" | "already_cancelled" | "not_open" };
+
 /** The refusal behind an offer staff cannot use. */
 export function staffCancellationRefusal(evaluation: CancellationEvaluation): StaffCancellationRefusal | null {
-  if (evaluation.kind === "eligible") return null;
+  if (evaluation.kind === "eligible" || evaluation.kind === "partial") return null;
   return evaluation.kind === "not_eligible" ? evaluation.reason : "not_confirmed";
 }
 
@@ -405,11 +458,21 @@ export interface CancellationDeps {
   requestCancel(supplierBookingId: string): Promise<void>;
   /** Moves one refund as far as the provider allows now (the saga's refund driver); omitted: the payments tick drives it. */
   driveRefund?: (refundId: string) => Promise<string>;
+  /** The TravelDesk connection "Check with TravelDesk" reads through; null when this deployment has none. */
+  handCancelDeps(): HandCancelDeps | null;
   now(): Date;
+}
+
+/** The same configuration, environment and account as the scheduled supplier worker (supplier-worker-job.ts). */
+function handCancelDepsFromEnv(): HandCancelDeps | null {
+  const config = traveldeskConfigFrom(env());
+  if (!config) return null;
+  return { adapter: TravelDeskBookingAdapter.fromConfig(config), environment: config.environment, accountId: bookingAccountId(config.environment, config.agencyId) };
 }
 
 const defaultDeps: CancellationDeps = {
   requestCancel: (id) => supplierBookingService.requestCancel(id),
+  handCancelDeps: handCancelDepsFromEnv,
   now: () => new Date(),
 };
 
@@ -423,7 +486,7 @@ function eligibilitySnapshot(f: CancellationFacts, evaluation: CancellationEvalu
   // Policy facts only: no amount, no supplier figure, no supplier id.
   return {
     evaluatedAt: now.toISOString(),
-    outcome: evaluation.kind === "eligible" ? "eligible" : evaluation.kind === "not_eligible" ? evaluation.reason : "none",
+    outcome: evaluation.kind === "not_eligible" ? evaluation.reason : evaluation.kind,
     freeCancellationUntilUtc: f.policy?.freeCancellationUntilUtc ?? null,
     nonRefundableAfterConfirm: f.policy?.nonRefundableAfterConfirm ?? null,
     issuesTicketsAtConfirm: f.issuesTicketsAtConfirm,
@@ -434,7 +497,24 @@ function eligibilitySnapshot(f: CancellationFacts, evaluation: CancellationEvalu
 }
 
 async function openRequestFor(orderItemId: string, db: Db = prisma) {
-  return db.cancellationRequest.findFirst({ where: { orderItemId, closedAt: null }, select: { id: true, status: true, kind: true, requestedVia: true } });
+  return db.cancellationRequest.findFirst({ where: { orderItemId, closedAt: null }, select: { id: true, status: true, kind: true, requestedVia: true, eligibility: true } });
+}
+
+/** What a supported request made from this offer stores beyond the snapshot: the manual lock and the staff flag for a partial one. */
+function supportedFields(evaluation: CancellationEvaluation, now: Date) {
+  if (evaluation.kind !== "partial") return { lock: {}, reasonCode: null, attentionRequiredAt: null };
+  return { lock: manualLockSnapshot(evaluation.percent, evaluation.untilUtc), reasonCode: MANUAL_CANCEL_REASON, attentionRequiredAt: now };
+}
+
+/**
+ * Whether the booking is still confirmed, holding its row until the caller's
+ * transaction ends. A manual request is written under this lock, and an API
+ * cancel checks for one under the same lock just before it is sent
+ * (`startSend`), so the two never pass each other.
+ */
+async function lockConfirmed(tx: Tx, supplierBookingId: string): Promise<boolean> {
+  const [b] = await tx.$queryRaw<{ state: string }[]>`SELECT state::text AS state FROM supplier_bookings WHERE id = ${supplierBookingId}::uuid FOR UPDATE`;
+  return b?.state === "confirmed";
 }
 
 const STAFF_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -446,7 +526,7 @@ function staffRequester(row: { requestedVia: string; eligibility: unknown }): st
   return typeof id === "string" && STAFF_ID.test(id) ? id : null;
 }
 
-type DeskFileAction = "desk.cancel_requested" | "desk.cancel_exception_requested" | "desk.refund_opened";
+type DeskFileAction = "desk.cancel_requested" | "desk.cancel_exception_requested" | "desk.refund_opened" | "desk.supplier_cancelled" | "desk.supplier_refused_cancel";
 
 /**
  * The row on the booking file's history (doc 31 §2.13), next to the one on the
@@ -462,8 +542,14 @@ async function auditDeskFile(tx: Tx, actor: Actor, action: DeskFileAction, order
 export function createCancellationService(overrides: Partial<CancellationDeps> = {}) {
   const deps: CancellationDeps = { ...defaultDeps, ...overrides };
 
-  /** Asks the engine to cancel; on a refusal the request goes back to `requested` with attention, and `advanceOpen` retries. */
-  async function sendCancel(requestId: string, supplierBookingId: string): Promise<CancellationRequestStatus> {
+  /**
+   * Asks the engine to cancel; on a refusal the request goes back to
+   * `requested` with attention, and `advanceOpen` retries. A manual request
+   * (doc 32) is never sent: it stays `requested` until TravelDesk shows the
+   * booking cancelled.
+   */
+  async function sendCancel(requestId: string, supplierBookingId: string, eligibility: unknown): Promise<CancellationRequestStatus> {
+    if (readManualLock(eligibility)) return "requested";
     const moved = await prisma.cancellationRequest.updateMany({ where: { id: requestId, status: "requested" }, data: { status: "cancelling" } });
     if (moved.count !== 1) return ((await prisma.cancellationRequest.findUnique({ where: { id: requestId }, select: { status: true } }))?.status ?? "requested") as CancellationRequestStatus;
     try {
@@ -477,7 +563,12 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     }
   }
 
-  async function request(input: { orderId: string; orderItemId: string; kind: "cancel" | "exception"; via: "customer" | "guest" }): Promise<CancellationRequestResult> {
+  /**
+   * A client asks. `expectedPercent` is the refund the page showed; absent (a
+   * page opened before doc 32) it means the full one. When another percent is
+   * due by now nothing is created (`step_passed`).
+   */
+  async function request(input: { orderId: string; orderItemId: string; kind: "cancel" | "exception"; via: "customer" | "guest"; expectedPercent?: number }): Promise<CancellationRequestResult> {
     const now = deps.now();
     const item = await prisma.orderItem.findFirst({ where: { id: input.orderItemId, orderId: input.orderId }, select: { id: true } });
     if (!item) return { ok: false, reason: "not_found" };
@@ -490,12 +581,17 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const evaluation = evaluateCancellation(facts, now);
 
     if (input.kind === "cancel") {
-      if (evaluation.kind !== "eligible") return { ok: false, reason: "not_eligible", ineligible: evaluation.kind === "not_eligible" ? evaluation.reason : "not_supported" };
-    } else if (!(evaluation.kind === "eligible" || (evaluation.kind === "not_eligible" && evaluation.exceptionAllowed))) {
+      const percent = offeredPercent(evaluation);
+      if (percent === null) return { ok: false, reason: "not_eligible", ineligible: evaluation.kind === "not_eligible" ? evaluation.reason : "not_supported" };
+      if (percent !== (input.expectedPercent ?? 100)) return { ok: false, reason: "not_eligible", ineligible: "step_passed" };
+    } else if (!(offeredPercent(evaluation) !== null || (evaluation.kind === "not_eligible" && evaluation.exceptionAllowed))) {
       return { ok: false, reason: "not_eligible", ineligible: evaluation.kind === "not_eligible" ? evaluation.reason : "not_supported" };
     }
 
     const supported = input.kind === "cancel";
+    const manual = supported && evaluation.kind === "partial";
+    const { lock, ...flags } = supportedFields(evaluation, now);
+    const eligibility = { ...eligibilitySnapshot(facts, evaluation, now), ...(supported ? lock : {}) };
     const id = uuidv7();
     // ON CONFLICT DO NOTHING on the one-open-request-per-item index: a double click or a second tab makes one row.
     const insert = (db: Db) =>
@@ -509,21 +605,24 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
             kind: supported ? "supported" : "exception",
             status: supported ? "requested" : "exception_open",
             requestedVia: input.via,
-            eligibility: eligibilitySnapshot(facts, evaluation, now),
-            reasonCode: supported ? null : evaluation.kind === "not_eligible" ? evaluation.reason : "customer_request",
+            eligibility,
+            ...(supported ? flags : {}),
+            reasonCode: supported ? flags.reasonCode : evaluation.kind === "not_eligible" ? evaluation.reason : "customer_request",
             createdAt: now,
             updatedAt: now,
           },
         ],
         skipDuplicates: true,
       });
-    const inserted = isDeskItem(facts)
+    const inserted = isDeskItem(facts) || manual
       ? await prisma.$transaction(async (tx) => {
+          if (manual && !(await lockConfirmed(tx, facts.booking!.id))) return null;
           const r = await insert(tx);
-          if (r.count === 1) await auditDeskFile(tx, customerActor(), supported ? "desk.cancel_requested" : "desk.cancel_exception_requested", input.orderId, { orderItemId: item.id, requestId: id, via: input.via });
+          if (r.count === 1 && isDeskItem(facts)) await auditDeskFile(tx, customerActor(), supported ? "desk.cancel_requested" : "desk.cancel_exception_requested", input.orderId, { orderItemId: item.id, requestId: id, via: input.via });
           return r;
         }, TX_OPTIONS)
       : await insert(prisma);
+    if (!inserted) return { ok: false, reason: "not_eligible", ineligible: "not_supported" };
     if (inserted.count !== 1) {
       // The other request won; answer with it.
       const other = await openRequestFor(item.id);
@@ -532,8 +631,17 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     }
     emitEvent("cancellation.requested", { requestId: id, kind: supported ? "supported" : "exception", via: input.via });
     if (!supported) return { ok: true, status: "exception_open", requestId: id, created: true };
-    const status = await sendCancel(id, facts.booking!.id);
+    const status = await sendCancel(id, facts.booking!.id, eligibility);
     return { ok: true, status, requestId: id, created: true };
+  }
+
+  /** Checks the permissions a staff cancel needs and returns who asks. The refund names a person, so a job or a client can never come through here. */
+  function namedStaff(actor: Actor, refunds: boolean): string {
+    requirePermission(actor, "orders.cancel");
+    if (refunds) requirePermission(actor, "refunds.initiate");
+    const staffId = actor.type === "admin" || actor.type === "agent" ? actor.id : undefined;
+    if (!staffId || !STAFF_ID.test(staffId)) throw Errors.forbidden("orders.cancel");
+    return staffId;
   }
 
   /**
@@ -542,13 +650,10 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * `exception` needs `orders.cancel` and only puts the booking in the
    * managers' queue. The request and its audit row commit together, before
    * the engine is asked. A second press answers with the open request.
+   * `expectedPercent` is the refund the page showed, as in `request`.
    */
-  async function staffRequest(actor: Actor, input: { orderId: string; orderItemId: string; kind: "cancel" | "exception" }): Promise<StaffCancellationResult> {
-    requirePermission(actor, "orders.cancel");
-    if (input.kind === "cancel") requirePermission(actor, "refunds.initiate");
-    // The refund names a person, so a job or a client can never come through here.
-    const staffId = actor.type === "admin" || actor.type === "agent" ? actor.id : undefined;
-    if (!staffId || !STAFF_ID.test(staffId)) throw Errors.forbidden("orders.cancel");
+  async function staffRequest(actor: Actor, input: { orderId: string; orderItemId: string; kind: "cancel" | "exception"; expectedPercent?: number }): Promise<StaffCancellationResult> {
+    const staffId = namedStaff(actor, input.kind === "cancel");
     const refuse = (refusal: StaffCancellationRefusal): StaffCancellationResult => ({ ok: false, reason: "refused", refusal, message: STAFF_CANCELLATION_REFUSAL_TEXT[refusal] });
 
     const now = deps.now();
@@ -557,11 +662,19 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     if (!isDeskItem(facts)) return refuse("not_desk_booking");
 
     const supported = input.kind === "cancel";
-    const refundMinor = supported && facts.payableMinor !== null ? facts.payableMinor.toString() : null;
+    const answer = (row: { id: string; status: string; eligibility: unknown }, created: boolean): StaffCancellationResult => ({
+      ok: true,
+      status: row.status as CancellationRequestStatus,
+      requestId: row.id,
+      created,
+      refundMinor: supported ? (requestRefundMinor(row.eligibility, facts.payableMinor)?.toString() ?? null) : null,
+      currency: facts.currency,
+      manual: readManualLock(row.eligibility) !== null,
+    });
     const answerOpen = async (): Promise<StaffCancellationResult | null> => {
       const open = await openRequestFor(input.orderItemId);
       if (!open) return null;
-      if (open.kind === (supported ? "supported" : "exception")) return { ok: true, status: open.status as CancellationRequestStatus, requestId: open.id, created: false, refundMinor, currency: facts.currency };
+      if (open.kind === (supported ? "supported" : "exception")) return answer(open, false);
       return refuse(open.kind === "exception" && open.requestedVia !== "staff" ? "client_request_open" : "request_open");
     };
     const already = await answerOpen();
@@ -569,10 +682,17 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
 
     const evaluation = evaluateCancellation(facts, now, "staff");
     const refusal = staffCancellationRefusal(evaluation);
-    if (supported ? refusal !== null : !(evaluation.kind === "eligible" || (evaluation.kind === "not_eligible" && evaluation.exceptionAllowed))) return refuse(refusal ?? "not_supported");
+    const percent = offeredPercent(evaluation);
+    if (supported ? refusal !== null : !(percent !== null || (evaluation.kind === "not_eligible" && evaluation.exceptionAllowed))) return refuse(refusal ?? "not_supported");
+    if (supported && percent !== (input.expectedPercent ?? 100)) return refuse("step_passed");
 
+    const manual = supported && evaluation.kind === "partial";
+    const { lock, ...flags } = supportedFields(evaluation, now);
+    const eligibility = { ...eligibilitySnapshot(facts, evaluation, now), requestedBy: staffId, ...(supported ? lock : {}) };
+    const outcome = refusal ?? evaluation.kind;
     const id = uuidv7();
     const inserted = await prisma.$transaction(async (tx) => {
+      if (manual && !(await lockConfirmed(tx, facts.booking!.id))) return null;
       const r = await tx.cancellationRequest.createMany({
         data: [
           {
@@ -583,8 +703,9 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
             kind: supported ? "supported" : "exception",
             status: supported ? "requested" : "exception_open",
             requestedVia: "staff",
-            eligibility: { ...eligibilitySnapshot(facts, evaluation, now), requestedBy: staffId },
-            reasonCode: supported ? null : (refusal ?? "staff_request"),
+            eligibility,
+            ...(supported ? flags : {}),
+            reasonCode: supported ? flags.reasonCode : (refusal ?? "staff_request"),
             createdAt: now,
             updatedAt: now,
           },
@@ -596,12 +717,13 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         actor,
         supported ? "order.cancel_requested" : "order.cancel_exception_requested",
         { type: "cancellation_request", id },
-        { fields: ["status"], ids: { orderId: input.orderId, orderItemId: input.orderItemId, supplierBookingId: facts.booking?.id ?? null }, codes: { via: "staff", outcome: refusal ?? "eligible" } },
+        { fields: ["status"], ids: { orderId: input.orderId, orderItemId: input.orderItemId, supplierBookingId: facts.booking?.id ?? null }, codes: { via: "staff", outcome }, counts: { refundPercent: manual ? percent : null } },
         tx,
       );
-      await auditDeskFile(tx, actor, supported ? "desk.cancel_requested" : "desk.cancel_exception_requested", input.orderId, { orderItemId: input.orderItemId, requestId: id, via: "staff", outcome: refusal ?? "eligible" });
+      await auditDeskFile(tx, actor, supported ? "desk.cancel_requested" : "desk.cancel_exception_requested", input.orderId, { orderItemId: input.orderItemId, requestId: id, via: "staff", outcome, ...(manual ? { refundPercent: String(percent) } : {}) });
       return true;
     }, TX_OPTIONS);
+    if (inserted === null) return refuse("not_confirmed");
     if (!inserted) {
       // Another tab or the client won the one open request; answer with it.
       const other = await answerOpen();
@@ -609,8 +731,70 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       throw new Error("cancellation request was neither inserted nor found");
     }
     emitEvent("cancellation.requested", { requestId: id, kind: supported ? "supported" : "exception", via: "staff" });
-    const status = supported ? await sendCancel(id, facts.booking!.id) : "exception_open";
-    return { ok: true, status, requestId: id, created: true, refundMinor, currency: facts.currency };
+    const status = supported ? await sendCancel(id, facts.booking!.id, eligibility) : "exception_open";
+    return answer({ id, status, eligibility }, true);
+  }
+
+  /** The manual request (doc 32) staff name by its order, with what it owes; null for any other row. */
+  async function manualRequest(input: { orderId: string; requestId: string }) {
+    const row = await prisma.cancellationRequest.findFirst({ where: { id: input.requestId, orderId: input.orderId, kind: "supported" }, select: { id: true, orderId: true, orderItemId: true, supplierBookingId: true, eligibility: true } });
+    if (!row?.supplierBookingId || !readManualLock(row.eligibility)) return null;
+    return { ...row, supplierBookingId: row.supplierBookingId };
+  }
+
+  /** Who did what to a manual request: on the request, and on the booking file of a Desk item. Ids and codes only. */
+  async function auditManual(tx: Tx, actor: Actor, action: "order.cancel_supplier_cancelled" | "order.cancel_supplier_refused", row: NonNullable<Awaited<ReturnType<typeof manualRequest>>>, fields: string[]): Promise<void> {
+    await auditFieldChanges(actor, action, { type: "cancellation_request", id: row.id }, { fields, ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId } }, tx);
+    const item = await tx.orderItem.findUniqueOrThrow({ where: { id: row.orderItemId }, select: { fulfilmentOrigin: true } });
+    if (isDeskItem(item)) await auditDeskFile(tx, actor, action === "order.cancel_supplier_refused" ? "desk.supplier_refused_cancel" : "desk.supplier_cancelled", row.orderId, { orderItemId: row.orderItemId, requestId: row.id });
+  }
+
+  /**
+   * "Check with TravelDesk" (doc 32): one read of the booking of an open
+   * manual request, for any order. Only when TravelDesk shows that booking
+   * cancelled is it marked so (`checkCancelledByHand`, which holds every
+   * rule); the progress step then opens the refund. Any other answer changes
+   * nothing. The permissions of a staff cancel.
+   */
+  async function checkManual(actor: Actor, input: { orderId: string; requestId: string }): Promise<ManualCheckResult> {
+    namedStaff(actor, true);
+    const row = await manualRequest(input);
+    const facts = row ? (await loadCancellationFacts(row.orderId)).get(row.orderItemId) : undefined;
+    if (!row || !facts) return { ok: false, reason: "not_found" };
+    const engine = deps.handCancelDeps();
+    const outcome = engine
+      ? await supplierBookingService.checkCancelledByHand(row.id, { now: deps.now, ...engine }, (tx) => auditManual(tx, actor, "order.cancel_supplier_cancelled", row, ["attentionRequiredAt"]))
+      : "not_configured";
+    emitEvent("cancellation.manual_checked", { requestId: row.id, outcome });
+    return { ok: true, outcome, refundMinor: requestRefundMinor(row.eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency };
+  }
+
+  /**
+   * "TravelDesk refused" (doc 32): ends an open manual request `refused`. The
+   * booking stands and no money moves. The request and then the booking are
+   * locked, in the order `checkCancelledByHand` takes them, so a refusal and a
+   * check that finds the booking cancelled never both win: whichever commits
+   * first, the other sees it and changes nothing. A second press answers ok.
+   */
+  async function refuseManual(actor: Actor, input: { orderId: string; requestId: string }): Promise<ManualRefusalResult> {
+    namedStaff(actor, true);
+    const row = await manualRequest(input);
+    if (!row) return { ok: false, reason: "not_found" };
+    const now = deps.now();
+    const result = await prisma.$transaction(async (tx): Promise<ManualRefusalResult> => {
+      const [locked] = await tx.$queryRaw<{ status: string; reason_code: string | null }[]>`SELECT "status", "reason_code" FROM "cancellation_requests" WHERE "id" = ${row.id}::uuid FOR UPDATE`;
+      if (locked?.status === "refused" && locked.reason_code === MANUAL_REFUSED_REASON) return { ok: true, created: false };
+      if (locked?.status !== "requested") return { ok: false, reason: locked && ["refund_pending", "refund_failed", "refunded"].includes(locked.status) ? "already_cancelled" : "not_open" };
+      if (!(await lockConfirmed(tx, row.supplierBookingId))) {
+        const booking = await tx.supplierBooking.findUnique({ where: { id: row.supplierBookingId }, select: { state: true } });
+        return { ok: false, reason: booking?.state === "cancelled" ? "already_cancelled" : "not_open" };
+      }
+      await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refused", reasonCode: MANUAL_REFUSED_REASON, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
+      await auditManual(tx, actor, "order.cancel_supplier_refused", row, ["attentionRequiredAt", "closedAt", "reasonCode", "status"]);
+      return { ok: true, created: true };
+    }, TX_OPTIONS);
+    if (result.ok && result.created) emitEvent("cancellation.refused", { requestId: row.id });
+    return result;
   }
 
   type Row = {
@@ -655,11 +839,18 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * (R-B5-1): close to the free-cancellation deadline or the activity start,
    * older than `CANCEL_STUCK_AFTER_MS`, or (booking still `confirmed`) no
    * cancel job queued or running for its booking, so nothing will send it.
+   *
+   * A manual request (doc 32) has no cancel job and is meant to wait for our
+   * team, so neither of those two applies: it was flagged when it was made,
+   * and is flagged again only near the end of its own step or the start. Its
+   * free-cancellation deadline is already over and says nothing here.
    */
   async function stuckReason(row: Row, bookingState: string, now: Date): Promise<string | null> {
     const snap = (row.eligibility && typeof row.eligibility === "object" ? row.eligibility : {}) as { freeCancellationUntilUtc?: unknown; serviceStartUtc?: unknown };
-    const deadlines = [snap.freeCancellationUntilUtc, snap.serviceStartUtc].map((v) => (typeof v === "string" ? Date.parse(v) : Number.NaN)).filter(Number.isFinite);
+    const lock = readManualLock(row.eligibility);
+    const deadlines = [lock ? lock.stepUntilUtc : snap.freeCancellationUntilUtc, snap.serviceStartUtc].map((v) => (typeof v === "string" ? Date.parse(v) : Number.NaN)).filter(Number.isFinite);
     if (deadlines.some((t) => t - now.getTime() <= CANCEL_DEADLINE_MARGIN_MS)) return "cancel_near_deadline";
+    if (lock) return lock.percent === null ? "refund_lock_unreadable" : null;
     if (now.getTime() - row.createdAt.getTime() >= CANCEL_STUCK_AFTER_MS) return "cancel_stuck";
     if (bookingState === "confirmed" && row.supplierBookingId) {
       const job = await prisma.supplierJob.findFirst({ where: { supplierBookingId: row.supplierBookingId, kind: "cancel", status: { in: ["queued", "running"] } }, select: { id: true } });
@@ -714,21 +905,28 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     return "refund_failed";
   }
 
-  /** Ends a supported request whose operator cancellation is verified: opens the item's refund in one transaction with the row. */
+  /**
+   * Ends a supported request whose operator cancellation is verified: opens
+   * the item's refund in one transaction with the row. The full payable, or
+   * the percent a manual request locked when it was asked, whatever step is
+   * open by now. A lock that cannot be read opens nothing and tells staff.
+   */
   async function openItemRefund(row: Row): Promise<CancellationRequestStatus> {
     const now = deps.now();
     const outcome = await prisma.$transaction(async (tx): Promise<{ refundId: string } | { refusal: string } | null> => {
-      const [locked] = await tx.$queryRaw<{ status: string }[]>`SELECT "status" FROM "cancellation_requests" WHERE "id" = ${row.id}::uuid FOR UPDATE`;
+      const [locked] = await tx.$queryRaw<{ status: string; eligibility: unknown }[]>`SELECT "status", "eligibility" FROM "cancellation_requests" WHERE "id" = ${row.id}::uuid FOR UPDATE`;
       if (!locked || !["requested", "cancelling", "cancel_unverified"].includes(locked.status)) return null;
       const saga = await sagaPaymentForItem(tx, row.orderItemId);
       const item = await tx.orderItem.findUniqueOrThrow({
         where: { id: row.orderItemId },
         select: { fulfilmentOrigin: true, chargedCurrency: true, chargedAmountMinor: true, discountAllocMinor: true, taxAllocMinor: true, order: { select: { currency: true } } },
       });
-      const amount = itemPayableMinor(item);
+      const amount = requestRefundMinor(locked.eligibility, itemPayableMinor(item));
       const staffId = staffRequester(row);
       let result: { refundId: string } | { refusal: string };
-      if (!saga?.paymentId || amount === null || amount <= 0n) {
+      if (readManualLock(locked.eligibility)?.percent === null) {
+        result = { refusal: "refund_lock_unreadable" };
+      } else if (!saga?.paymentId || amount === null) {
         result = { refusal: "refund_payment_not_refundable" };
       } else {
         try {
@@ -816,9 +1014,14 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       emitEvent("cancellation.refused", { requestId: row.id });
       return to;
     }
+    if (readManualLock(row.eligibility)) {
+      // Doc 32: never sent through the API. It waits for our team while the booking is live; any other state is for a human.
+      if (state !== "confirmed") await flag(row, "cancel_needs_review", now, { status: row.status });
+      return row.status as CancellationRequestStatus;
+    }
     if (row.status === "requested") {
       // Not sent yet (the engine refused the first intake): try again while the booking can still be cancelled.
-      if (state === "confirmed") return sendCancel(row.id, row.supplierBookingId!);
+      if (state === "confirmed") return sendCancel(row.id, row.supplierBookingId!, row.eligibility);
       if (state === "cancelling" || state === "cancel_unverified") return set(state);
       return row.status as CancellationRequestStatus;
     }
@@ -877,7 +1080,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     return summary;
   }
 
-  return { request, staffRequest, advance, advanceOpen };
+  return { request, staffRequest, checkManual, refuseManual, advance, advanceOpen };
 }
 
 export type CancellationService = ReturnType<typeof createCancellationService>;

@@ -88,6 +88,8 @@ export const STRUCTURED_EVENTS = {
   "cancellation.engine_refused": ["requestId", "reason"],
   "cancellation.stuck": ["requestId", "reason"],
   "cancellation.refused": ["requestId"],
+  // Doc 32: a staff "Check with TravelDesk" and what it found (a code)
+  "cancellation.manual_checked": ["requestId", "outcome"],
   "cancellation.refund_opened": ["requestId", "refundId"],
   "cancellation.refund_refused": ["requestId", "reason"],
   "cancellation.refund_failed": ["requestId"],

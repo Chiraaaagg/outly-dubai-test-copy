@@ -2,8 +2,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { aedValueOf } from "../aed-value";
+import type { RefundSteps } from "@/lib/refund-steps";
 import type { DeskDraft } from "../contracts";
-import { deskTermsOf, diffDeskTerms, draftHashOf, knownFunds, needsApproval, sameDeskTerms, type DeskQuoteFacts, type DeskTerms } from "../desk-commit";
+import { commonRefundSteps, deskTermsOf, diffDeskTerms, draftHashOf, knownFunds, needsApproval, sameDeskTerms, type DeskQuoteFacts, type DeskTerms } from "../desk-commit";
 
 /** The pure half of the Desk commit (doc 31 §2.18: Approval limit, INR value, No staff codes). Synthetic amounts. */
 
@@ -136,6 +137,43 @@ describe("comparing the terms", () => {
     ["pickup", changed({ pickupHotelRef: null }), "Hotel pickup", "No pickup"],
   ] as const)("names a changed %s", (field, after, from, to) => {
     expect(diffDeskTerms(terms, after)).toEqual([{ field, from, to }]);
+  });
+
+  describe("partial refund steps (doc 32)", () => {
+    const START = "2030-01-15T11:00:00.000Z";
+    const step = (percent: number, moreThanHours: number) => ({ percent, moreThanHours, untilUtc: new Date(Date.parse(START) - moreThanHours * 3_600_000).toISOString() });
+    const of = (...steps: RefundSteps["steps"]): RefundSteps => ({ v: 1, basis: "slot_start", startUtc: START, steps });
+    const two = of(step(75, 18), step(50, 12));
+    const FREE = "Free until Mon 14 Jan, 15:00";
+
+    it("are in the terms only when the line has them, so older terms still compare as equal", () => {
+      expect(terms.lines[0]).not.toHaveProperty("refundSteps");
+      const sold = deskTermsOf({ ...facts, lines: [{ ...facts.lines[0], refundSteps: two }] });
+      expect(sold.lines[0].refundSteps).toEqual(two);
+      expect(sameDeskTerms(JSON.parse(JSON.stringify(sold)), sold)).toBe(true);
+      expect(sameDeskTerms(terms, sold)).toBe(false);
+    });
+
+    it("a changed step is a changed cancellation, in words", () => {
+      const before = changed({ refundSteps: two });
+      const text = `${FREE}, then 75% until Mon 14 Jan, 21:00, 50% until Tue 15 Jan, 03:00`;
+      expect(diffDeskTerms(terms, before)).toEqual([{ field: "cancellation", from: FREE, to: text }]);
+      expect(diffDeskTerms(before, changed({ refundSteps: of(step(70, 18), step(50, 12)) }))).toEqual([{ field: "cancellation", from: text, to: text.replace("75%", "70%") }]);
+      expect(diffDeskTerms(before, changed({ refundSteps: of(step(75, 18), step(50, 6)) }))).toMatchObject([{ field: "cancellation" }]);
+    });
+
+    it("no free window with steps open is not \"No refund after booking\"", () => {
+      const after = changed({ freeCancellationUntil: null, refundSteps: of(step(50, 12)) });
+      expect(diffDeskTerms(terms, after)).toEqual([{ field: "cancellation", from: FREE, to: "50% until Tue 15 Jan, 03:00" }]);
+    });
+
+    it("several lines state their steps only when all lines have the same", () => {
+      expect(commonRefundSteps([two])).toBe(two);
+      expect(commonRefundSteps([two, of(step(75, 18), step(50, 12))])).toBe(two);
+      expect(commonRefundSteps([two, of(step(75, 18))])).toBeNull();
+      expect(commonRefundSteps([two, null])).toBeNull();
+      expect(commonRefundSteps([undefined, null])).toBeNull();
+    });
   });
 
   it("never reads an empty or missing snapshot as equal", () => {

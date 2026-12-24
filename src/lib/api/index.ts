@@ -5,6 +5,7 @@ import { getGaIds } from "../ga-ids";
 import { ApiError, currentScenario, mockCall, type MockScenario } from "./client";
 import { isSignInReason, type SignInReason } from "@/lib/customer-auth-options";
 import type { PublicActivity } from "@/lib/catalog/public-activity";
+import type { RefundSteps } from "@/lib/refund-steps";
 
 /* ---------------------------------------------------------------------------
  * Real transport — every call here goes to a live endpoint; only
@@ -179,6 +180,8 @@ export interface QuoteResponseLine {
   /** The refund line to show before payment, worded by the server (Dubai time and UTC). */
   freeCancellationCopy: string;
   nonRefundableAfterConfirm: boolean;
+  /** Doc 32: the partial refund steps after the free window; `freeCancellationCopy` already words them. */
+  refundSteps?: RefundSteps;
   /** TicketOnly: last day the ticket can be used, and the server-worded line; null for other bookings. */
   ticketValidUntil?: string | null;
   ticketValidityCopy?: string | null;

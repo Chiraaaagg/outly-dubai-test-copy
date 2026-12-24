@@ -15,6 +15,8 @@ import { cancellationProgressText, formatMinor, ineligibleReasonText } from "./p
  *
  *   eligible      the refund amount and deadline, then an explicit confirm
  *                 step before `POST …/cancellation { kind: "cancel" }`;
+ *   partial       the same for a partial refund step (doc 32): our team has
+ *                 the operator cancel by hand, so it is worded as a request;
  *   not_eligible  the honest reason and, only when the server allows it, a
  *                 request to our team (`kind: "exception"`) that promises
  *                 nothing;
@@ -23,7 +25,8 @@ import { cancellationProgressText, formatMinor, ineligibleReasonText } from "./p
  * Built from the old booking-management sheet's confirm pattern and the
  * shared `Alert`/`Button`. Focus moves to the confirm question when it
  * opens and back to the trigger when it closes; a refused request is
- * announced with `role="alert"`.
+ * announced with `role="alert"` and focus moves to the panel, which stays
+ * when the refreshed view has no button any more.
  */
 export function CancellationPanel({
   reference,
@@ -42,6 +45,7 @@ export function CancellationPanel({
   const [step, setStep] = useState<"idle" | "confirm" | "sending">("idle");
   const [problem, setProblem] = useState<string | null>(null);
   const [refusedReason, setRefusedReason] = useState<CancellationIneligibleReason | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const confirmRef = useRef<HTMLParagraphElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
@@ -65,14 +69,21 @@ export function CancellationPanel({
     }
   }, [step]);
 
+  const offer = view.kind === "eligible" || view.kind === "partial" ? view : null;
+  const percent = view.kind === "partial" ? view.percent : 100;
+  // The percent on screen when the question opened. If a refresh lowers it before the press, the server answers `step_passed`.
+  const askedPercent = useRef(percent);
+
   const send = async (kind: "cancel" | "exception") => {
     setStep("sending");
     setProblem(null);
+    setRefusedReason(null);
     try {
-      const reply = await requestCancellation(reference, orderItemId, kind);
+      const reply = await requestCancellation(reference, orderItemId, kind, kind === "cancel" ? askedPercent.current : undefined);
       if (reply.kind === "not_eligible") {
         setRefusedReason(reply.reason);
         setStep("idle");
+        panelRef.current?.focus();
         onChanged();
         return;
       }
@@ -98,8 +109,9 @@ export function CancellationPanel({
   if (view.kind === "none") return null;
 
   return (
-    <div className="space-y-3" data-testid="cancellation-panel" data-cancellation={view.kind}>
-      {refusedReason && (
+    <div ref={panelRef} tabIndex={-1} className="space-y-3 outline-none" data-testid="cancellation-panel" data-cancellation={view.kind}>
+      {/* "Ask again" only while there is something to ask for. */}
+      {refusedReason && (refusedReason !== "step_passed" || offer) && (
         <div role="alert" className="text-sm font-semibold text-[var(--color-danger)]">
           {ineligibleReasonText(refusedReason)}
         </div>
@@ -110,35 +122,62 @@ export function CancellationPanel({
         </Alert>
       )}
 
-      {view.kind === "eligible" && (
+      {offer && (
         <>
-          <p className="text-sm leading-relaxed text-ink-700">
-            You can cancel this booking for a refund of{" "}
-            <strong className="font-bold text-ink-900">
-              <PriceText text={formatMinor(view.refundMinor, view.currency)} />
-            </strong> until{" "}
-            <DubaiTime iso={view.untilUtc} className="font-semibold text-ink-900" />. The operator is asked to cancel first, and the
-            refund starts once they confirm it.
-          </p>
+          {offer.kind === "partial" ? (
+            <p className="text-sm leading-relaxed text-ink-700">
+              You can cancel this booking and get{" "}
+              <strong className="font-bold text-ink-900">
+                {offer.percent}% back, <PriceText text={formatMinor(offer.refundMinor, offer.currency)} />
+              </strong>
+              , if you ask before <DubaiTime iso={offer.untilUtc} className="font-semibold text-ink-900" />. Our team cancels it with the
+              operator, and your refund starts once they confirm it.
+            </p>
+          ) : (
+            <p className="text-sm leading-relaxed text-ink-700">
+              You can cancel this booking for a refund of{" "}
+              <strong className="font-bold text-ink-900">
+                <PriceText text={formatMinor(offer.refundMinor, offer.currency)} />
+              </strong> until{" "}
+              <DubaiTime iso={offer.untilUtc} className="font-semibold text-ink-900" />. The operator is asked to cancel first, and the
+              refund starts once they confirm it.
+            </p>
+          )}
           {step === "idle" ? (
             <Button
               ref={triggerRef}
               variant="danger"
               size="md"
-              onClick={() => setStep("confirm")}
+              onClick={() => {
+                askedPercent.current = percent;
+                setStep("confirm");
+              }}
               aria-describedby={`${id}-item`}
             >
-              Cancel this booking
+              {offer.kind === "partial" ? `Ask to cancel for ${offer.percent}% back` : "Cancel this booking"}
             </Button>
           ) : (
-            <div className="rounded-[var(--radius-control)] border border-ink-200 bg-shell p-4" role="group" aria-labelledby={`${id}-confirm`}>
+            <div className="rounded-[var(--radius-control)] border border-ink-200 bg-shell p-4" role="group" aria-labelledby={`${id}-confirm`} aria-describedby={offer.kind === "partial" ? `${id}-note` : undefined}>
               <p id={`${id}-confirm`} ref={confirmRef} tabIndex={-1} className="text-sm font-bold text-ink-900 outline-none">
-                Cancel {itemTitle}? You will get <PriceText text={formatMinor(view.refundMinor, view.currency)} /> back once the operator confirms the
-                cancellation.
+                {offer.kind === "partial" ? (
+                  <>
+                    Ask to cancel {itemTitle} for {offer.percent}% back, <PriceText text={formatMinor(offer.refundMinor, offer.currency)} />?
+                  </>
+                ) : (
+                  <>
+                    Cancel {itemTitle}? You will get <PriceText text={formatMinor(offer.refundMinor, offer.currency)} /> back once the operator
+                    confirms the cancellation.
+                  </>
+                )}
               </p>
+              {offer.kind === "partial" && (
+                <p id={`${id}-note`} className="mt-1 text-sm leading-relaxed text-ink-700">
+                  Your refund waits until the operator confirms the cancellation. You cannot undo this request.
+                </p>
+              )}
               <div className="mt-3 flex flex-wrap gap-2">
-                <Button variant="danger" size="md" loading={step === "sending"} loadingLabel="Sending your cancellation…" onClick={() => void send("cancel")}>
-                  Yes, cancel this booking
+                <Button variant="danger" size="md" loading={step === "sending"} loadingLabel={offer.kind === "partial" ? "Sending your request…" : "Sending your cancellation…"} onClick={() => void send("cancel")}>
+                  {offer.kind === "partial" ? "Yes, ask to cancel" : "Yes, cancel this booking"}
                 </Button>
                 <Button
                   variant="outline"
@@ -180,7 +219,7 @@ export function CancellationPanel({
       {view.kind === "requested" && (
         <div>
           <p ref={progressRef} tabIndex={-1} className="text-sm font-semibold leading-relaxed text-ink-900 outline-none">
-            {cancellationProgressText(view.status, view.requestKind)}
+            <ProgressText view={view} />
           </p>
           <p className="mt-1 text-xs text-ink-500">
             {view.requestKind === "exception" ? "Request sent on" : "Cancellation requested on"} <DubaiTime iso={view.requestedAt} />. Last update{" "}
@@ -201,5 +240,20 @@ export function CancellationPanel({
         </div>
       )}
     </div>
+  );
+}
+
+/** The progress sentence, with a partial refund's amount shown as every other price. */
+function ProgressText({ view }: { view: Extract<CancellationView, { kind: "requested" }> }) {
+  const text = cancellationProgressText(view.status, view.requestKind, view.partial);
+  const amount = view.partial?.refundMinor ? formatMinor(view.partial.refundMinor, view.partial.currency) : "";
+  const at = amount ? text.indexOf(amount) : -1;
+  if (at < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, at)}
+      <PriceText text={amount} />
+      {text.slice(at + amount.length)}
+    </>
   );
 }

@@ -91,6 +91,8 @@ export type CancellationRequestStatus =
 export type CancellationIneligibleReason =
   /** The free-cancellation deadline in the stored verified policy has passed. */
   | "past_deadline"
+  /** Doc 32: the refund got smaller between the page and the press. Nothing was created; the client sees the new amount and asks again. */
+  | "step_passed"
   /** The stored policy is non-refundable once confirmed, or offers no free cancellation. */
   | "non_refundable"
   /** The offer issues tickets at confirmation (`issuesTicketsAtConfirm` is `yes` or `unknown`): the operator cannot cancel issued tickets through the API. */
@@ -108,10 +110,15 @@ export type CancellationView =
   | { kind: "none" }
   /** A supported self-serve cancellation: an engine cancel (status-4 verified) and then a refund through the payment saga. */
   | { kind: "eligible"; refundMinor: string; currency: "INR" | "AED"; untilUtc: string }
+  /**
+   * Doc 32: the free window is over and a partial refund step is open. Our team has the operator cancel the booking by
+   * hand (TravelDesk's API cancels at 100% only); the refund starts once that is proven. `untilUtc` is this step's end.
+   */
+  | { kind: "partial"; percent: number; refundMinor: string; currency: "INR" | "AED"; untilUtc: string }
   /** Not cancellable by the customer. `exceptionAllowed` offers a request to our team, which promises nothing. */
   | { kind: "not_eligible"; reason: CancellationIneligibleReason; exceptionAllowed: boolean }
   /** A request exists: show its progress. */
-  | { kind: "requested"; status: CancellationRequestStatus; requestKind: "supported" | "exception"; requestedAt: string; updatedAt: string };
+  | { kind: "requested"; status: CancellationRequestStatus; requestKind: "supported" | "exception"; requestedAt: string; updatedAt: string; partial?: { percent: number; refundMinor: string | null; currency: "INR" | "AED" } | null };
 
 export interface CustomerItemStatus {
   orderItemId: string;

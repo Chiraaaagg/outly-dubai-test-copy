@@ -13,6 +13,7 @@
  * Times are ISO 8601 strings in UTC. Service dates are Dubai dates, YYYY-MM-DD.
  */
 
+import type { RefundSteps } from "@/lib/refund-steps";
 import type { Currency } from "@/lib/types";
 import type { Actor } from "@/server/lib/actor";
 
@@ -84,6 +85,8 @@ export interface DeskCheck {
   termsHash: string;
   freeCancellationUntil: string | null;
   nonRefundableAfterConfirm: boolean;
+  /** Doc 32: the partial refund steps after the free window; absent when none are offered. */
+  refundSteps?: RefundSteps;
   withinPolicy: boolean;
   checkedAt: string;
   expiresAt: string;

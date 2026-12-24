@@ -58,6 +58,7 @@ const ALL_STATES: CustomerOrderState[] = [
 
 const REASONS: CancellationIneligibleReason[] = [
   "past_deadline",
+  "step_passed",
   "non_refundable",
   "tickets_issued",
   "activity_started",
@@ -228,6 +229,27 @@ describe("cancellation text", () => {
   it("does not call an unverified cancellation done", () => {
     expect(cancellationProgressText("cancel_unverified", "supported")).toMatch(/waiting for them to confirm/);
     expect(cancellationProgressText("cancel_unverified", "supported")).not.toMatch(/has cancelled/);
+  });
+
+  it("a partial refund (doc 32): the percent and amount in every state, never called cancelled before it is", () => {
+    const partial = { percent: 75, refundMinor: "17175", currency: "AED" as const };
+    for (const s of ["requested", "cancelling", "cancel_unverified", "exception_open"] as const) {
+      expect(cancellationProgressText(s, "supported", partial)).toBe(
+        "We have your request. You asked in time for 75% back, AED 171.75. Our team is cancelling this booking with the operator.",
+      );
+    }
+    expect(cancellationProgressText("refund_pending", "supported", partial)).toBe("The operator has cancelled this booking and your refund has been started: 75% back, AED 171.75.");
+    expect(cancellationProgressText("refunded", "supported", partial)).toBe("The operator has cancelled this booking and your refund has been sent: 75% back, AED 171.75.");
+    expect(cancellationProgressText("refused", "supported", partial)).toBe("The operator did not accept the cancellation, so your booking stands.");
+    expect(cancellationProgressText("requested", "supported", { ...partial, refundMinor: null })).toContain("for 75% back. Our team");
+  });
+
+  it("without a partial refund, and for a request to our team, every sentence stays as it was", () => {
+    for (const s of REQUEST_STATUSES) {
+      expect(cancellationProgressText(s, "supported", null)).toBe(cancellationProgressText(s, "supported"));
+      expect(cancellationProgressText(s, "exception", { percent: 75, refundMinor: "17175", currency: "AED" })).toBe(cancellationProgressText(s, "exception"));
+    }
+    expect(cancellationProgressText("requested", "supported")).toBe("We have your cancellation request and are sending it to the operator.");
   });
 
   it("treats only still-moving requests as open", () => {

@@ -109,6 +109,7 @@ describe.skipIf(!dbEnabled)("prismaDeskQuoteStore", () => {
       supplierQuote: async () => supplier(),
       margin: fakeMargin(),
       inrPerAed: async () => null,
+      partialRefundSteps: async () => false,
       store: mod.prismaDeskQuoteStore,
       now: () => now,
     });

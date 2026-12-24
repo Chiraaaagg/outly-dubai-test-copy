@@ -231,6 +231,25 @@ describe("projectCustomerStatus: one honest state per saga state", () => {
     expect(exception.items[0].cancellation).toMatchObject({ kind: "requested", status: "exception_open", requestKind: "exception" });
   });
 
+  it("partial refund steps (doc 32): the open step is offered, a manual request says what it pays, and the full deadline stays the full one", () => {
+    const refundSteps = { v: 1 as const, basis: "slot_start" as const, startUtc: "2030-01-15T06:00:00.000Z", steps: [{ percent: 75, moreThanHours: 72, untilUtc: "2030-01-12T06:00:00.000Z" }] };
+    const policy = { freeCancellationUntilUtc: "2030-01-10T07:30:00.000Z", nonRefundableAfterConfirm: false, refundSteps };
+    const base = { booking: confirmedBooking, tickets: { fulfilment: "issued" as const, documents: [validDoc] }, cancellation: facts({ policy }) };
+    const offered = projectCustomerStatus(snap("fulfilled", { captured: true, item: base }), NOW);
+    expect(offered.items[0].cancellation).toEqual({ kind: "partial", percent: 75, refundMinor: "33750", currency: "AED", untilUtc: "2030-01-12T06:00:00.000Z" });
+    expect(offered.items[0].refundUntilUtc).toBe("2030-01-10T07:30:00.000Z");
+    expect(offered.deadlines.refundUntilUtc).toBeNull();
+    expect(offered.items[0].cancellationTerms).toContain("75%");
+
+    const partial = { percent: 75, refundMinor: "33750", currency: "AED" as const };
+    const request = { kind: "supported" as const, status: "requested" as const, createdAt: T0, updatedAt: T0 };
+    const asked = projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, partial } } }), NOW);
+    expect(asked.state).toBe("cancellation_processing");
+    expect(asked.items[0].cancellation).toMatchObject({ kind: "requested", status: "requested", partial });
+    // A full one carries no such field.
+    expect(projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, partial: null } } }), NOW).items[0].cancellation).not.toHaveProperty("partial");
+  });
+
   it("a historic assisted order recorded as paid is paid_confirmed_by_team, with no saga and no self-serve cancel", () => {
     const s: Snapshot = {
       order: { reference: "OUT-10000017", status: "paid", rail: "assisted", currency: "INR", totalMinor: 777_700n, placedAt: T0, updatedAt: T0, paidAt: T0 },

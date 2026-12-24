@@ -1,6 +1,7 @@
 import "server-only";
 import type { DeskFile, DeskPayLink, Prisma } from "@prisma/client";
 import { PAY_PATH, PAY_TERMS_VERSION, type PayLinkRefusal, type PayLinkStart, type PayLinkState, type PayLinkSummary, type PayLinkView } from "@/lib/pay-link";
+import { readRefundSteps } from "@/lib/refund-steps";
 import { siteConfig } from "@/lib/site-config";
 import type { Currency } from "@/lib/types";
 import { freeCancellationCopy, NON_REFUNDABLE_STATEMENT, TICKET_NON_REFUNDABLE_STATEMENT } from "@/lib/utils";
@@ -38,6 +39,7 @@ import { deskCheckoutService } from "./desk-checkout.service";
 import {
   assertDailyLimit,
   cancelOpenDeskOrder,
+  commonRefundSteps,
   deskGates,
   deskTermsOf,
   diffDeskTerms,
@@ -134,6 +136,8 @@ interface StoredLine {
   unitDefinitions: UnitDefinition[];
   freeCancellationUntilUtc: string | null;
   nonRefundableAfterConfirm: boolean;
+  /** Doc 32, as stored: read it with `readRefundSteps`. */
+  refundSteps?: unknown;
   openDatedTicket?: boolean;
   ticketValidUntil?: string | null;
   availabilitySlot?: { startMinutes: number };
@@ -169,7 +173,11 @@ async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): P
   const chosen = (l: StoredLine) => l.unitDefinitions.filter((u) => (l.units[u.unitId] ?? 0) > 0);
   const words = (list: string[]) => [...new Set(list.filter(Boolean))].join(" + ");
   const until = lines.map((l) => l.freeCancellationUntilUtc);
-  const strict = lines.some((l) => l.nonRefundableAfterConfirm) || until.some((u) => u === null);
+  // One line without a free window means none for the booking; the first to end is the one to state.
+  const free = until.every((u) => u !== null) ? ((until as string[]).sort()[0] ?? null) : null;
+  const steps = commonRefundSteps(lines.map((l) => readRefundSteps(l.refundSteps)));
+  // A free window that is over is not "no refund" while a partial step is open (doc 32).
+  const strict = lines.some((l) => l.nonRefundableAfterConfirm) || (free === null && !steps);
   return {
     activity: words(named.map((n) => n.title)),
     option: words(named.map((n) => n.option)),
@@ -182,7 +190,7 @@ async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): P
         return { label: lines.length > 1 ? `${title}: ${guests}` : guests, amountMinor: (currency === "INR" ? u.price.inr : u.price.aed) * 100 * n };
       }),
     ),
-    cancellation: strict ? (lines.every((l) => l.openDatedTicket) ? TICKET_NON_REFUNDABLE_STATEMENT : NON_REFUNDABLE_STATEMENT) : freeCancellationCopy((until as string[]).sort()[0] ?? null),
+    cancellation: strict ? (lines.every((l) => l.openDatedTicket) ? TICKET_NON_REFUNDABLE_STATEMENT : NON_REFUNDABLE_STATEMENT) : freeCancellationCopy(free, steps),
     strict,
   };
 }

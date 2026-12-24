@@ -88,3 +88,81 @@ describe("serviceStartUtc", () => {
     expect(serviceStartUtc("2030-01-15", null).toISOString()).toBe("2030-01-14T20:00:00.000Z");
   });
 });
+
+describe("evaluateCancellation: partial refund steps (doc 32)", () => {
+  // Start 2030-01-15 10:00 Dubai (06:00Z): 75% until 72 h before, 50% until 24 h before.
+  const refundSteps = {
+    v: 1 as const,
+    basis: "slot_start" as const,
+    startUtc: "2030-01-15T06:00:00.000Z",
+    steps: [
+      { percent: 75, moreThanHours: 72, untilUtc: "2030-01-12T06:00:00.000Z" },
+      { percent: 50, moreThanHours: 24, untilUtc: "2030-01-14T06:00:00.000Z" },
+    ],
+  };
+  const policy = { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z", nonRefundableAfterConfirm: false, refundSteps };
+  const at = (iso: string) => new Date(iso);
+  const IN_75 = at("2030-01-11T12:00:00.000Z");
+
+  it("full, then 75%, then 50%, then nothing; each deadline itself is too late", () => {
+    const full = { kind: "eligible", refundMinor: "250000", currency: "INR", untilUtc: "2030-01-11T06:00:00.000Z" };
+    const p75 = { kind: "partial", percent: 75, refundMinor: "187500", currency: "INR", untilUtc: "2030-01-12T06:00:00.000Z" };
+    const p50 = { kind: "partial", percent: 50, refundMinor: "125000", currency: "INR", untilUtc: "2030-01-14T06:00:00.000Z" };
+    const cases: Array<[string, unknown]> = [
+      ["2030-01-11T05:59:59.999Z", full],
+      ["2030-01-11T06:00:00.000Z", p75],
+      ["2030-01-12T05:59:59.999Z", p75],
+      ["2030-01-12T06:00:00.000Z", p50],
+      ["2030-01-14T05:59:59.999Z", p50],
+      ["2030-01-14T06:00:00.000Z", { kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true }],
+    ];
+    for (const [t, expected] of cases) expect(evaluateCancellation(facts({ policy }), at(t)), t).toEqual(expected);
+  });
+
+  it("a step is offered when there never was a free window", () => {
+    expect(evaluateCancellation(facts({ policy: { ...policy, freeCancellationUntilUtc: null } }), NOW)).toMatchObject({ kind: "partial", percent: 75 });
+  });
+
+  it("without stored steps nothing changes", () => {
+    const old = { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z", nonRefundableAfterConfirm: false };
+    expect(evaluateCancellation(facts({ policy: old }), NOW)).toMatchObject({ kind: "eligible", refundMinor: "250000" });
+    expect(evaluateCancellation(facts({ policy: old }), IN_75)).toEqual({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true });
+  });
+
+  it("every guard still comes first", () => {
+    const pay = { id: "x", captured: true, verified: true, refundableMinor: 250_000n, frozen: false };
+    const cases: Array<[Partial<CancellationFacts>, string]> = [
+      [{ rail: "assisted" }, "not_supported"],
+      [{ policy: { ...policy, nonRefundableAfterConfirm: true } }, "non_refundable"],
+      [{ issuesTicketsAtConfirm: "yes" }, "tickets_issued"],
+      [{ issuesTicketsAtConfirm: "unknown" }, "tickets_issued"],
+      [{ ticketsStored: true }, "tickets_issued"],
+      [{ payment: null }, "payment_not_refundable"],
+      [{ payment: { ...pay, captured: false } }, "payment_not_refundable"],
+      [{ payment: { ...pay, verified: false } }, "payment_not_refundable"],
+      [{ payment: { ...pay, frozen: true } }, "payment_not_refundable"],
+      [{ payment: { ...pay, refundableMinor: 187_499n } }, "payment_not_refundable"],
+      [{ payableMinor: null }, "payment_not_refundable"],
+      // 75% of 1 paisa is nothing.
+      [{ payableMinor: 1n }, "payment_not_refundable"],
+      [{ serviceDate: "2030-01-11" }, "activity_started"],
+    ];
+    for (const [over, reason] of cases) {
+      const f = facts({ policy, ...over });
+      expect(evaluateCancellation(f, IN_75), reason + JSON.stringify(over, (_k, v) => (typeof v === "bigint" ? v.toString() : v))).toMatchObject({ kind: "not_eligible", reason });
+    }
+    for (const state of ["confirming", "cancelling", "cancelled"]) expect(evaluateCancellation(facts({ policy, booking: { id: "b", state } }), IN_75)).toEqual({ kind: "none" });
+    expect(evaluateCancellation(facts({ policy, orderSettling: true }), IN_75).kind).not.toBe("partial");
+  });
+
+  it("only the step's own amount must still be refundable", () => {
+    const payment = { id: "x", captured: true, verified: true, refundableMinor: 187_500n, frozen: false };
+    expect(evaluateCancellation(facts({ policy, payment }), IN_75)).toMatchObject({ kind: "partial", refundMinor: "187500" });
+  });
+
+  it("a Desk item: the client asks our team, staff get the step", () => {
+    const desk = facts({ policy, rail: "assisted", fulfilmentOrigin: "staff_desk" });
+    expect(evaluateCancellation(desk, IN_75)).toEqual({ kind: "not_eligible", reason: "not_supported", exceptionAllowed: true });
+    expect(evaluateCancellation(desk, IN_75, "staff")).toMatchObject({ kind: "partial", percent: 75, refundMinor: "187500" });
+  });
+});

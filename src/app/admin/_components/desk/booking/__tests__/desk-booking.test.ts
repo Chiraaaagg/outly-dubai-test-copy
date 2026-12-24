@@ -187,6 +187,13 @@ describe("payment", () => {
     expect(out).not.toContain("pay.example.test");
   });
 
+  it("the words read to the client end once, with and without partial refund steps", () => {
+    const refundSteps = { v: 1 as const, basis: "slot_start" as const, startUtc: "2026-12-28T10:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2026-12-26T10:00:00.000Z" }] };
+    expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).toContain("75% until Sat 26 Dec, 14:00. No refund after.");
+    expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).not.toContain("after..");
+    expect(text(viewOf("awaiting", { check: check() }))).toContain("Free cancellation until Thu 24 Dec, 14:00.");
+  });
+
   it("no page to scan: says so and offers the same press again", () => {
     const out = text(viewOf("awaiting", { payment: qrPayment({ url: null }), can: { takePayment: true } }));
     expect(out).toContain("The payment page did not open.");

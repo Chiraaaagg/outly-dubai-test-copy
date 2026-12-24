@@ -1,5 +1,6 @@
 import "server-only";
 import type { DeskFile, Prisma } from "@prisma/client";
+import type { RefundSteps } from "@/lib/refund-steps";
 import type { Currency } from "@/lib/types";
 import { dubaiToday } from "@/lib/utils";
 import { requirePermission } from "../lib/actor";
@@ -9,8 +10,10 @@ import { prisma, TX_OPTIONS } from "../lib/db";
 import { env } from "../lib/env";
 import { isAppError, type AppError } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
+import { log } from "../lib/logger";
 import { readCurrentInrPerAed } from "../payments/exposure-limits";
 import { QUOTE_TTL_MS, repeatsInstantLine, type MarginPolicy, type MarginService, type SupplierQuoteInput, type SupplierQuoteResult, type UnitDefinition } from "../quotes/contracts";
+import { partialRefundStepsOn } from "../quotes/refund-steps-setting";
 import { applySupplierLineRules } from "../quotes/supplier-line-rules";
 import { marginService } from "../services/margin.service";
 import { canonicalJson, chargedMinorFor, checkUnits, storedLineJson, supplierUnitsFor, type QuoteLineRecord } from "../services/quote.service";
@@ -18,7 +21,7 @@ import { READINESS_RULES_VERSION, readinessService, type ReadinessServiceImpl } 
 import { PICKUP_HOTEL_REF, staffSupplierQuote, type StaffSupplierQuoteResult } from "../services/supplier-quote.service";
 import { aedValueOf } from "./aed-value";
 import { deskApprovalState, deskDraftOf, loadDeskFile, lockDeskFile, type DeskDb } from "./desk-access";
-import { deskTermsOf, diffDeskTerms, draftHashOf, readDeskQuote, type DeskTerms } from "./desk-commit";
+import { commonRefundSteps, deskTermsOf, diffDeskTerms, draftHashOf, readDeskQuote, type DeskTerms } from "./desk-commit";
 import { readDeskLimits } from "./desk-limits";
 import { deskRefusal, deskRefusalCode } from "./desk-refusal";
 import { deskOfferVerdict, unitAgeBand, unitNeedsAges, type ApprovedMapping } from "./desk-search.service";
@@ -101,6 +104,8 @@ export interface DeskQuoteDeps {
   margin: Pick<MarginService, "currentPolicy" | "evaluate">;
   /** The current rupees per dirham, or null when there is no usable rate. */
   inrPerAed(now: Date): Promise<string | null>;
+  /** Whether a new price may promise partial refund steps (doc 32), read fresh. A failed read counts as off. */
+  partialRefundSteps(): Promise<boolean>;
   store: DeskQuoteStore;
   now(): Date;
 }
@@ -122,6 +127,7 @@ interface CheckedLine extends LocalLine {
   supplier: SupplierYes & { netUsdMinor: bigint };
   freeCancellationUntilUtc: string | null;
   nonRefundableAfterConfirm: boolean;
+  refundSteps: RefundSteps | null;
 }
 
 interface CurrencyTotal {
@@ -245,9 +251,19 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
     return result;
   }
 
-  function checkedLine(l: LocalLine, supplier: SupplierYes, now: Date): CheckedLine {
+  /** The switch for partial refund steps. A failed read promises less; it never fails the price check. */
+  async function partialStepsOn(): Promise<boolean> {
+    try {
+      return await deps.partialRefundSteps();
+    } catch (error) {
+      log.warn("desk_quote.partial_steps_unreadable", { error });
+      return false;
+    }
+  }
+
+  function checkedLine(l: LocalLine, supplier: SupplierYes, partialSteps: boolean, now: Date): CheckedLine {
     const seats = l.units.reduce((n, u) => n + (u.seatConsuming && Object.hasOwn(l.draft.units, u.unitId) ? (l.draft.units[u.unitId] ?? 0) : 0), 0);
-    const verdict = applySupplierLineRules({ supplier, seats, serviceDate: l.serviceDate, freeCancellationHours: l.freeCancellationHours, now });
+    const verdict = applySupplierLineRules({ supplier, seats, serviceDate: l.serviceDate, freeCancellationHours: l.freeCancellationHours, partialSteps, hasPickup: l.pickup !== null, now });
     if (!verdict.ok) {
       // The website's quote re-runs the product's readiness on changed terms; the Desk only refuses (plan 2.9).
       if (verdict.reason === "policy_exceeds_supplier") throw refuse("not_bookable", "The supplier's cancellation terms changed. They need a review first.");
@@ -258,7 +274,7 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
     if (supplier.netAedMinor <= 0n || netUsdMinor === null || netUsdMinor <= 0n) {
       throw refuse("supplier_unavailable", "TravelDesk gave no full price for this. Try again later.");
     }
-    return { ...l, supplier: { ...supplier, netUsdMinor }, freeCancellationUntilUtc: verdict.freeCancellationUntilUtc, nonRefundableAfterConfirm: verdict.nonRefundableAfterConfirm };
+    return { ...l, supplier: { ...supplier, netUsdMinor }, freeCancellationUntilUtc: verdict.freeCancellationUntilUtc, nonRefundableAfterConfirm: verdict.nonRefundableAfterConfirm, refundSteps: verdict.refundSteps };
   }
 
   async function currentPolicy(): Promise<MarginPolicy> {
@@ -309,6 +325,7 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
         margin: m.snapshot,
         freeCancellationUntilUtc: c.freeCancellationUntilUtc,
         nonRefundableAfterConfirm: c.nonRefundableAfterConfirm,
+        ...(c.refundSteps ? { refundSteps: c.refundSteps } : {}),
         ticketValidUntil: c.supplier.ticketValidUntil ?? null,
         ...(c.supplier.openDatedTicket === true ? { openDatedTicket: true } : {}),
         ...(c.supplier.externalConfirmation === true ? { externalConfirmation: true } : {}),
@@ -321,7 +338,9 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
     // With several lines the first refund deadline to pass is the one to state; one line without a refund means none.
     const deadlines = checked.map((c) => c.freeCancellationUntilUtc);
     const freeCancellationUntil = deadlines.every((d) => d !== null) ? ((deadlines as string[]).sort()[0] ?? null) : null;
-    const hashes = checked.map((c) => c.mapping.approvedOfferHash);
+    // Steps that differ between the lines are left out: one sentence cannot state them, and a wrong one promises too much.
+    const refundSteps = commonRefundSteps(checked.map((c) => c.refundSteps));
+    const hashes = checked.map((c) => (c.refundSteps ? sha256Hex(canonicalJson({ offer: c.mapping.approvedOfferHash, refundSteps: c.refundSteps })) : c.mapping.approvedOfferHash));
     return {
       currency,
       totalMinor: total.totalMinor,
@@ -336,7 +355,9 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
         slotLabel: /(?:^|@)(\d{2}:\d{2})$/.exec(lines[0]?.slotRef ?? "")?.[1] ?? null,
         termsHash: hashes.length === 1 ? must(hashes[0], "Desk quote: no offer hash") : sha256Hex(hashes.join("|")),
         freeCancellationUntil,
-        nonRefundableAfterConfirm: checked.some((c) => c.nonRefundableAfterConfirm),
+        // Also when each line has a refund but nothing can be said for all of them: the strictest reading.
+        nonRefundableAfterConfirm: checked.some((c) => c.nonRefundableAfterConfirm) || (freeCancellationUntil === null && !refundSteps),
+        ...(refundSteps ? { refundSteps } : {}),
         withinPolicy: true,
         checkedAt: now.toISOString(),
         // Ten minutes, and never past the supplier's cut-off.
@@ -372,13 +393,14 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
 
     const totals = await each(currencies, (c) => totalIn(c, locals, limits, link, startedAt));
     const policy = await currentPolicy();
+    const partialSteps = await partialStepsOn();
 
     // Only now, with every local rule passed, the supplier is asked: once per line, whatever the number of currencies.
     const answers: SupplierYes[] = [];
     for (const l of locals) answers.push(await readSupplier(l, limits));
     // The clock after the reads: a slow answer never lengthens a price or hides a cut-off.
     const now = deps.now();
-    const checked = locals.map((l, i) => checkedLine(l, must(answers[i], "Desk quote: a line has no supplier answer"), now));
+    const checked = locals.map((l, i) => checkedLine(l, must(answers[i], "Desk quote: a line has no supplier answer"), partialSteps, now));
     const netMinor = checked.reduce((s, c) => s + c.supplier.netAedMinor, 0n);
     if (netMinor > BigInt(limits.maxNetPerBookingMinor)) throw deskRefusal("over_cost_limit");
     return each(totals, (t) => priceIn(t, checked, policy, draftHash, now));
@@ -530,6 +552,7 @@ export const deskQuoteService: DeskQuoteService = createDeskQuoteService({
   supplierQuote: staffSupplierQuote,
   margin: marginService,
   inrPerAed: readCurrentInrPerAed,
+  partialRefundSteps: () => partialRefundStepsOn(),
   store: prismaDeskQuoteStore,
   now: () => new Date(),
 });

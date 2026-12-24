@@ -7,6 +7,7 @@ import { chargedTotal } from "./order.service";
 import { documentService } from "./document.service";
 import { orderAccessService, type OrderAccess } from "./order-access.service";
 import { evaluateCancellation, loadCancellationFacts, serviceStartUtc, type CancellationFacts } from "./cancellation.service";
+import { readManualLock, requestRefundMinor } from "./manual-cancellation";
 import { ticketFactsForOrder } from "./ticket-facts.service";
 import { codeChannelsAvailable } from "./contact-verification.service";
 import { customerResendAvailability, customerResendTimes, ticketRowDeliveryState, type TicketRowDelivery } from "./notification.service";
@@ -69,6 +70,15 @@ export { customerTimeslot };
  * ------------------------------------------------------------------------ */
 
 
+type PartialRefund = { percent: number; refundMinor: string | null; currency: Currency };
+
+/** The refund a manual request locked when it was asked (doc 32), or null: not a manual one, or a lock that cannot be read. */
+function partialRefundOf(eligibility: unknown, facts: CancellationFacts | undefined): PartialRefund | null {
+  const percent = readManualLock(eligibility)?.percent;
+  if (!percent || !facts) return null;
+  return { percent, refundMinor: requestRefundMinor(eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency };
+}
+
 export interface StatusItemSnapshot {
   id: string;
   title: string;
@@ -99,7 +109,7 @@ export interface StatusItemSnapshot {
   refunds: Array<{ status: string; createdAt: Date; updatedAt: Date }>;
   remedies: Array<{ kind: string; status: string; refunded: boolean; updatedAt: Date }>;
   /** The item's latest cancellation or exception request. */
-  request: { kind: "supported" | "exception"; status: CancellationRequestStatus; createdAt: Date; updatedAt: Date } | null;
+  request: { kind: "supported" | "exception"; status: CancellationRequestStatus; createdAt: Date; updatedAt: Date; /** Doc 32: what a request made inside a refund step pays back; null for every other one. */ partial?: PartialRefund | null } | null;
   /** Stored policy and payment facts for the cancellation offer; null when there are none. */
   cancellation: CancellationFacts | null;
   /** A `TICKETS_READY` email for this item reached the provider (`sent`, `delivered` or `read`). */
@@ -546,7 +556,7 @@ function remedyFor(s: StatusSnapshot): { at: string | null; kind: "release" | "r
 
 function cancellationView(item: StatusItemSnapshot, state: CustomerOrderState, now: Date): CancellationView {
   const r = item.request;
-  if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString() };
+  if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(), ...(r.partial ? { partial: r.partial } : {}) };
   if (!item.cancellation) return { kind: "none" };
   if (["refunded", "payment_released", "payment_failed", "refund_processing", "cancelled", "awaiting_payment", "completed"].includes(state)) return { kind: "none" };
   return evaluateCancellation(item.cancellation, now);
@@ -564,6 +574,7 @@ function pickupOf(item: StatusItemSnapshot): CustomerItemStatus["pickup"] {
   return { time, hotel: item.pickupHotelName ?? null };
 }
 
+/** The end of the FULL refund window only. An open refund step (doc 32) has its own end, in the `partial` offer. */
 function refundUntil(item: StatusItemSnapshot): string | null {
   const p = item.cancellation?.policy;
   if (!p || p.nonRefundableAfterConfirm || !p.freeCancellationUntilUtc) return null;
@@ -728,7 +739,8 @@ function cancellationTermsOf(item: StatusItemSnapshot, state: CustomerOrderState
   if (item.ticket) return TICKET_NON_REFUNDABLE_STATEMENT;
   const p = item.cancellation?.policy;
   if (!p) return null;
-  return freeCancellationCopy(p.nonRefundableAfterConfirm ? null : p.freeCancellationUntilUtc);
+  if (p.nonRefundableAfterConfirm) return freeCancellationCopy(null);
+  return freeCancellationCopy(p.freeCancellationUntilUtc, p.refundSteps ?? null);
 }
 
 /** The voucher of a confirmed item is still being fetched: a customer-visible PDF row is pending (failed rows are not listed). */
@@ -968,7 +980,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
       paymentSaga: { select: { orderItemId: true, state: true, deadlineAt: true, attentionRequiredAt: true, updatedAt: true, paymentId: true } },
       payments: { select: { id: true, status: true, capturedMinor: true, refundedMinor: true, authorizedAt: true, capturedAt: true, createdAt: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
       remedies: { select: { orderItemId: true, kind: true, status: true, refundId: true, updatedAt: true } },
-      cancellationRequests: { select: { orderItemId: true, kind: true, status: true, createdAt: true, updatedAt: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
+      cancellationRequests: { select: { orderItemId: true, kind: true, status: true, createdAt: true, updatedAt: true, eligibility: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
     },
   });
   if (!order) return null;
@@ -1054,7 +1066,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
         tickets: { fulfilment: t?.fulfilment ?? "not_applicable", documents: t?.documents ?? [] },
         refunds: refunds.filter((r) => r.orderItemId === item.id).map((r) => ({ status: r.status, createdAt: r.createdAt, updatedAt: r.updatedAt })),
         remedies: order.remedies.filter((r) => r.orderItemId === item.id).map((r) => ({ kind: r.kind, status: r.status, refunded: Boolean(r.refundId), updatedAt: r.updatedAt })),
-        request: request ? { kind: request.kind as "supported" | "exception", status: request.status as CancellationRequestStatus, createdAt: request.createdAt, updatedAt: request.updatedAt } : null,
+        request: request ? { kind: request.kind as "supported" | "exception", status: request.status as CancellationRequestStatus, createdAt: request.createdAt, updatedAt: request.updatedAt, partial: partialRefundOf(request.eligibility, facts.get(item.id)) } : null,
         cancellation: facts.get(item.id) ?? null,
         ticketsEmailed: emailedItems.has(item.id),
         instant: item.fulfilmentOrigin === "instant_checkout",

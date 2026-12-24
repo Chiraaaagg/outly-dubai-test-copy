@@ -32,9 +32,11 @@ import {
   type SupplierQuoteService,
   type UnitDefinition,
 } from "../quotes/contracts";
+import { partialRefundStepsOn } from "../quotes/refund-steps-setting";
 import { applySupplierLineRules } from "../quotes/supplier-line-rules";
 import { authoredCouponValue, couponByCode, couponDiscountMinor, type Coupon } from "@/lib/pricing";
 import { dubaiToday, EXTERNAL_CONFIRMATION_STATEMENT, freeCancellationCopy, TICKET_NON_REFUNDABLE_STATEMENT, ticketValidityCopy } from "@/lib/utils";
+import type { RefundSteps } from "@/lib/refund-steps";
 import type { Activity, Currency } from "@/lib/types";
 
 /**
@@ -156,6 +158,8 @@ export interface QuoteDeps {
   isFirstBooking(owner: QuoteSnapshot["owner"]): Promise<boolean>;
   /** The per-order instant cap and the current INR-per-AED rate (exposure-limits.ts), read fresh. */
   instantOrderCap(now: Date): Promise<InstantOrderCapInputs>;
+  /** Whether a new quote may promise partial refund steps (doc 32), read fresh. A failed read counts as off. */
+  partialRefundSteps(): Promise<boolean>;
   now(): Date;
 }
 
@@ -297,6 +301,7 @@ interface CheckedLine extends LocalLine {
   supplier: Extract<SupplierQuoteResult, { ok: true }>;
   freeCancellationUntilUtc: string | null;
   nonRefundableAfterConfirm: boolean;
+  refundSteps: RefundSteps | null;
 }
 
 /* ---------------------------------------------------------------------------
@@ -319,6 +324,8 @@ export interface PublicQuoteLine {
   /** The exact refund line to show before payment: the deadline in Dubai time and in UTC (`freeCancellationCopy`). */
   freeCancellationCopy: string;
   nonRefundableAfterConfirm: boolean;
+  /** Doc 32: the partial refund steps after the free window, worded in `freeCancellationCopy`; absent when there are none. */
+  refundSteps?: RefundSteps;
   /** TicketOnly: last day the ticket can be used, and the line that says so; null for other bookings. */
   ticketValidUntil: string | null;
   ticketValidityCopy: string | null;
@@ -362,8 +369,9 @@ export function toPublicQuote(result: QuoteResult): PublicQuoteResult {
       discountAllocMinor: l.discountAllocMinor.toString(),
       taxAllocMinor: l.taxAllocMinor.toString(),
       freeCancellationUntilUtc: l.freeCancellationUntilUtc,
-      freeCancellationCopy: l.openDatedTicket === true ? TICKET_NON_REFUNDABLE_STATEMENT : freeCancellationCopy(l.freeCancellationUntilUtc),
+      freeCancellationCopy: l.openDatedTicket === true ? TICKET_NON_REFUNDABLE_STATEMENT : freeCancellationCopy(l.freeCancellationUntilUtc, l.refundSteps ?? null),
       nonRefundableAfterConfirm: l.nonRefundableAfterConfirm,
+      ...(l.refundSteps ? { refundSteps: l.refundSteps } : {}),
       ticketValidUntil: l.ticketValidUntil ?? null,
       ticketValidityCopy: ticketValidityCopy(l.ticketValidUntil),
       openDatedTicket: l.openDatedTicket === true,
@@ -391,6 +399,16 @@ export function createQuoteService(deps: QuoteDeps): QuoteServiceImpl {
       if (isAppError(error)) throw error;
       log.error("quote.dependency_failed", { what, error });
       throw Errors.unavailable();
+    }
+  }
+
+  /** The switch for partial refund steps. A failed read promises less; it never fails the quote. */
+  async function partialStepsOn(): Promise<boolean> {
+    try {
+      return await deps.partialRefundSteps();
+    } catch (error) {
+      log.warn("quote.partial_steps_unreadable", { error });
+      return false;
     }
   }
 
@@ -434,7 +452,7 @@ export function createQuoteService(deps: QuoteDeps): QuoteServiceImpl {
     };
   }
 
-  async function checkSupplier(local: LocalLine, now: Date): Promise<CheckedLine | QuoteRefusalReason> {
+  async function checkSupplier(local: LocalLine, partialSteps: boolean, now: Date): Promise<CheckedLine | QuoteRefusalReason> {
     if (!deps.supplierQuote) return "supplier_unavailable";
     const { line, units } = local;
     let supplier: SupplierQuoteResult;
@@ -454,7 +472,7 @@ export function createQuoteService(deps: QuoteDeps): QuoteServiceImpl {
     if (!supplier.ok) return supplierRefusal(supplier.reason);
 
     const seats = units.reduce((n, u) => n + (u.seatConsuming ? qty(line.units, u.unitId) : 0), 0);
-    const verdict = applySupplierLineRules({ supplier, seats, serviceDate: line.serviceDate, freeCancellationHours: local.activity.freeCancellationHours, now });
+    const verdict = applySupplierLineRules({ supplier, seats, serviceDate: line.serviceDate, freeCancellationHours: local.activity.freeCancellationHours, partialSteps, hasPickup: Boolean(line.pickup), now });
     if (!verdict.ok) {
       // The approved terms no longer hold: re-run the product's readiness (awaited, so a serverless
       // instance does not drop it after the response; it never throws).
@@ -467,6 +485,7 @@ export function createQuoteService(deps: QuoteDeps): QuoteServiceImpl {
       supplier,
       freeCancellationUntilUtc: verdict.freeCancellationUntilUtc,
       nonRefundableAfterConfirm: verdict.nonRefundableAfterConfirm,
+      refundSteps: verdict.refundSteps,
     };
   }
 
@@ -533,9 +552,10 @@ export function createQuoteService(deps: QuoteDeps): QuoteServiceImpl {
       }
 
       // Only now, with every local rule passed, the supplier is asked.
+      const partialSteps = await partialStepsOn();
       const checked: CheckedLine[] = [];
       for (const local of locals) {
-        const r = await checkSupplier(local, now);
+        const r = await checkSupplier(local, partialSteps, now);
         if (typeof r === "string") refusals.push({ index: local.index, reason: r });
         else checked.push(r);
       }
@@ -587,6 +607,7 @@ export function createQuoteService(deps: QuoteDeps): QuoteServiceImpl {
           margin: m.snapshot,
           freeCancellationUntilUtc: c.freeCancellationUntilUtc,
           nonRefundableAfterConfirm: c.nonRefundableAfterConfirm,
+          ...(c.refundSteps ? { refundSteps: c.refundSteps } : {}),
           ticketValidUntil: c.supplier.ticketValidUntil ?? null,
           ...(c.supplier.openDatedTicket === true ? { openDatedTicket: true } : {}),
           ...(c.supplier.externalConfirmation === true ? { externalConfirmation: true } : {}),
@@ -707,5 +728,6 @@ export const quoteService = createQuoteService({
     return (await prisma.order.count({ where: { customerId: owner.customerId } })) === 0;
   },
   instantOrderCap: readInstantOrderCapInputs,
+  partialRefundSteps: () => partialRefundStepsOn(),
   now: () => new Date(),
 });

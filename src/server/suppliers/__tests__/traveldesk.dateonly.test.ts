@@ -226,6 +226,7 @@ describe("date-only quote (quoteSlot with no stored slot)", () => {
       issuesTicketsAtConfirm: "no",
       // 72 h before 00:00 Dubai on the service date: every date-only line counts from 00:00 (owner decision b).
       supplierFreeCancellationUntilUtc: "2026-12-27T20:00:00.000Z",
+      supplierRefundRules: policy,
       ticketValidUntil: null,
       availabilitySlot: { timeSlotId: 0, startMinutes: 0, endMinutes: 1439 },
     });

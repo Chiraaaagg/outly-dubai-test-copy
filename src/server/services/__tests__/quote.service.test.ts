@@ -114,6 +114,9 @@ interface World {
   fx: string | null;
   capReads: number;
   capDown: boolean;
+  /** The switch for partial refund steps (doc 32); "down": its read fails. */
+  partial: boolean | "down";
+  partialReads: number;
 }
 
 function world(over: Partial<World> = {}): World & { svc: ReturnType<typeof createQuoteService> } {
@@ -134,6 +137,8 @@ function world(over: Partial<World> = {}): World & { svc: ReturnType<typeof crea
     fx: "25.00",
     capReads: 0,
     capDown: false,
+    partial: false,
+    partialReads: 0,
     ...over,
   };
   const deps: QuoteDeps = {
@@ -163,6 +168,11 @@ function world(over: Partial<World> = {}): World & { svc: ReturnType<typeof crea
       w.capReads++;
       if (w.capDown) throw new Error("connect ECONNREFUSED");
       return { capAedMinor: w.cap, inrPerAed: w.fx };
+    },
+    async partialRefundSteps() {
+      w.partialReads++;
+      if (w.partial === "down") throw new Error("connect ECONNREFUSED");
+      return w.partial;
     },
     now: () => w.now,
   };
@@ -432,6 +442,64 @@ describe("quote: money", () => {
     expect(first.ok && first.lines[0].margin.policyVersion).toBe(3);
     expect(second.ok && second.lines[0].margin.policyVersion).toBe(4);
     expect(JSON.stringify(w.store.rows[0].snapshot, (_k, v) => (typeof v === "bigint" ? v.toString() : v))).toBe(stored);
+  });
+});
+
+describe("quote: partial refund steps (doc 32)", () => {
+  const RULES = [{ moreThanHours: 72, refundPercent: 100 }, { moreThanHours: 48, refundPercent: 75 }, { moreThanHours: 24, refundPercent: 50 }];
+  const UNTIL = "2026-11-02T14:00:00.000Z"; // 72 hours before 18:00 in Dubai on 5 November
+  const tiered = (over: Partial<World> = {}) =>
+    world({
+      products: new Map([[PRODUCT_ID, product({}, instantDoc({ freeCancellationHours: 72 }))]]),
+      mappings: new Map([[PRODUCT_ID, [mapping({ issuesTicketsAtConfirm: "no", supplierFreeCancellationHours: 72 })]]]),
+      supplier: () => okSupplier({ slotRef: "17@18:00", cutoffUtc: null, issuesTicketsAtConfirm: "no", supplierFreeCancellationUntilUtc: UNTIL, supplierRefundRules: RULES }),
+      ...over,
+    });
+  const later = () => request({ lines: [line({ serviceDate: "2026-11-05", slotRef: "17@18:00" })] });
+
+  it("the switch on: the line stores the steps, the public line returns them and words them", async () => {
+    const w = tiered({ partial: true });
+    const q = await w.svc.create(GUEST, later());
+    if (!q.ok) throw new Error("expected a quote");
+    const steps = { v: 1, basis: "slot_start", startUtc: "2026-11-05T14:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2026-11-03T14:00:00.000Z" }, { percent: 50, moreThanHours: 24, untilUtc: "2026-11-04T14:00:00.000Z" }] };
+    expect(w.store.rows[0].snapshot.lines[0]).toMatchObject({ freeCancellationUntilUtc: UNTIL, nonRefundableAfterConfirm: false, refundSteps: steps });
+    const shown = toPublicQuote(q);
+    if (!shown.ok) throw new Error("expected a quote");
+    expect(shown.lines[0].refundSteps).toEqual(steps);
+    expect(shown.lines[0].freeCancellationCopy).toBe(freeCancellationCopy(UNTIL, q.lines[0].refundSteps));
+    expect(shown.lines[0].freeCancellationCopy).toContain("75% back until");
+    // The supplier's own rules stay on the server.
+    expect(JSON.stringify(shown)).not.toContain("refundPercent");
+  });
+
+  it("sold between the 72 and 48 hour marks: no free window, and not non-refundable", async () => {
+    const q = toPublicQuote(await tiered({ partial: true, now: new Date(UNTIL) }).svc.create(GUEST, later()));
+    if (!q.ok) throw new Error("expected a quote");
+    expect(q.lines[0]).toMatchObject({ freeCancellationUntilUtc: null, nonRefundableAfterConfirm: false });
+    expect(q.lines[0].freeCancellationCopy).toMatch(/^If you cancel, you get 75% back until/);
+  });
+
+  it("the switch off, or not readable: the line is today's, without the key", async () => {
+    for (const partial of [false, "down"] as const) {
+      const w = tiered({ partial });
+      const q = await w.svc.create(GUEST, later());
+      if (!q.ok) throw new Error("expected a quote");
+      expect(q.lines[0]).not.toHaveProperty("refundSteps");
+      const shown = toPublicQuote(q);
+      expect(shown.ok && shown.lines[0]).not.toHaveProperty("refundSteps");
+      expect(shown.ok && shown.lines[0].freeCancellationCopy).toBe(freeCancellationCopy(UNTIL));
+    }
+  });
+
+  it("reads the switch once for a quote", async () => {
+    const w = tiered({ partial: true });
+    const second = "0190a000-0000-7000-8000-000000000002";
+    w.products.set(second, { ...w.products.get(PRODUCT_ID)!, id: second });
+    w.mappings.set(second, w.mappings.get(PRODUCT_ID)!);
+    const lines = [PRODUCT_ID, second].map((productId) => line({ productId, serviceDate: "2026-11-05", slotRef: "17@18:00" }));
+    const q = await w.svc.create(GUEST, request({ lines }));
+    expect(q.ok && q.lines.map((l) => l.refundSteps?.steps.length)).toEqual([2, 2]);
+    expect(w.partialReads).toBe(1);
   });
 });
 

@@ -261,6 +261,7 @@ export function downloadableItems(status: Pick<CustomerOrderStatus, "items">): C
 
 export const INELIGIBLE_REASON_TEXT: Record<CancellationIneligibleReason, string> = {
   past_deadline: "The free cancellation deadline for this booking has passed, so it cannot be cancelled for a refund online.",
+  step_passed: "The refund for this booking has just changed. Check the new amount and ask again.",
   // The same words as the quote and the review step (CO-01, `freeCancellationCopy`).
   non_refundable: NON_REFUNDABLE_STATEMENT,
   tickets_issued: "These tickets are non-refundable once issued: the operator issues them as soon as the booking is confirmed, and they cannot be cancelled online.",
@@ -273,8 +274,35 @@ export function ineligibleReasonText(reason: CancellationIneligibleReason): stri
   return INELIGIBLE_REASON_TEXT[reason] ?? "This booking cannot be cancelled online.";
 }
 
+export type PartialRefund = NonNullable<Extract<CancellationView, { kind: "requested" }>["partial"]>;
+
+/** "75% back, AED 171.75"; the percent alone while the amount is not known. */
+function partialBack(partial: PartialRefund): string {
+  const amount = partial.refundMinor === null ? "" : formatMinor(partial.refundMinor, partial.currency);
+  return `${partial.percent}% back${amount ? `, ${amount}` : ""}`;
+}
+
+/** Doc 32: our team has the operator cancel by hand, so nothing is called cancelled before that is proven. Null: the usual sentence fits. */
+function partialProgressText(status: CancellationRequestStatus, partial: PartialRefund): string | null {
+  switch (status) {
+    case "requested":
+    case "cancelling":
+    case "cancel_unverified":
+    case "exception_open":
+      return `We have your request. You asked in time for ${partialBack(partial)}. Our team is cancelling this booking with the operator.`;
+    case "refund_pending":
+      return `The operator has cancelled this booking and your refund has been started: ${partialBack(partial)}.`;
+    case "refunded":
+      return `The operator has cancelled this booking and your refund has been sent: ${partialBack(partial)}.`;
+    default:
+      return null;
+  }
+}
+
 /** Plain progress sentence for an existing request. Promises nothing beyond what the status says. */
-export function cancellationProgressText(status: CancellationRequestStatus, requestKind: "supported" | "exception"): string {
+export function cancellationProgressText(status: CancellationRequestStatus, requestKind: "supported" | "exception", partial: PartialRefund | null = null): string {
+  const partialText = partial && requestKind === "supported" ? partialProgressText(status, partial) : null;
+  if (partialText) return partialText;
   switch (status) {
     case "requested":
       return requestKind === "exception" ? "We have your request. Our team will look at it and reply." : "We have your cancellation request and are sending it to the operator.";

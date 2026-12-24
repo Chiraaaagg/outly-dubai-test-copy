@@ -336,6 +336,7 @@ describe("quote service: a date-only line stores the availability row and shows 
       },
       isFirstBooking: async () => false,
       instantOrderCap: async () => ({ capAedMinor: 1_000_000_000, inrPerAed: "25.00" }),
+      partialRefundSteps: async () => false,
       now: () => NOW,
     });
     const q = await svc.create({ kind: "guest", guestSessionId: "0190a000-0000-7000-8000-0000000000e1" }, {
@@ -373,6 +374,7 @@ describe("quote service: date-only refund window and seat count (review 92 B7-02
       store: { findActiveByFingerprint: async () => [], replace: async () => true },
       isFirstBooking: async () => false,
       instantOrderCap: async () => ({ capAedMinor: 1_000_000_000, inrPerAed: "25.00" }),
+      partialRefundSteps: async () => false,
       now: () => NOW,
     });
     return svc.create({ kind: "guest", guestSessionId: "0190a000-0000-7000-8000-0000000000e1" }, {

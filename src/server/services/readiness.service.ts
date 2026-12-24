@@ -9,6 +9,8 @@ import { activitySchema } from "../schemas/activity.schema";
 import { FX_INR_PER_AED_SETTING_KEY, MARGIN_COST_INPUTS_SETTING_KEY, marginService } from "./margin.service";
 import { ISSUED_TICKET_REFUND_POLICY, MARGIN_POLICY_SETTING_KEY } from "../quotes/contracts";
 import type { MarginPolicy, MarginService, ReadinessReason, ReadinessResult, ReadinessService, UnitDefinition } from "../quotes/contracts";
+import { tieredPolicyText } from "../quotes/supplier-line-rules";
+import type { RefundRule } from "@/lib/refund-steps";
 import { PAGE_PAX_TYPES, pageUnitPrice } from "@/lib/pricing";
 import { PAGE_PAX_AGES, variantPaxAges, type PaxAgeBands } from "@/lib/pax-ages";
 import type { Activity, FulfilmentMode, Variant } from "@/lib/types";
@@ -85,7 +87,8 @@ import type { ProductMappingReadiness, VariantMappingState } from "./supplier-ca
  *    or `unknown`), only "non-refundable once confirmed" (0 hours) passes
  *    (`ISSUED_TICKET_REFUND_POLICY`, TKT-7);
  *  - the free-text `cancellationPolicy` the page shows states the same hours
- *    as `freeCancellationHours` (`policyTextAgrees`, CR-B2-7), otherwise
+ *    as `freeCancellationHours` (`policyTextAgrees`, CR-B2-7), or is the
+ *    sentence of the supplier's own refund steps (`tieredTextAgrees`), otherwise
  *    `safety_fact_unknown`;
  *  - the supplier catalogue is fresh (doc 29 Batch 1b): the mapped offer was
  *    last read by a sync within `CATALOGUE_STALE_AFTER_MS` (48 h), and the
@@ -123,6 +126,7 @@ import type { ProductMappingReadiness, VariantMappingState } from "./supplier-ca
  * time rule only for the two date-only keys, only when the gate allows them, and no such flag exists before it.
  * Not bumped by doc 30 N1: `inquiry_listing` applies only to products with an imported inquiry link, and no
  * such link exists before N1.
+ * Not bumped by doc 32 either: a text that names the partial steps can only move from inquiry towards instant.
  * Not bumped by doc 30 N4 (own ages, D22): ages are now checked against the variant's own bands
  * (`variantPaxAges`), which equal the page's for every unit without narrower child or infant ages. Only a
  * variant with such ages can get a different verdict, and only from inquiry towards instant; a stale stored
@@ -156,6 +160,8 @@ export interface MappingReadiness {
   issuesTicketsAtConfirm: "yes" | "no" | "unknown";
   /** Hours before start the supplier refunds in full: 0 = never, null = unknown. */
   supplierFreeCancellationHours: number | null;
+  /** The supplier's own refund rules (doc 32), for a page text that names the partial steps; absent or null = unknown. */
+  supplierRefundRules?: RefundRule[] | null;
   /** The mapping's supplier environment; absent or null when not reported. */
   environment?: "test" | "production" | null;
   /** Whether the offer collects from hotels (not direct reporting); absent or null = unknown. */
@@ -301,7 +307,8 @@ export function statedPolicyHours(text: string): number[] {
  * `freeCancellationHours` (CR-B2-7). Deliberately simple and strict:
  *  - hours > 0: the text states at least one duration and every duration it
  *    states equals the hours. A tiered text ("72 hours …, 50% within 24
- *    hours") does not pass; the quote records one full-refund deadline only;
+ *    hours") does not pass here; `tieredTextAgrees` accepts the one tiered
+ *    sentence that is made from the supplier's own steps (doc 32);
  *  - 0 hours: the text states no duration and mentions no refund or
  *    cancellation at all, apart from a leading "Non-refundable" (the only
  *    honest wording under `ISSUED_TICKET_REFUND_POLICY`). "Fully refundable
@@ -312,6 +319,21 @@ export function policyTextAgrees(text: string, hours: number): boolean {
   const stated = statedPolicyHours(text);
   if (hours === 0) return stated.length === 0 && !/refund|cancel/i.test(text.replace(NON_REFUNDABLE_LEAD, ""));
   return stated.length > 0 && stated.every((h) => h === hours);
+}
+
+/**
+ * Doc 32: a tiered text passes only as the exact sentence made from the
+ * supplier's own steps (`tieredPolicyText`), and only for an offer whose quote
+ * may promise them: known to have no pickup, no ticket issued at confirmation,
+ * not open-dated.
+ */
+export function tieredTextAgrees(
+  text: string,
+  hours: number,
+  m: Pick<MappingReadiness, "issuesTicketsAtConfirm" | "supplierRefundRules" | "pickupOffered" | "openDatedSellable" | "dateOnlySellable">,
+): boolean {
+  if (m.pickupOffered !== false || m.issuesTicketsAtConfirm !== "no" || m.openDatedSellable === true) return false;
+  return text === tieredPolicyText(hours, m.supplierRefundRules, m.dateOnlySellable === true);
 }
 
 /** A page start time, "HH:mm" on the 24-hour clock, as minutes after midnight; null for anything else ("Flexible", "9 pm"). */
@@ -407,9 +429,17 @@ export async function assessReadiness(input: ReadinessInput): Promise<ReadinessA
   if (product?.listingKind === "inquiry") reasons.add("inquiry_listing");
   if (activity.confirmation !== "instant") reasons.add("editorial_confirmation_not_instant");
   if (activity.addOns.length > 0) reasons.add("safety_fact_unknown");
-  if (!policyTextAgrees(activity.cancellationPolicy, activity.freeCancellationHours)) reasons.add("safety_fact_unknown");
-
   const variants = activeVariants(activity);
+  const { cancellationPolicy: policyText, freeCancellationHours: policyHours } = activity;
+  // One text for the whole page, so a tiered one must be true for every option that can be booked.
+  const tieredForAll = () =>
+    variants.length > 0 &&
+    variants.every((v) => {
+      const m = mappingForVariant(mappings, v.id, variants.length);
+      return m !== null && tieredTextAgrees(policyText, policyHours, m);
+    });
+  if (!policyTextAgrees(policyText, policyHours) && !tieredForAll()) reasons.add("safety_fact_unknown");
+
   if (variants.length === 0) reasons.add("units_missing");
 
   let policy: MarginPolicy | null = null;
@@ -678,6 +708,13 @@ function hoursOf(raw: unknown): number | null {
   return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
 }
 
+/** Refund rules; one entry that is not two numbers makes them all unknown. `partialRefundSteps` checks the numbers. */
+function refundRulesOf(raw: unknown): RefundRule[] | null {
+  if (!Array.isArray(raw)) return null;
+  const readable = raw.every((r) => typeof r?.moreThanHours === "number" && typeof r?.refundPercent === "number");
+  return readable ? (raw as RefundRule[]).map((r) => ({ moreThanHours: r.moreThanHours, refundPercent: r.refundPercent })) : null;
+}
+
 function stateOf(v: VariantMappingState): MappingReadiness["state"] {
   if (v.blockers.includes("mapping_inactive")) return "inactive";
   if (v.blockers.includes("mapping_missing_upstream")) return "missing_upstream";
@@ -712,6 +749,7 @@ export function fromCatalogReadiness(r: ProductMappingReadiness): MappingReadine
       netAedMinorByUnit: netsOf(extra.netAedMinorByUnit),
       issuesTicketsAtConfirm: facts.issuesTicketsAtConfirm,
       supplierFreeCancellationHours: hoursOf(extra.supplierFreeCancellationHours),
+      supplierRefundRules: refundRulesOf(extra.supplierRefundRules),
       environment: facts.environment,
       pickupOffered: typeof extra.isDirectReporting === "boolean" ? !extra.isDirectReporting : null,
       accountId: typeof extra.accountId === "string" && extra.accountId.length > 0 ? extra.accountId : null,

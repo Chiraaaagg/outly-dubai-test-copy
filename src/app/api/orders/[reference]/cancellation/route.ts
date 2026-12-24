@@ -16,14 +16,14 @@ type Ctx = { params: Promise<{ reference: string }> };
 const PER_IP = { limit: 20, windowSeconds: 900 };
 const PER_ORDER = { limit: 10, windowSeconds: 900 };
 
-const bodySchema = z.strictObject({ orderItemId: z.string().uuid(), kind: z.enum(["cancel", "exception"]) });
+const bodySchema = z.strictObject({ orderItemId: z.string().uuid(), kind: z.enum(["cancel", "exception"]), expectedPercent: z.number().int().min(1).max(100).optional() });
 
 function notFound() {
   return json({ error: { code: "NOT_FOUND", message: "Not found" } }, { status: 404, headers: { ...TICKET_HEADERS } });
 }
 
 /**
- * POST /api/orders/:reference/cancellation — `{ orderItemId, kind: "cancel" | "exception" }`
+ * POST /api/orders/:reference/cancellation — `{ orderItemId, kind: "cancel" | "exception", expectedPercent? }`
  * → 202 `{ status }`, 409 `{ error: { code: "NOT_ELIGIBLE", reason } }`, or the uniform 404
  * (doc 22 §23 B5, F15, F51; cancellation.service.ts).
  *
@@ -37,6 +37,11 @@ function notFound() {
  * verified policy only; a supported cancel is an engine cancel (status-4
  * verified) followed by a refund, and an exception request only asks our
  * team.
+ *
+ * `expectedPercent` is the refund the page showed (doc 32): 100, or an open
+ * step's. When the policy gives another one by now, nothing is created and
+ * the reason is `step_passed`, so nobody agrees to an amount they did not see.
+ * A page from before the steps sends none, which means a full refund.
  */
 export const POST = handle<Ctx>(async (req: NextRequest, ctx) => {
   assertSameOrigin(req);
@@ -46,7 +51,7 @@ export const POST = handle<Ctx>(async (req: NextRequest, ctx) => {
   // A view-only grant shows the order but cannot cancel it (R-B5-7); it looks exactly like no access.
   if (!access || !orderAccessService.mayRequestCancellation(access)) return notFound();
   await enforceRateLimit({ key: `order_cancel:order:${access.orderId}`, ...PER_ORDER });
-  const result = await cancellationService.request({ orderId: access.orderId, orderItemId: body.orderItemId, kind: body.kind, via: orderAccessService.requestedVia(access) });
+  const result = await cancellationService.request({ orderId: access.orderId, orderItemId: body.orderItemId, kind: body.kind, via: orderAccessService.requestedVia(access), expectedPercent: body.expectedPercent });
   if (!result.ok && result.reason === "not_found") return notFound();
   if (!result.ok && result.reason === "not_eligible") {
     return json({ error: { code: "NOT_ELIGIBLE", reason: result.ineligible, message: "This booking cannot be cancelled online" } }, { status: 409, headers: { ...TICKET_HEADERS } });

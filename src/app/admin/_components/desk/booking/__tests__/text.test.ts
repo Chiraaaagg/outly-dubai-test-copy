@@ -76,6 +76,27 @@ describe("words", () => {
     expect(termsOf({ freeCancellationUntil: "2026-12-25T10:00:00.000Z", nonRefundableAfterConfirm: true }).strict).toBe(true);
   });
 
+  it("terms with partial refund steps (doc 32): each deadline, and never the warning tone", () => {
+    const refundSteps = {
+      v: 1 as const,
+      basis: "slot_start" as const,
+      startUtc: "2026-12-28T10:00:00.000Z",
+      steps: [
+        { percent: 75, moreThanHours: 48, untilUtc: "2026-12-26T10:00:00.000Z" },
+        { percent: 50, moreThanHours: 24, untilUtc: "2026-12-27T10:00:00.000Z" },
+      ],
+    };
+    expect(termsOf({ freeCancellationUntil: "2026-12-25T10:00:00.000Z", nonRefundableAfterConfirm: false, refundSteps })).toEqual({
+      text: "Free until Fri 25 Dec, 14:00. Then 75% until Sat 26 Dec, 14:00, 50% until Sun 27 Dec, 14:00. No refund after.",
+      strict: false,
+    });
+    expect(termsOf({ freeCancellationUntil: null, nonRefundableAfterConfirm: false, refundSteps })).toEqual({
+      text: "75% back until Sat 26 Dec, 14:00, 50% until Sun 27 Dec, 14:00. No refund after.",
+      strict: false,
+    });
+    expect(termsOf({ freeCancellationUntil: null, nonRefundableAfterConfirm: true })).toEqual({ text: "Cannot be cancelled after issue", strict: true });
+  });
+
   it("the copied message carries the link once; the shown one never", () => {
     const url = "https://outlyy.example.test/pay#t";
     expect(messageWithLink("Hi", url)).toBe(`Hi\n${url}`);

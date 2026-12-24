@@ -4,10 +4,16 @@ import { fmtDayTime } from "../format";
 
 /** Words and small lookups of the booking screen. Pure. Money, limits and states come from the server as they are. */
 
-/** Cancellation terms under the total. `strict` gets the warning tone. */
-export function termsOf(check: Pick<DeskCheck, "freeCancellationUntil" | "nonRefundableAfterConfirm">): { text: string; strict: boolean } {
-  if (check.nonRefundableAfterConfirm || !check.freeCancellationUntil) return { text: "Cannot be cancelled after issue", strict: true };
-  return { text: `Free cancellation until ${fmtDayTime(check.freeCancellationUntil)}`, strict: false };
+/** Cancellation terms under the total, with the partial refund steps after the free window (doc 32). `strict` gets the warning tone. */
+export function termsOf(check: Pick<DeskCheck, "freeCancellationUntil" | "nonRefundableAfterConfirm" | "refundSteps">): { text: string; strict: boolean } {
+  const free = check.freeCancellationUntil;
+  const steps = check.refundSteps?.steps ?? [];
+  if (!check.nonRefundableAfterConfirm && steps.length) {
+    const until = steps.map((s, i) => `${s.percent}%${free || i ? "" : " back"} until ${fmtDayTime(s.untilUtc)}`).join(", ");
+    return { text: `${free ? `Free until ${fmtDayTime(free)}. Then ` : ""}${until}. No refund after.`, strict: false };
+  }
+  if (check.nonRefundableAfterConfirm || !free) return { text: "Cannot be cancelled after issue", strict: true };
+  return { text: `Free cancellation until ${fmtDayTime(free)}`, strict: false };
 }
 
 export const CHANGED_FIELD: Record<DeskChangedField["field"], string> = {

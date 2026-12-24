@@ -4,6 +4,7 @@ import { db } from "../../__tests__/security/_mercury-fixtures";
 import { sha256Hex } from "../../lib/crypto";
 import { resetEnvCache } from "../../lib/env";
 import { uuidv7 } from "../../lib/ids";
+import type { RefundSteps } from "@/lib/refund-steps";
 import type { DeskLimits } from "../contracts";
 import { deskOrder, SERVICE_DATE, type DeskProduct, type DeskStaff } from "./_desk-file-fixtures";
 
@@ -45,6 +46,7 @@ export interface QuoteSpec {
   serviceDate?: string;
   slotRef?: string;
   freeCancellationUntilUtc?: string | null;
+  refundSteps?: RefundSteps;
 }
 
 /** A stored staff quote with one line, in the shape the price check writes. */
@@ -76,7 +78,8 @@ export async function linkQuote(staffId: string, fileId: string, product: DeskPr
     supplierNetUsdMinor: null,
     margin: { policyVersion: 1, floorBps: 1_500, grossMarginBps: 3_000, costLines: [], fx: null },
     freeCancellationUntilUtc: until,
-    nonRefundableAfterConfirm: until === null,
+    nonRefundableAfterConfirm: until === null && !spec.refundSteps,
+    ...(spec.refundSteps ? { refundSteps: spec.refundSteps } : {}),
   };
   await prisma.quote.create({
     data: {

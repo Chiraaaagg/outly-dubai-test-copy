@@ -6,6 +6,7 @@
  * service: no "server-only", env, db or logger imports.
  */
 
+import type { RefundRule, RefundSteps } from "@/lib/refund-steps";
 import type { Currency, Money } from "@/lib/types";
 
 /* ---------------------------------------------------------------------------
@@ -232,7 +233,10 @@ export interface QuoteLineSnapshot {
   margin: MarginSnapshot;
   /** UTC instant until which the customer may cancel for a full refund, or null when none is offered. */
   freeCancellationUntilUtc: string | null;
+  /** True only when neither a full nor a partial refund is offered. */
   nonRefundableAfterConfirm: boolean;
+  /** Doc 32: the partial refund steps after the free window; absent when none are offered and on older quotes. */
+  refundSteps?: RefundSteps;
   /** TicketOnly: last day the ticket can be used (Asia/Dubai, YYYY-MM-DD), when the supplier gives one. */
   ticketValidUntil?: string | null;
   /** Doc 29 Batch 5: the line is an open-dated ticket (non-refundable once issued); absent on other lines and older quotes. */
@@ -326,6 +330,11 @@ export type SupplierQuoteResult =
       issuesTicketsAtConfirm: "yes" | "no" | "unknown";
       /** Full-refund cancellation deadline the supplier allows, as a UTC instant, or null when none. */
       supplierFreeCancellationUntilUtc: string | null;
+  /**
+   * Doc 32: the supplier's own refund rules for the tour, as stored. Only the partial steps are read from here
+   * (`partialRefundSteps`); the full refund deadline above stays the one source for 100%. Absent when unknown.
+   */
+  supplierRefundRules?: readonly RefundRule[];
       /** TicketOnly: last day (Asia/Dubai, YYYY-MM-DD) the ticket can be used, when the supplier gives one; null otherwise. */
       ticketValidUntil: string | null;
       /** Doc 29 Batch 5: a TicketOnly quote (open dated, non-refundable once issued). Absent for slot bookings. */

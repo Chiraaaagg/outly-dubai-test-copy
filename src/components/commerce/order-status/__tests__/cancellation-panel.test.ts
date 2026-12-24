@@ -1,0 +1,182 @@
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CancellationView } from "@/lib/customer-status";
+
+/**
+ * The cancellation panel's states and presses, doc 32 included. There is no DOM here: `press` calls the panel with
+ * its own `useState` cells, runs a button's handler and draws it again. Synthetic values only.
+ */
+
+const hooks = vi.hoisted(() => ({ cells: null as unknown[] | null, refs: [] as { current: unknown }[], at: 0, refAt: 0 }));
+vi.mock("react", async (importOriginal) => {
+  const react = await importOriginal<typeof import("react")>();
+  return {
+    ...react,
+    useState: (first: unknown) => {
+      const { cells } = hooks;
+      if (!cells) return react.useState(first);
+      const i = hooks.at++;
+      if (!(i in cells)) cells[i] = first;
+      return [cells[i], (next: unknown) => void (cells[i] = next)];
+    },
+    useRef: (first: unknown) => (hooks.cells ? (hooks.refs[hooks.refAt++] ??= { current: first }) : react.useRef(first)),
+    useEffect: (run: () => void, deps?: unknown[]) => (hooks.cells ? undefined : react.useEffect(run, deps)),
+    useId: () => (hooks.cells ? "panel" : react.useId()),
+  };
+});
+const api = vi.hoisted(() => ({ requestCancellation: vi.fn() }));
+vi.mock("@/lib/api/order-status", async (importOriginal) => ({ ...(await importOriginal<object>()), ...api }));
+
+const { CancellationPanel } = await import("../cancellation-panel");
+
+const PARTIAL: CancellationView = { kind: "partial", percent: 75, refundMinor: "17175", currency: "AED", untilUtc: "2030-01-13T06:00:00.000Z" };
+const HALF: CancellationView = { kind: "partial", percent: 50, refundMinor: "11450", currency: "AED", untilUtc: "2030-01-14T06:00:00.000Z" };
+const FULL: CancellationView = { kind: "eligible", refundMinor: "22900", currency: "AED", untilUtc: "2030-01-12T06:00:00.000Z" };
+const requested = (over: Partial<Extract<CancellationView, { kind: "requested" }>> = {}): CancellationView => ({
+  kind: "requested",
+  status: "requested",
+  requestKind: "supported",
+  requestedAt: "2030-01-13T05:00:00.000Z",
+  updatedAt: "2030-01-13T05:00:00.000Z",
+  ...over,
+});
+
+const onChanged = vi.fn();
+const props = (view: CancellationView) => ({ reference: "OUT-123455", orderItemId: "item-1", view, itemTitle: "Dhow cruise dinner", onChanged });
+const plain = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
+
+function draw(view: CancellationView): ReactElement {
+  hooks.cells ??= [];
+  hooks.at = 0;
+  hooks.refAt = 0;
+  return CancellationPanel(props(view)) as ReactElement;
+}
+
+/** The drawn panel as HTML, with its children on React's own hooks. */
+function htmlOf(view: CancellationView): string {
+  const tree = draw(view);
+  const { cells } = hooks;
+  hooks.cells = null;
+  try {
+    return renderToStaticMarkup(tree);
+  } finally {
+    hooks.cells = cells;
+  }
+}
+
+function textOf(node: ReactNode): string {
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) return textOf(node.props.children);
+  return typeof node === "string" || typeof node === "number" ? String(node) : "";
+}
+
+type Pressable = ReactElement<{ children?: ReactNode; onClick?: () => void }>;
+function buttons(node: ReactNode): Pressable[] {
+  if (Array.isArray(node)) return node.flatMap(buttons);
+  if (!isValidElement<{ children?: ReactNode; onClick?: () => void }>(node)) return [];
+  return [...(node.props.onClick ? [node as Pressable] : []), ...buttons(node.props.children)];
+}
+
+async function press(view: CancellationView, label: string) {
+  const button = buttons(draw(view)).find((b) => textOf(b.props.children) === label);
+  if (!button) throw new Error(`no button "${label}"`);
+  button.props.onClick?.();
+  await new Promise((done) => setTimeout(done, 0));
+}
+
+beforeEach(() => {
+  hooks.cells = [];
+  hooks.refs = [];
+  onChanged.mockReset();
+  api.requestCancellation.mockReset();
+});
+afterEach(() => {
+  hooks.cells = null;
+});
+
+describe("CancellationPanel: a partial refund step (doc 32)", () => {
+  it("says the percent, the amount, the deadline and that our team and the operator come first", () => {
+    const html = htmlOf(PARTIAL);
+    expect(plain(html)).toContain(
+      "You can cancel this booking and get 75% back, AED 171.75, if you ask before Sun 13 Jan 2030, 10:00 Dubai time (06:00 UTC). Our team cancels it with the operator, and your refund starts once they confirm it.",
+    );
+    expect(html).toContain('<time dateTime="2030-01-13T06:00:00.000Z"');
+    expect(plain(html)).toContain("Ask to cancel for 75% back");
+    expect(html).not.toMatch(/[–—]/);
+  });
+
+  it("asks once more with the name, percent, amount, the wait and that it cannot be undone", async () => {
+    await press(PARTIAL, "Ask to cancel for 75% back");
+    const html = htmlOf(PARTIAL);
+    expect(html).toContain('role="group" aria-labelledby="panel-confirm" aria-describedby="panel-note"');
+    expect(html).toMatch(/<p id="panel-confirm" tabindex="-1"/);
+    expect(plain(html)).toContain("Ask to cancel Dhow cruise dinner for 75% back, AED 171.75?");
+    expect(plain(html)).toContain("Your refund waits until the operator confirms the cancellation. You cannot undo this request.");
+    expect(api.requestCancellation).not.toHaveBeenCalled();
+    await press(PARTIAL, "Keep my booking");
+    expect(plain(htmlOf(PARTIAL))).not.toContain("Yes, ask to cancel");
+  });
+
+  it("sends the percent it showed: the step's for a partial, 100 for a full refund, none for a request to our team", async () => {
+    api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "requested" });
+    await press(PARTIAL, "Ask to cancel for 75% back");
+    await press(PARTIAL, "Yes, ask to cancel");
+    expect(api.requestCancellation).toHaveBeenLastCalledWith("OUT-123455", "item-1", "cancel", 75);
+    await press(FULL, "Cancel this booking");
+    await press(FULL, "Yes, cancel this booking");
+    expect(api.requestCancellation).toHaveBeenLastCalledWith("OUT-123455", "item-1", "cancel", 100);
+    await press({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true }, "Ask our team");
+    expect(api.requestCancellation).toHaveBeenLastCalledWith("OUT-123455", "item-1", "exception", undefined);
+    expect(onChanged).toHaveBeenCalledTimes(3);
+  });
+
+  it("step_passed: says so, refreshes, keeps focus in the panel, and the next ask sends the new percent", async () => {
+    const changed = "The refund for this booking has just changed. Check the new amount and ask again.";
+    api.requestCancellation.mockResolvedValueOnce({ kind: "not_eligible", reason: "step_passed" });
+    draw(PARTIAL);
+    const focus = vi.fn();
+    hooks.refs[0]!.current = { focus };
+    await press(PARTIAL, "Ask to cancel for 75% back");
+    await press(PARTIAL, "Yes, ask to cancel");
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(focus).toHaveBeenCalledTimes(1);
+
+    const html = htmlOf(HALF);
+    expect(html).toMatch(new RegExp(`<div role="alert"[^>]*>${changed.replace(/\./g, "\\.")}</div>`));
+    expect(html).toMatch(/^<div tabindex="-1"/);
+    expect(plain(html)).toContain("get 50% back, AED 114.50");
+    // Nothing left to ask for: "ask again" would be wrong, the reason stands alone.
+    expect(plain(htmlOf({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: false }))).not.toContain(changed);
+
+    api.requestCancellation.mockResolvedValueOnce({ kind: "accepted", status: "requested" });
+    await press(HALF, "Ask to cancel for 50% back");
+    await press(HALF, "Yes, ask to cancel");
+    expect(api.requestCancellation).toHaveBeenLastCalledWith("OUT-123455", "item-1", "cancel", 50);
+    expect(htmlOf(HALF)).not.toContain(changed);
+  });
+});
+
+describe("CancellationPanel: the other states", () => {
+  it("a full refund reads as before", async () => {
+    expect(plain(htmlOf(FULL))).toContain(
+      "You can cancel this booking for a refund of AED 229 until Sat 12 Jan 2030, 10:00 Dubai time (06:00 UTC). The operator is asked to cancel first, and the refund starts once they confirm it.",
+    );
+    await press(FULL, "Cancel this booking");
+    const html = htmlOf(FULL);
+    expect(plain(html)).toContain("Cancel Dhow cruise dinner? You will get AED 229 back once the operator confirms the cancellation.");
+    expect(html).not.toContain("aria-describedby=\"panel-note\"");
+  });
+
+  it("shows a partial request's progress, with the amount as a price", () => {
+    const html = renderToStaticMarkup(createElement(CancellationPanel, props(requested({ partial: { percent: 75, refundMinor: "17175", currency: "AED" } }))));
+    expect(plain(html)).toContain("We have your request. You asked in time for 75% back, AED 171.75. Our team is cancelling this booking with the operator.");
+    expect(html).toContain('class="aed-amount"');
+  });
+
+  it("a refused partial request: the booking stands and our team can be asked", () => {
+    const html = plain(htmlOf(requested({ status: "refused", partial: { percent: 75, refundMinor: "17175", currency: "AED" } })));
+    expect(html).toContain("The operator did not accept the cancellation, so your booking stands.");
+    expect(html).toContain("Ask our team");
+  });
+});

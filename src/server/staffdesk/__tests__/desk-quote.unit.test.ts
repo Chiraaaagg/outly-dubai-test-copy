@@ -73,6 +73,8 @@ interface WorldOptions {
   margin?: ReturnType<typeof fakeMargin>;
   store?: Partial<DeskQuoteStore>;
   enabled?: boolean;
+  /** The switch for partial refund steps (doc 32); "down": its read fails. */
+  partial?: boolean | "down";
 }
 
 function world(opts: WorldOptions = {}) {
@@ -93,6 +95,10 @@ function world(opts: WorldOptions = {}) {
     supplierQuote,
     margin,
     inrPerAed: async () => (opts.rate === undefined ? "25.00" : opts.rate),
+    partialRefundSteps: async () => {
+      if (opts.partial === "down") throw new Error("connect ECONNREFUSED");
+      return opts.partial ?? false;
+    },
     store: {
       file: async () => file,
       linkFile: async () => ({ file, link: opts.link ?? null }),
@@ -198,6 +204,38 @@ describe("deskQuoteService.price", () => {
     expect(await ok.svc.price(AGENT, FILE_ID)).toMatchObject({ freeCancellationUntil: "2026-11-04T05:00:00.000Z", nonRefundableAfterConfirm: false });
     const tighter = world({ ...refundable, supplier: yes({ issuesTicketsAtConfirm: "no", supplierFreeCancellationUntilUtc: "2026-11-04T04:59:00.000Z" }) });
     expect(await refusal(tighter.svc.price(AGENT, FILE_ID))).toBe("not_bookable");
+  });
+
+  it("the partial refund steps are on the check and the stored line, and change the terms hash", async () => {
+    const RULES = [{ moreThanHours: 72, refundPercent: 100 }, { moreThanHours: 48, refundPercent: 75 }, { moreThanHours: 24, refundPercent: 50 }];
+    // 72 hours before 09:00 Dubai on the service date.
+    const until = "2026-11-02T05:00:00.000Z";
+    const tiered = (partial: WorldOptions["partial"], rules = RULES, supplierUntil = until) =>
+      world({
+        partial,
+        doc: { freeCancellationHours: 72 },
+        mapping: { issuesTicketsAtConfirm: "no", supplierFreeCancellationHours: 72 },
+        supplier: yes({ issuesTicketsAtConfirm: "no", supplierFreeCancellationUntilUtc: supplierUntil, supplierRefundRules: rules }),
+      });
+    const on = tiered(true);
+    const check = await on.svc.price(AGENT, FILE_ID);
+    expect(check).toMatchObject({ freeCancellationUntil: until, nonRefundableAfterConfirm: false, refundSteps: { basis: "slot_start", steps: [{ percent: 75, untilUtc: "2026-11-03T05:00:00.000Z" }, { percent: 50, untilUtc: "2026-11-04T05:00:00.000Z" }] } });
+    const [save] = on.saves;
+    if (!save.outcome.ok) throw new Error("expected a price");
+    expect(storedLineJson(save.outcome.priced[0].lines[0])).toMatchObject({ refundSteps: check.refundSteps });
+    expect(check.termsHash).not.toBe("a".repeat(64));
+    // The same steps give the same hash; another percent gives another one.
+    expect((await tiered(true).svc.price(AGENT, FILE_ID)).termsHash).toBe(check.termsHash);
+    expect((await tiered(true, [RULES[0], { moreThanHours: 48, refundPercent: 70 }, RULES[2]]).svc.price(AGENT, FILE_ID)).termsHash).not.toBe(check.termsHash);
+
+    for (const off of [false, "down"] as const) {
+      const w = tiered(off);
+      const plain = await w.svc.price(AGENT, FILE_ID);
+      expect(plain).not.toHaveProperty("refundSteps");
+      expect(plain.termsHash).toBe("a".repeat(64));
+      const [s] = w.saves;
+      expect(s.outcome.ok && s.outcome.priced[0].lines[0]).not.toHaveProperty("refundSteps");
+    }
   });
 
   it("limits at their edges: the largest sale before any read, the cost limit after it", async () => {

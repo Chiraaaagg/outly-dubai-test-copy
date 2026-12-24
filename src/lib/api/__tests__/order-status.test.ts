@@ -102,6 +102,12 @@ describe("requestCancellation", () => {
     expect(JSON.parse(String(calls[0].init.body))).toEqual({ orderItemId: "item-1", kind: "cancel" });
   });
 
+  it("sends the refund percent the page showed (doc 32)", async () => {
+    vi.stubGlobal("fetch", reply(409, { error: { code: "NOT_ELIGIBLE", reason: "step_passed" } }));
+    await expect(requestCancellation("OUT-123455", "item-1", "cancel", 75)).resolves.toEqual({ kind: "not_eligible", reason: "step_passed" });
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({ orderItemId: "item-1", kind: "cancel", expectedPercent: 75 });
+  });
+
   it("returns the server's reason when not eligible, and not_found for the uniform 404", async () => {
     vi.stubGlobal("fetch", reply(409, { error: { code: "NOT_ELIGIBLE", reason: "past_deadline" } }));
     await expect(requestCancellation("OUT-123455", "item-1", "cancel")).resolves.toEqual({ kind: "not_eligible", reason: "past_deadline" });

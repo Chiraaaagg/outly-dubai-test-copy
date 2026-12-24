@@ -5,7 +5,8 @@ import { z } from "zod";
 import { Errors } from "@/server/lib/errors";
 import { parseWith } from "@/server/lib/http";
 import { authService } from "@/server/services/auth.service";
-import { cancellationService } from "@/server/services/cancellation.service";
+import { fmtMinor } from "@/app/admin/_components/desk/format";
+import { cancellationService, type ManualCheckOutcome } from "@/server/services/cancellation.service";
 import { approvalEnvironment, opsQueueService, REFETCH_REASONS, type ResolutionResult } from "@/server/services/ops-queue.service";
 import { form, runAction, type ActionResult } from "./result";
 
@@ -14,8 +15,9 @@ import { form, runAction, type ActionResult } from "./result";
  * Each one resolves the session with the permission the page already
  * checked, calls one ops-queue.service method (which checks the permission
  * again and audits by ids and codes only), and returns the shared
- * `ActionResult`. Only `cancelDeskBookingAction` starts a supplier cancel
- * and a refund; the others move no money and send no supplier mutation.
+ * `ActionResult`. `cancelDeskBookingAction` starts a supplier cancel and a
+ * refund, and `checkManualCancelAction` can lead to one; the others move no
+ * money. None but the first sends a supplier mutation.
  *
  *  - `deliberateReadAction` and `requestRefetchAction` need `tickets.resend`.
  *  - `requestResolutionAction` and `approveResolutionAction` need
@@ -24,6 +26,9 @@ import { form, runAction, type ActionResult } from "./result";
  *  - `cancelDeskBookingAction` needs `orders.cancel`, and `refunds.initiate`
  *    to cancel (cancellation.service `staffRequest`): Desk bookings only,
  *    inside the stored policy.
+ *  - `checkManualCancelAction` and `refuseManualCancelAction` need both of
+ *    those: a cancellation TravelDesk operations make by hand (doc 32), on
+ *    any order.
  */
 
 const totp = z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit code from your authenticator app");
@@ -119,15 +124,66 @@ const CANCEL_PROGRESS_TEXT: Record<string, string> = {
 export async function cancelDeskBookingAction(_prev: CancelDeskBookingResult | null, fd: FormData): Promise<CancelDeskBookingResult> {
   return runAction(async () => {
     const { actor } = await authService.requireCookies("orders.cancel");
-    const input = parseWith(z.object({ orderId: z.uuid(), orderItemId: z.uuid(), kind: z.enum(["cancel", "exception"]), reference: referenceField }).strict(), {
+    const input = parseWith(z.object({ orderId: z.uuid(), orderItemId: z.uuid(), kind: z.enum(["cancel", "exception"]), expectedPercent: z.coerce.number().int().min(1).max(100).optional(), reference: referenceField }).strict(), {
       orderId: form.str(fd, "orderId"),
       orderItemId: form.str(fd, "orderItemId"),
       kind: form.str(fd, "kind"),
+      expectedPercent: form.str(fd, "expectedPercent"),
       reference: form.str(fd, "reference"),
     });
-    const r = await cancellationService.staffRequest(actor, { orderId: input.orderId, orderItemId: input.orderItemId, kind: input.kind });
-    if (!r.ok) throw r.reason === "not_found" ? Errors.notFound("Booking") : Errors.conflict(r.message);
+    const r = await cancellationService.staffRequest(actor, { orderId: input.orderId, orderItemId: input.orderItemId, kind: input.kind, expectedPercent: input.expectedPercent });
+    // Also on a refusal: when the refund step has passed, the page must show the new amount.
     refreshPaths(input.reference);
-    return { message: CANCEL_PROGRESS_TEXT[r.status] ?? "Cancelling with TravelDesk", created: r.created };
+    if (!r.ok) throw r.reason === "not_found" ? Errors.notFound("Booking") : Errors.conflict(r.message);
+    const message = r.manual && r.status === "requested" ? "Saved. Now ask TravelDesk operations to cancel it by hand." : (CANCEL_PROGRESS_TEXT[r.status] ?? "Cancelling with TravelDesk");
+    return { message, created: r.created };
+  });
+}
+
+export type ManualCancelResult = ActionResult<{ message: string }>;
+
+const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled">, string> = {
+  not_cancelled: "TravelDesk does not show it cancelled yet. Nothing changed. Ask their operations team, then check again.",
+  unknown: "TravelDesk gave no clear answer. Nothing changed. Try again in a few minutes.",
+  busy: "Another TravelDesk request is running. Nothing changed. Try again in a minute.",
+  other_account: "This booking is on another TravelDesk account, so it cannot be checked here. Nothing changed.",
+  payment_open: "The payment for this order is not finished yet. Nothing changed. Try again later.",
+  not_open: "This request is not waiting for TravelDesk any more. Nothing changed.",
+  not_configured: "TravelDesk is not connected here. Nothing changed.",
+};
+
+function manualInput(fd: FormData) {
+  return parseWith(z.object({ orderId: z.uuid(), requestId: z.uuid(), reference: referenceField }).strict(), {
+    orderId: form.str(fd, "orderId"),
+    requestId: form.str(fd, "requestId"),
+    reference: form.str(fd, "reference"),
+  });
+}
+
+/** "Check with TravelDesk": one read. The refund follows by itself, only once TravelDesk shows the booking cancelled. */
+export async function checkManualCancelAction(_prev: ManualCancelResult | null, fd: FormData): Promise<ManualCancelResult> {
+  return runAction(async () => {
+    const { actor } = await authService.requireCookies("orders.cancel");
+    const input = manualInput(fd);
+    const r = await cancellationService.checkManual(actor, { orderId: input.orderId, requestId: input.requestId });
+    if (!r.ok) throw Errors.notFound("Cancellation");
+    refreshPaths(input.reference);
+    if (r.outcome !== "cancelled") return { message: MANUAL_CHECK_TEXT[r.outcome] };
+    return { message: r.refundMinor === null ? "TravelDesk shows it cancelled. The refund amount could not be read, so a manager must handle it." : `TravelDesk shows it cancelled. The refund of ${fmtMinor(Number(r.refundMinor), r.currency)} starts by itself.` };
+  });
+}
+
+/** "TravelDesk refused": ends the request. The booking stands and nothing is refunded. */
+export async function refuseManualCancelAction(_prev: ManualCancelResult | null, fd: FormData): Promise<ManualCancelResult> {
+  return runAction(async () => {
+    const { actor } = await authService.requireCookies("orders.cancel");
+    const input = manualInput(fd);
+    const r = await cancellationService.refuseManual(actor, { orderId: input.orderId, requestId: input.requestId });
+    refreshPaths(input.reference);
+    if (!r.ok) {
+      if (r.reason === "not_found") throw Errors.notFound("Cancellation");
+      throw Errors.conflict(r.reason === "already_cancelled" ? "TravelDesk already shows it cancelled, so the refund goes ahead." : "This request is not open any more. Nothing changed.");
+    }
+    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused." };
   });
 }

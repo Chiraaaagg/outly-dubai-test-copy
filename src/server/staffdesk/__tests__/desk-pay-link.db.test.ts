@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RefundSteps } from "@/lib/refund-steps";
+import { freeCancellationCopy } from "@/lib/utils";
 import { assertDisposableDb, dbEnabled, runId, syntheticPhone } from "../../__tests__/helpers/fixtures";
 import { db, forbidNetwork } from "../../__tests__/security/_mercury-fixtures";
 import { resetEnvCache } from "../../lib/env";
@@ -572,6 +574,16 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       expect(linkId).not.toBeNull();
       expect(await prisma.deskSaleApproval.count({ where: { inquiryId: fileId } })).toBe(2);
     });
+  });
+
+  it("the terms sentence names the partial refund steps; no free window with steps open is not strict (doc 32)", async () => {
+    const refundSteps: RefundSteps = { v: 1, basis: "slot_start", startUtc: "2030-01-15T11:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2030-01-13T11:00:00.000Z" }, { percent: 50, moreThanHours: 24, untilUtc: "2030-01-14T11:00:00.000Z" }] };
+    const summaryFor = async (spec: Partial<QuoteSpec>) => (await links.view((await sent(await newFile(), agent, spec)).token)).summary!;
+    const both = await summaryFor({ freeCancellationUntilUtc: "2030-01-12T11:00:00.000Z", refundSteps });
+    expect(both).toMatchObject({ strict: false, cancellation: freeCancellationCopy("2030-01-12T11:00:00.000Z", refundSteps) });
+    const partial = await summaryFor({ freeCancellationUntilUtc: null, refundSteps });
+    expect(partial).toMatchObject({ strict: false, cancellation: freeCancellationCopy(null, refundSteps) });
+    expect(await summaryFor({ freeCancellationUntilUtc: null })).toMatchObject({ strict: true });
   });
 
   it("shows words frozen at issue, whose amounts add up", async () => {

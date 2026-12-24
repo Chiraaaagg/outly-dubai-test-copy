@@ -49,6 +49,20 @@ describe.skipIf(!dbEnabled)("B3 checkout and payment inbox (disposable database)
       expect(x.aed.callsOf("createSession")).toHaveLength(1);
     });
 
+    it("the item keeps the partial refund steps it was sold with; without them, or with unreadable ones, the snapshot is as before (doc 32)", async () => {
+      const x = await h();
+      const refundSteps = { v: 1, basis: "slot_start", startUtc: "2030-01-15T11:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2030-01-13T11:00:00.000Z" }, { percent: 50, moreThanHours: 24, untilUtc: "2030-01-14T11:00:00.000Z" }] };
+      const terms = { freeCancellationUntilUtc: "2030-01-12T11:00:00.000Z", nonRefundableAfterConfirm: false };
+      for (const [line, snapshot] of [
+        [{ ...terms, refundSteps }, { ...terms, refundSteps }],
+        [terms, terms],
+        [{ ...terms, refundSteps: { ...refundSteps, v: 9 } }, terms],
+      ]) {
+        const c = await checkedOut(x, run, "AED", "card", { line: async () => line });
+        expect((await prisma.orderItem.findUniqueOrThrow({ where: { id: c.orderItemId } })).cancellationPolicySnapshot).toEqual(snapshot);
+      }
+    });
+
     it("is idempotent per quote: a repeat returns the same order and page, with no second session", async () => {
       const x = await h();
       const q = await quoteFixture(x, run, "INR");

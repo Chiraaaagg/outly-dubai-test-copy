@@ -124,11 +124,16 @@ export type CancellationReply =
   | { kind: "not_eligible"; reason: CancellationIneligibleReason | null }
   | { kind: "not_found" };
 
-/** POST /api/orders/[reference]/cancellation. Idempotent per item on the server. */
-export async function requestCancellation(reference: string, orderItemId: string, kind: "cancel" | "exception"): Promise<CancellationReply> {
+/**
+ * POST /api/orders/[reference]/cancellation. Idempotent per item on the server.
+ * `expectedPercent` (with "cancel") is the refund the page showed: 100, or the
+ * open step's percent (doc 32). If less is due by now the server creates
+ * nothing and answers `step_passed`.
+ */
+export async function requestCancellation(reference: string, orderItemId: string, kind: "cancel" | "exception", expectedPercent?: number): Promise<CancellationReply> {
   const ref = requestableReference(reference);
   if (!ref) return { kind: "not_found" };
-  const r = await send("POST", ORDER_CANCELLATION_PATH(ref), { orderItemId, kind });
+  const r = await send("POST", ORDER_CANCELLATION_PATH(ref), { orderItemId, kind, expectedPercent });
   if (r.status === 404) return { kind: "not_found" };
   if (r.status === 409 && errorCode(r.body) === "NOT_ELIGIBLE") {
     const reason = (r.body as { error?: { reason?: unknown } }).error?.reason;
