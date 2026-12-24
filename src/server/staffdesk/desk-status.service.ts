@@ -123,7 +123,7 @@ export const DESK_ORDER_SELECT = {
       deadlineAt: true,
       attentionRequiredAt: true,
       payment: {
-        select: { quoteId: true, amountMinor: true, capturedMinor: true, refundedMinor: true, authorizedAt: true, capturedAt: true, paymentLinkUrl: true, refunds: { select: { status: true } } },
+        select: { quoteId: true, amountMinor: true, capturedMinor: true, refundedMinor: true, authorizedAt: true, capturedAt: true, paymentLinkUrl: true, refunds: { select: { status: true, amountMinor: true } } },
       },
     },
   },
@@ -573,6 +573,18 @@ async function approvalView(l: LoadedFile, name: (id: string | null | undefined)
 /** Phases in which the file is a booking being made: what was paid or ended before is over. */
 const BEFORE_PAYMENT = new Set(["draft", "refused", "priced", "approval_requested", "approved", "manual"]);
 
+/**
+ * The money going back on this order. A partial refund is less than the payment, so the
+ * payment never stands in for it. The provider's total counts a refund made outside our rows.
+ */
+export function refundMinorOf(order: Pick<DeskOrderRow, "paymentSaga"> | null): number | null {
+  const payment = order?.paymentSaga?.payment;
+  if (!payment) return null;
+  const ours = payment.refunds.reduce((sum, r) => (r.status === "failed" ? sum : sum + r.amountMinor), 0n);
+  const refund = ours > payment.refundedMinor ? ours : payment.refundedMinor;
+  return refund > 0n ? Number(refund) : null;
+}
+
 async function paymentView(actor: DeskActor, l: LoadedFile, stage: DeskStage, now: Date): Promise<DeskPayment | null> {
   if (BEFORE_PAYMENT.has(stage.phase)) return null;
   const { order, link } = l;
@@ -583,6 +595,7 @@ async function paymentView(actor: DeskActor, l: LoadedFile, stage: DeskStage, no
       reference: l.facts.order?.viaLink ? (order?.reference ?? null) : null,
       totalMinor: Number(link.totalMinor),
       currency: link.currency as Currency,
+      refundMinor: l.facts.order?.viaLink ? refundMinorOf(order) : null,
       url: linkOpen(l.facts.link, now.getTime()) ? await deskPayLinkService.urlFor(actor, l.file.inquiryId) : null,
       openedAt: link.issuedAt.toISOString(),
       expiresAt: link.expiresAt.toISOString(),
@@ -598,6 +611,7 @@ async function paymentView(actor: DeskActor, l: LoadedFile, stage: DeskStage, no
     reference: order.reference,
     totalMinor: Number(payment?.amountMinor ?? 0n),
     currency: order.currency as Currency,
+    refundMinor: refundMinorOf(order),
     // The page of a payment that is over, or being closed, must not be scanned.
     url: stage.phase === "awaiting" ? (payment?.paymentLinkUrl ?? null) : null,
     openedAt: order.placedAt.toISOString(),

@@ -25,6 +25,8 @@ import {
   unavailabilityStep,
   type OptionState,
 } from "../traveldesk/traveldesk.upkeep";
+import { tieredPolicyText } from "../../quotes/supplier-line-rules";
+import { policyTextAgrees } from "../../services/readiness.service";
 
 /**
  * Doc 30 N3: the pure rules of the daily upkeep (D17, D18, D19). Synthetic
@@ -183,6 +185,43 @@ describe("mergeDocument (text where unlocked, facts always)", () => {
     expect(policyFor("Cancel a day ahead for a refund", 24, 48)).toEqual({ text: NON_REFUNDABLE_POLICY, hours: 0 });
     expect(policyFor(NON_REFUNDABLE_POLICY, 0, 48)).toBeNull();
     expect(policyFor("Free cancellation up to 24 hours before", 24, 24)).toBeNull();
+  });
+
+  describe("our own sentence with partial steps (doc 32)", () => {
+    const rules = (...of: [number, number][]) => of.map(([moreThanHours, refundPercent]) => ({ moreThanHours, refundPercent }));
+    const WAS = rules([72, 100], [48, 75], [24, 50]);
+    const NOW = rules([96, 100], [48, 60]);
+    const text = tieredPolicyText(72, WAS, false)!;
+
+    it("is made again from the supplier's rules now, for a start time and for a date", () => {
+      expect(policyFor(text, 72, 96, NOW)).toEqual({ text: "Free cancellation up to 96 hours before the start, 60% back up to 48 hours before. No refund after that.", hours: 96 });
+      const dated = policyFor(tieredPolicyText(72, WAS, true)!, 72, 96, NOW)!;
+      expect(dated).toEqual({ text: tieredPolicyText(96, NOW, true), hours: 96 });
+      // The free window is the same; only a step moved.
+      expect(policyFor(text, 72, 72, rules([72, 100], [48, 60]))).toEqual({ text: tieredPolicyText(72, rules([72, 100], [48, 60]), false), hours: 72 });
+      expect(policyFor(text, 72, 72, WAS)).toBeNull();
+    });
+
+    it("without steps left it is the plain sentence; without a free window it is non-refundable", () => {
+      const plain = policyFor(text, 72, 48, rules([48, 100]))!;
+      expect(plain).toEqual({ text: "Free cancellation up to 48 hours before the start", hours: 48 });
+      expect(policyTextAgrees(plain.text, plain.hours)).toBe(true);
+      expect(policyFor(text, 72, 0, rules([24, 50]))).toEqual({ text: NON_REFUNDABLE_POLICY, hours: 0 });
+    });
+
+    it("keeps today's rule while the switch is off, and for a sentence that is not ours", () => {
+      expect(policyFor(text, 72, 96)).toEqual({ text: NON_REFUNDABLE_POLICY, hours: 0 });
+      expect(policyFor(text, 72, 72)).toBeNull();
+      for (const other of [`${text} Ask us.`, text.replace("72 hours", "71 hours")]) expect(policyFor(other, 72, 96, NOW)).toEqual({ text: NON_REFUNDABLE_POLICY, hours: 0 });
+      expect(policyFor("Free cancellation up to 24 hours before", 24, 48, NOW)).toEqual({ text: "Free cancellation up to 48 hours before", hours: 48 });
+      expect(policyFor(text, 72, null, NOW)).toBeNull();
+    });
+
+    it("the merge uses the rules it is given", () => {
+      const current = { ...base(), cancellationPolicy: text, freeCancellationHours: 72 };
+      expect(merge({ current, supplierPolicyHours: 96, supplierRefundRules: NOW }).next).toMatchObject({ cancellationPolicy: tieredPolicyText(96, NOW, false), freeCancellationHours: 96 });
+      expect(merge({ current, supplierPolicyHours: 96 }).next).toMatchObject({ cancellationPolicy: NON_REFUNDABLE_POLICY, freeCancellationHours: 0 });
+    });
   });
 
   it("names changed fields by kind", () => {

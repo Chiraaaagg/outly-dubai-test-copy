@@ -165,4 +165,27 @@ describe("evaluateCancellation: partial refund steps (doc 32)", () => {
     expect(evaluateCancellation(desk, IN_75)).toEqual({ kind: "not_eligible", reason: "not_supported", exceptionAllowed: true });
     expect(evaluateCancellation(desk, IN_75, "staff")).toMatchObject({ kind: "partial", percent: 75, refundMinor: "187500" });
   });
+
+  it("a Desk client's own ask fixes the step for staff: partial steps only, never the full refund", () => {
+    const IN_50 = at("2030-01-13T06:00:00.000Z");
+    const AFTER = at("2030-01-14T12:00:00.000Z");
+    const desk = (clientAskedAt: string, over: Partial<CancellationFacts> = {}) => facts({ policy, rail: "assisted", fulfilmentOrigin: "staff_desk", clientAskedAt, ...over });
+    const cases: Array<[string, Date, unknown]> = [
+      ["2030-01-11T12:00:00.000Z", IN_50, { kind: "partial", percent: 75, untilUtc: "2030-01-12T06:00:00.000Z" }],
+      ["2030-01-11T12:00:00.000Z", AFTER, { kind: "partial", percent: 75 }],
+      ["2030-01-13T00:00:00.000Z", AFTER, { kind: "partial", percent: 50 }],
+      // Asked in the free window, on its last millisecond, or after the last step: what is open now counts.
+      ["2030-01-10T00:00:00.000Z", IN_50, { kind: "partial", percent: 50 }],
+      ["2030-01-11T05:59:59.999Z", IN_50, { kind: "partial", percent: 50 }],
+      ["2030-01-10T00:00:00.000Z", AFTER, { kind: "not_eligible", reason: "past_deadline" }],
+      ["2030-01-14T06:00:00.000Z", AFTER, { kind: "not_eligible", reason: "past_deadline" }],
+    ];
+    for (const [askedAt, now, expected] of cases) expect(evaluateCancellation(desk(askedAt), now, "staff"), `${askedAt} ${now.toISOString()}`).toMatchObject(expected as object);
+    // Still inside the free window: the full refund, as always.
+    expect(evaluateCancellation(desk("2030-01-10T00:00:00.000Z"), at("2030-01-11T00:00:00.000Z"), "staff")).toMatchObject({ kind: "eligible" });
+    // The other guards still look at now, and nobody else gets an older step.
+    expect(evaluateCancellation(desk("2030-01-11T12:00:00.000Z"), at("2030-01-15T06:00:00.000Z"), "staff")).toMatchObject({ reason: "activity_started" });
+    expect(evaluateCancellation(desk("2030-01-11T12:00:00.000Z"), IN_50)).toMatchObject({ kind: "not_eligible", reason: "not_supported" });
+    expect(evaluateCancellation(facts({ policy, clientAskedAt: "2030-01-11T12:00:00.000Z" }), IN_50, "staff")).toMatchObject({ kind: "partial", percent: 50 });
+  });
 });

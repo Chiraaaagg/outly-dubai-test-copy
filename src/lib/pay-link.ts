@@ -19,6 +19,8 @@ export type PayLinkState =
   | "ticket_ready"
   | "not_booked_released"
   | "not_booked_refunded"
+  /** It was booked, then cancelled, and the refund is on its way. It may be a part of the payment. */
+  | "cancelled_refunding"
   | "ended"
   | "replaced"
   | "changed"

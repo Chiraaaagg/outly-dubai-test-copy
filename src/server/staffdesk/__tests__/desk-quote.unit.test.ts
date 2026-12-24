@@ -3,6 +3,7 @@ import type { Activity } from "@/lib/types";
 import type { Permission } from "../../lib/permissions";
 import { QUOTE_TTL_MS, type SupplierQuoteResult } from "../../quotes/contracts";
 import { storedLineJson } from "../../services/quote.service";
+import { tieredPolicyText } from "../../quotes/supplier-line-rules";
 import { assessReadiness, READINESS_RULES_VERSION, type MappingReadiness } from "../../services/readiness.service";
 import type { StaffSupplierQuoteResult } from "../../services/supplier-quote.service";
 import { ADULT, CHILD, fakeMargin, instantDoc, mapping, MAPPING_ID, product, PRODUCT_ID } from "../../services/__tests__/_b2-fakes";
@@ -228,14 +229,30 @@ describe("deskQuoteService.price", () => {
     expect((await tiered(true).svc.price(AGENT, FILE_ID)).termsHash).toBe(check.termsHash);
     expect((await tiered(true, [RULES[0], { moreThanHours: 48, refundPercent: 70 }, RULES[2]]).svc.price(AGENT, FILE_ID)).termsHash).not.toBe(check.termsHash);
 
-    for (const off of [false, "down"] as const) {
-      const w = tiered(off);
-      const plain = await w.svc.price(AGENT, FILE_ID);
-      expect(plain).not.toHaveProperty("refundSteps");
-      expect(plain.termsHash).toBe("a".repeat(64));
-      const [s] = w.saves;
-      expect(s.outcome.ok && s.outcome.priced[0].lines[0]).not.toHaveProperty("refundSteps");
+    const off = tiered(false);
+    const plain = await off.svc.price(AGENT, FILE_ID);
+    expect(plain).not.toHaveProperty("refundSteps");
+    expect(plain.termsHash).toBe("a".repeat(64));
+    const [s] = off.saves;
+    expect(s.outcome.ok && s.outcome.priced[0].lines[0]).not.toHaveProperty("refundSteps");
+  });
+
+  it("an unread switch is \"try again\" for the agent, the manager and the client's link, and nothing is written", async () => {
+    // The page names the steps: read as "off" it would be "not bookable", which closes a link.
+    const rules = [{ moreThanHours: 72, refundPercent: 100 }, { moreThanHours: 48, refundPercent: 75 }];
+    const page = { freeCancellationHours: 72, cancellationPolicy: tieredPolicyText(72, rules, false)! };
+    const mapping = { issuesTicketsAtConfirm: "no" as const, supplierFreeCancellationHours: 72, supplierRefundRules: rules, pickupOffered: false };
+    const supplier = yes({ issuesTicketsAtConfirm: "no", supplierFreeCancellationUntilUtc: "2026-11-02T05:00:00.000Z", supplierRefundRules: rules });
+    for (const doc of [{}, page]) {
+      const w = world({ partial: "down", doc, file: { approvalBaseline: {} }, requestOpen: true, ...(doc === page ? { mapping, supplier } : {}) });
+      expect(await refusal(w.svc.price(AGENT, FILE_ID))).toBe("supplier_unavailable");
+      expect(await refusal(w.svc.refreshForApproval(MANAGER, FILE_ID))).toBe("supplier_unavailable");
+      expect(await refusal(w.svc.priceForLink(actor("desk.commit"), FILE_ID, "AED"))).toBe("supplier_unavailable");
+      expect(w.supplierQuote).not.toHaveBeenCalled();
+      expect(w.saves).toEqual([]);
     }
+    expect(await refusal(world({ partial: true, doc: page, mapping, supplier }).svc.price(AGENT, FILE_ID))).toBeNull();
+    expect(await refusal(world({ partial: false, doc: page, mapping, supplier }).svc.price(AGENT, FILE_ID))).toBe("not_bookable");
   });
 
   it("limits at their edges: the largest sale before any read, the cost limit after it", async () => {

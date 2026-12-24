@@ -301,7 +301,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                         <li key={c.id} className="space-y-2">
                           <p>
                             <State source="cancellation_request" state={c.status} attention={c.attentionRequiredAt} /> · {c.kind} via {c.requestedVia} · {fmtDateTime(c.createdAt)}
-                            {c.reasonCode ? <span className="font-mono text-2xs"> · {c.reasonCode}</span> : null}
+                            {c.reason ? <span className={c.reason === c.reasonCode ? "font-mono text-2xs" : undefined}> · {c.reason}</span> : null}
                           </p>
                           {canResolve && c.kind === "exception" && c.status === "exception_open" && (
                             <CloseExceptionForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} />

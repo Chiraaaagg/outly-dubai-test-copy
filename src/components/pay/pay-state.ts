@@ -19,6 +19,11 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
     title: "We couldn't confirm your booking",
     body: "We've started your full refund. Message us if you still want to book.",
   },
+  // Never "full": a cancellation after the free window gives back a part. The amount is told in the chat.
+  cancelled_refunding: {
+    title: "Your booking is cancelled",
+    body: "We've started your refund. Message us if you have a question.",
+  },
   ended: { title: "This link has ended", body: "Message us for a new one." },
   replaced: { title: "This link was replaced", body: "Use the latest one in our chat." },
   changed: { title: "Something changed since we sent this", body: "We'll send you a new link. Nothing was charged." },

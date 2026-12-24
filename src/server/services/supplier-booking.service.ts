@@ -293,13 +293,24 @@ export type HandCancelDeps = Pick<EngineDeps, "adapter" | "environment" | "accou
 
 /**
  * What that check found. Only `cancelled` changed anything (or it was so
- * already). `unknown`: no answer about this booking; `busy`: the supplier
+ * already). `still_booked`: TravelDesk clearly shows it confirmed;
+ * `not_cancelled`: any other live or ended state; `unknown`: no answer about this booking; `busy`: the supplier
  * account is in use, ask again; `other_account`: the booking belongs to
  * another environment or account than this deployment's; `payment_open`: the
  * order's payment is not finished; `not_open`: no open manual request, or the
  * booking is in some other state.
  */
-export type HandCancelCheck = "cancelled" | "not_cancelled" | "unknown" | "busy" | "other_account" | "payment_open" | "not_open";
+export type HandCancelCheck = "cancelled" | "still_booked" | "not_cancelled" | "unknown" | "busy" | "other_account" | "payment_open" | "not_open";
+
+/**
+ * Payment saga states in which nothing automatic refunds or releases the
+ * order's payment any more, whatever its bookings do: the saga's `step` has no
+ * case for either, no payments tick pass picks them up, and nothing writes the
+ * saga out of `attention`. `fulfilled` can still become `attention` (the
+ * gateway is not configured, or the provider's answer does not match the
+ * payment). A step that read an older state loses on the saga's version.
+ */
+const SAGA_AT_REST = ["fulfilled", "attention"];
 
 type Deps = EngineDeps & { now: () => Date; holder: string; mutationTimeoutMs: number; confirmedInRun?: SupplierBooking[] };
 interface Lease {
@@ -3274,13 +3285,14 @@ export const supplierBookingService = {
    * read (this deployment's environment and account only, no read beside a
    * running mutation, the shared read budget). It moves the booking to
    * `cancelled` only when TravelDesk shows this same booking cancelled, and
-   * changes nothing on any other answer.
+   * changes nothing on any other answer. `still_booked` is the one clear no:
+   * TravelDesk shows it confirmed. `not_cancelled` is every other state.
    *
    * The payment saga refunds an item in full when it finds its booking
    * `cancelled` with no open cancellation request, or while a one-item order
    * still waits for its confirmation. So the move commits only while, all
    * locked in one transaction:
-   *  - the order's saga is `fulfilled`, an end state it never leaves;
+   *  - the order's saga is `fulfilled` or `attention` (`SAGA_AT_REST`);
    *  - the request is still an open manual one waiting on the operator;
    *  - the booking is still `confirmed`.
    * The request stays open, and its own progress step refunds the locked
@@ -3306,7 +3318,7 @@ export const supplierBookingService = {
     if (r?.kind === "failed" && r.reason === READ_BUDGET_REASON) return "busy";
     if (r?.kind !== "found" || r.snapshot.status === "UNKNOWN" || !isSameBooking(b, r.snapshot)) return "unknown";
     const s = r.snapshot;
-    if (s.status !== "CANCELLED") return "not_cancelled";
+    if (s.status !== "CANCELLED") return s.status === "CONFIRMED" && s.externalInProgress !== true && !externalFailedSnapshot(s) ? "still_booked" : "not_cancelled";
 
     return prisma.$transaction(async (tx): Promise<HandCancelCheck> => {
       const [saga] = await tx.$queryRaw<{ state: string }[]>`SELECT state::text AS state FROM payment_sagas WHERE order_id = ${b.orderId}::uuid FOR SHARE`;
@@ -3317,7 +3329,7 @@ export const supplierBookingService = {
       // Another press found it first.
       if (open && current.state === "cancelled") return "cancelled";
       if (open?.status !== "requested" || !readManualLock(open.eligibility) || current.state !== "confirmed") return "not_open";
-      if (saga?.state !== "fulfilled") return "payment_open";
+      if (!saga || !SAGA_AT_REST.includes(saga.state)) return "payment_open";
       const t = now();
       const moved = await transitionWithEvent(
         current,

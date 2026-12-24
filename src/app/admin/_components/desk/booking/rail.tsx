@@ -191,11 +191,11 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
         <>
           <Alert tone={phase === "not_booked_refunded" ? "info" : "warning"} title={status.label.text}>
             <p>{sentence(status.label.next)}</p>
-            {phase !== "not_booked_released" && payment ? (
+            {phase !== "not_booked_released" && payment && payment.refundMinor !== null ? (
               <p className="mt-1.5">
                 Refund:{" "}
                 <b className="tnum">
-                  <PriceText text={fmtMinor(payment.totalMinor, payment.currency)} />
+                  <PriceText text={fmtMinor(payment.refundMinor, payment.currency)} />
                 </b>
               </p>
             ) : null}

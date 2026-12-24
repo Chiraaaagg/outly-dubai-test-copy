@@ -15,7 +15,7 @@ import { partialRefundMinor } from "@/lib/refund-steps";
  * percent is null, and whoever needs an amount must stop and tell staff.
  */
 export interface ManualLock {
-  /** The refund percent fixed when the client asked, 1 to 99; null when the snapshot cannot be trusted. */
+  /** The refund percent fixed for this request, 1 to 99; null when the snapshot cannot be trusted. */
   percent: number | null;
   /** The end of the step it was asked in; null when unreadable. Used for alerts and shown to staff only. */
   stepUntilUtc: string | null;
@@ -24,6 +24,8 @@ export interface ManualLock {
 /** The request's reason codes: made and waiting for our team, and ended because TravelDesk said no. */
 export const MANUAL_CANCEL_REASON = "manual_supplier_cancel";
 export const MANUAL_REFUSED_REASON = "supplier_refused_manual";
+/** The refund was stopped because money already went back at the payment provider, outside Outly. */
+export const REFUND_OUTSIDE_REASON = "refund_made_outside_outly";
 
 /** The snapshot keys of a request made inside a partial refund step. No amounts. */
 export function manualLockSnapshot(percent: number, stepUntilUtc: string) {

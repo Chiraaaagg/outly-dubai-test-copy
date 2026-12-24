@@ -71,8 +71,8 @@ async function stepped(label: string, over: Partial<InstantOrderOptions> = {}): 
   return o;
 }
 
-async function desk(label: string): Promise<InstantOrder> {
-  const o = await stepped(label);
+async function desk(label: string, over: Partial<InstantOrderOptions> = {}): Promise<InstantOrder> {
+  const o = await stepped(label, over);
   await prisma.order.update({ where: { id: o.id }, data: { rail: "assisted" } });
   await prisma.orderItem.update({ where: { id: o.itemId }, data: { fulfilmentOrigin: "staff_desk" } });
   return o;
@@ -130,7 +130,39 @@ function travelDesk(answer: ReadOutcome | (() => Promise<ReadOutcome>), over: Pa
 }
 
 const check = (o: InstantOrder, id: string, overrides: Overrides, actor: Actor = as("ops")) => svc.createCancellationService(overrides).checkManual(actor, { orderId: o.id, requestId: id });
-const refuse = (o: InstantOrder, id: string, actor: Actor = as("ops")) => svc.createCancellationService().refuseManual(actor, { orderId: o.id, requestId: id });
+/** "TravelDesk refused". Without `overrides` TravelDesk clearly shows the booking still confirmed. */
+const refuse = async (o: InstantOrder, id: string, actor: Actor = as("ops"), overrides?: Overrides) =>
+  svc
+    .createCancellationService(overrides ?? travelDesk({ kind: "found", snapshot: await snapshot(o, { status: "CONFIRMED", rawStatus: 2 }) }).overrides)
+    .refuseManual(actor, { orderId: o.id, requestId: id });
+const REFUSED = { ok: true, outcome: "refused", created: true };
+const GOES_AHEAD = { ok: true, outcome: "cancelled", refundMinor: "33750", currency: "AED" };
+
+/** The real payment saga, on a payment provider that shows this order's payment captured. No refund is sent on. */
+async function sagaOn(o: InstantOrder) {
+  const { createPaymentSaga, dbBookingStateReader } = await import("@/server/payments/saga");
+  const providerOrderId = `zz-po-${o.paymentId}`;
+  const p = await prisma.payment.update({ where: { id: o.paymentId }, data: { providerOrderId } });
+  const voided = vi.fn(async () => ({ kind: "failed", definite: true, code: "zz" }));
+  const gateway = {
+    account: () => ({ provider: p.provider, environment: p.environment, accountId: p.providerAccountId }),
+    capabilities: () => ({ authorization: "hold", release: "void", authorizationLifetimeMs: null, partialCapture: false, multipleCapture: false, webhookSignedTimestamp: true, webhookSigned: true }),
+    getPayment: async () => ({
+      kind: "ok",
+      payment: { providerPaymentId: p.gatewayPaymentId, providerOrderId, accountId: p.providerAccountId, status: "captured", currency: p.currency, amountMinor: p.amountMinor, capturedMinor: p.amountMinor, refundedMinor: 0n, method: "card", threeDs: "passed", risk: "normal", authorizedAt: null, authorizationExpiresAt: null },
+    }),
+    void: voided,
+  };
+  const releaseHold = vi.fn();
+  const saga = createPaymentSaga({
+    gateways: { forRail: () => gateway, forProvider: () => gateway } as never,
+    engine: { startAttempt: vi.fn(), confirmIfPaid: vi.fn(), releaseHold, confirmSendBy: vi.fn() } as never,
+    bookings: dbBookingStateReader,
+    refunds: { drive: async () => "requested", driveOpen: async () => 0 } as never,
+    now: () => new Date(),
+  });
+  return { saga, gateway, voided, releaseHold, providerPaymentId: p.gatewayPaymentId! };
+}
 const audits = (entityId: string, action: string) => prisma.auditLog.count({ where: { entityId, action } });
 
 describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", () => {
@@ -260,6 +292,64 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(after.items[0]).toMatchObject({ staffCancellation: null, manualCancellation: { requestId: id, percent: 75, refundMinor: "33750", currency: "AED", stepUntilUtc: UNTIL_75, supplierCancelled: false } });
       expect(JSON.stringify(after.cancellations)).not.toContain("eligibility");
     });
+
+    describe("a Desk client who asked our team keeps the step they asked in", () => {
+      const asksOurTeam = async (o: InstantOrder, now?: Date) => {
+        const r = await svc.createCancellationService(now ? { now: () => now } : {}).request({ orderId: o.id, orderItemId: o.itemId, kind: "exception", via: "customer" });
+        expect(r).toMatchObject({ ok: true, status: "exception_open", created: true });
+        return (r as { requestId: string }).requestId;
+      };
+      const close = (id: string) => prisma.cancellationRequest.update({ where: { id }, data: { status: "exception_closed", reasonCode: "handled_offline", closedAt: new Date(), attentionRequiredAt: null } });
+      const staffAsk = (o: InstantOrder, expectedPercent: number, now = IN_50) =>
+        svc.createCancellationService({ now }).staffRequest(as("ops"), { orderId: o.id, orderItemId: o.itemId, kind: "cancel", expectedPercent });
+      const offer = async (o: InstantOrder, now = IN_50) => (await queue.orderDetail(as("ops"), o.reference, { now: now() }))!.items[0].staffCancellation;
+
+      it("asked at 75%, handled at 50%: the page offers 75% and only 75% is accepted, locked and refunded", async () => {
+        const o = await desk("desk-asked");
+        const exception = await asksOurTeam(o);
+        expect(await staffAsk(o, 75)).toMatchObject({ ok: false, refusal: "client_request_open" });
+        await close(exception);
+        expect(await offer(o)).toEqual({ allowed: true, percent: 75, refundMinor: "33750", currency: "AED", untilUtc: UNTIL_75, fixedByClient: true });
+        expect(await staffAsk(o, 50)).toMatchObject({ ok: false, refusal: "step_passed" });
+        const r = await staffAsk(o, 75);
+        expect(r).toMatchObject({ ok: true, manual: true, refundMinor: "33750" });
+        const id = (r as { requestId: string }).requestId;
+        expect((await row(id)).eligibility).toMatchObject({ lockedPercent: 75, lockedStepUntilUtc: UNTIL_75, clientAskedAt: expect.any(String) });
+        // That step was already over, so once staff clear the first flag it is no deadline to warn about.
+        await prisma.cancellationRequest.update({ where: { id }, data: { attentionRequiredAt: null } });
+        await svc.createCancellationService({ now: IN_50 }).advanceOpen({ max: 500 });
+        expect(await row(id)).toMatchObject({ reasonCode: "manual_supplier_cancel", attentionRequiredAt: null });
+
+        await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides);
+        await svc.createCancellationService({ now: IN_50 }).advanceOpen({ max: 500 });
+        expect(await refunds(o)).toMatchObject([{ amountMinor: P75 }]);
+      });
+
+      it("the latest ask counts, also after the last step ended, but not once the activity started", async () => {
+        const o = await desk("desk-asked-twice");
+        await close(await asksOurTeam(o));
+        await close(await asksOurTeam(o, IN_50()));
+        const after = () => new Date("2030-01-14T12:00:00.000Z");
+        expect(await offer(o, after)).toMatchObject({ allowed: true, percent: 50, fixedByClient: true });
+        expect(await staffAsk(o, 50, () => new Date("2030-01-15T07:00:00.000Z"))).toMatchObject({ ok: false, refusal: "activity_started" });
+        expect(await staffAsk(o, 50, after)).toMatchObject({ ok: true, refundMinor: "22500" });
+      });
+
+      it("asked in the free window: never the full refund again, only the step open now", async () => {
+        const o = await desk("desk-asked-free", { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z" });
+        await close(await asksOurTeam(o));
+        expect(await offer(o)).toMatchObject({ allowed: true, percent: 50, untilUtc: UNTIL_50, fixedByClient: false });
+        expect(await staffAsk(o, 100)).toMatchObject({ ok: false, refusal: "step_passed" });
+        expect(await staffAsk(o, 75)).toMatchObject({ ok: false, refusal: "step_passed" });
+      });
+
+      it("a request staff sent to a manager is not the client asking", async () => {
+        const o = await desk("desk-staff-ask");
+        const r = await svc.createCancellationService().staffRequest(as("ops"), { orderId: o.id, orderItemId: o.itemId, kind: "exception" });
+        await close((r as { requestId: string }).requestId);
+        expect(await offer(o)).toMatchObject({ allowed: true, percent: 50, fixedByClient: false });
+      });
+    });
   });
 
   describe("no API cancel, by any path", () => {
@@ -367,7 +457,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       const before = await row(id);
       const s = await snapshot(o);
       const answers: Array<[string, ReadOutcome | (() => Promise<ReadOutcome>)]> = [
-        ["not_cancelled", { kind: "found", snapshot: { ...s, status: "CONFIRMED", rawStatus: 2 } }],
+        ["still_booked", { kind: "found", snapshot: { ...s, status: "CONFIRMED", rawStatus: 2 } }],
         ["not_cancelled", { kind: "found", snapshot: { ...s, status: "EXPIRED", rawStatus: 8 } }],
         ["unknown", { kind: "found", snapshot: { ...s, status: "UNKNOWN", rawStatus: 99 } }],
         ["unknown", { kind: "not_found" }],
@@ -401,6 +491,47 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       await prisma.paymentSaga.update({ where: { id: o.sagaId }, data: { state: "fulfilled" } });
     });
 
+    it("with the payment stopped for a person it works, and nothing automatic refunds in full or releases afterwards", async () => {
+      const { o, id } = await asked("attention");
+      await prisma.paymentSaga.update({ where: { id: o.sagaId }, data: { state: "attention", attentionRequiredAt: new Date() } });
+      const s = await sagaOn(o);
+      expect(await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides)).toMatchObject({ outcome: "cancelled" });
+
+      // Every way the saga is woken: a booking change, a provider event, and the step the payments tick runs. Before the
+      // refund is opened, after it, and once the request is closed and staff cleared the flag.
+      const wake = async () => {
+        await s.saga.notifier.bookingChanged(o.itemId, "cancelled");
+        await s.saga.handleEvent(s.gateway as never, { type: "payment.captured", providerPaymentId: s.providerPaymentId });
+        expect(await s.saga.advance(o.sagaId)).toBe("attention");
+      };
+      await wake();
+      expect(await refunds(o)).toEqual([]);
+      await svc.createCancellationService().advanceOpen({ max: 500 });
+      await wake();
+      await svc
+        .createCancellationService({
+          driveRefund: async (refundId) => {
+            await prisma.refund.update({ where: { id: refundId }, data: { status: "succeeded" } });
+            return "succeeded";
+          },
+        })
+        .advanceOpen({ max: 500 });
+      expect((await row(id)).status).toBe("refunded");
+      await prisma.paymentSaga.update({ where: { id: o.sagaId }, data: { attentionRequiredAt: null } });
+      await wake();
+      expect(await refunds(o)).toMatchObject([{ amountMinor: P75, reason: "customer_cancellation" }]);
+      expect(await prisma.customerRemedy.count({ where: { orderItemId: o.itemId } })).toBe(1);
+      expect(s.voided).not.toHaveBeenCalled();
+      expect(s.releaseHold).not.toHaveBeenCalled();
+    });
+
+    it("that saga would refund in full from a state that is not at rest (the test above proves something)", async () => {
+      const o = await stepped("attention-control", { sagaState: "confirm_pending" });
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancelled", cancelledAt: new Date() } });
+      await (await sagaOn(o)).saga.advance(o.sagaId);
+      expect(await refunds(o)).toMatchObject([{ amountMinor: PAYABLE }]);
+    });
+
     it("only a manual request of this order, and only with both permissions", async () => {
       const { o, id } = await asked("who");
       const other = await stepped("who-other", { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z" });
@@ -420,10 +551,12 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
   describe("TravelDesk refused", () => {
     it("ends the request, leaves the booking and the money, and a second press changes nothing", async () => {
       const { o, id } = await asked("refused");
-      expect(await refuse(o, id)).toEqual({ ok: true, created: true });
+      const td = travelDesk({ kind: "found", snapshot: await snapshot(o, { status: "CONFIRMED", rawStatus: 2 }) });
+      expect(await refuse(o, id, as("ops"), td.overrides)).toEqual(REFUSED);
       const first = await row(id);
       expect(first).toMatchObject({ status: "refused", reasonCode: "supplier_refused_manual", attentionRequiredAt: null, closedAt: expect.any(Date) });
-      expect(await refuse(o, id)).toEqual({ ok: true, created: false });
+      expect(await refuse(o, id, as("ops"), td.overrides)).toEqual({ ok: true, outcome: "refused", created: false });
+      expect(td.readStatus).toHaveBeenCalledTimes(1);
       expect(await row(id)).toEqual(first);
       expect(await audits(id, "order.cancel_supplier_refused")).toBe(1);
       await svc.createCancellationService().advanceOpen({ max: 500 });
@@ -431,12 +564,46 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(await refunds(o)).toEqual([]);
     });
 
+    it("TravelDesk already shows it cancelled: the booking is marked and the refund goes ahead, as with Check", async () => {
+      const { o, id } = await asked("refused-cancelled");
+      expect(await refuse(o, id, as("ops"), travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides)).toEqual(GOES_AHEAD);
+      expect((await booking(o)).state).toBe("cancelled");
+      expect(await row(id)).toMatchObject({ status: "requested", closedAt: null, attentionRequiredAt: null });
+      expect(await audits(id, "order.cancel_supplier_cancelled")).toBe(1);
+      expect(await audits(id, "order.cancel_supplier_refused")).toBe(0);
+      await svc.createCancellationService().advanceOpen({ max: 500 });
+      expect(await refunds(o)).toMatchObject([{ amountMinor: P75 }]);
+    });
+
+    it("no clear answer changes nothing", async () => {
+      const { o, id } = await asked("refused-unclear");
+      const before = await row(id);
+      const s = await snapshot(o);
+      const answers: Array<[string, ReadOutcome]> = [
+        ["not_cancelled", { kind: "found", snapshot: { ...s, status: "EXPIRED", rawStatus: 8 } }],
+        ["not_cancelled", { kind: "found", snapshot: { ...s, status: "PENDING", rawStatus: 3 } }],
+        ["not_cancelled", { kind: "found", snapshot: { ...s, status: "CONFIRMED", rawStatus: 2, externalInProgress: true } }],
+        ["unknown", { kind: "found", snapshot: { ...s, status: "UNKNOWN", rawStatus: 99 } }],
+        ["unknown", { kind: "found", snapshot: { ...s, status: "CONFIRMED", ref: "1" } }],
+        ["unknown", { kind: "not_found" }],
+        ["unknown", { kind: "failed", reason: "timeout" }],
+      ];
+      for (const [found, answer] of answers) expect(await refuse(o, id, as("ops"), travelDesk(answer).overrides), found).toEqual({ ok: false, reason: "unclear", check: found });
+      expect(await refuse(o, id, as("ops"), { handCancelDeps: () => null })).toEqual({ ok: false, reason: "unclear", check: "not_configured" });
+      await prisma.paymentSaga.update({ where: { id: o.sagaId }, data: { state: "confirm_pending" } });
+      expect(await refuse(o, id, as("ops"), travelDesk({ kind: "found", snapshot: s }).overrides)).toEqual({ ok: false, reason: "unclear", check: "payment_open" });
+      await prisma.paymentSaga.update({ where: { id: o.sagaId }, data: { state: "fulfilled" } });
+      expect(await row(id)).toEqual(before);
+      expect((await booking(o)).state).toBe("confirmed");
+      expect(await audits(id, "order.cancel_supplier_refused")).toBe(0);
+    });
+
     it("not once the booking is cancelled: the refund goes ahead", async () => {
       const { o, id } = await asked("refused-late");
       await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides);
-      expect(await refuse(o, id)).toEqual({ ok: false, reason: "already_cancelled" });
+      expect(await refuse(o, id)).toEqual(GOES_AHEAD);
       await svc.createCancellationService().advanceOpen({ max: 500 });
-      expect(await refuse(o, id)).toEqual({ ok: false, reason: "already_cancelled" });
+      expect(await refuse(o, id)).toEqual(GOES_AHEAD);
       expect(await refunds(o)).toMatchObject([{ amountMinor: P75 }]);
     });
 
@@ -444,11 +611,23 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       const { o, id } = await asked("race-read");
       const s = await snapshot(o);
       const td = travelDesk(async () => {
-        expect(await refuse(o, id)).toEqual({ ok: true, created: true });
+        expect(await refuse(o, id)).toEqual(REFUSED);
         return { kind: "found", snapshot: s };
       });
       expect(await check(o, id, td.overrides)).toMatchObject({ outcome: "not_open" });
       expect((await booking(o)).state).toBe("confirmed");
+    });
+
+    it("a check that marks it cancelled while the refusal is reading wins: the request stays open for its refund", async () => {
+      const { o, id } = await asked("race-refusal-read");
+      const s = await snapshot(o);
+      const td = travelDesk(async () => {
+        expect(await check(o, id, travelDesk({ kind: "found", snapshot: s }).overrides)).toMatchObject({ outcome: "cancelled" });
+        return { kind: "found", snapshot: { ...s, status: "CONFIRMED", rawStatus: 2 } };
+      });
+      expect(await refuse(o, id, as("ops"), td.overrides)).toEqual(GOES_AHEAD);
+      expect((await booking(o)).state).toBe("cancelled");
+      expect((await row(id)).status).toBe("requested");
     });
 
     it("pressed at the same time, exactly one of the two wins", async () => {
@@ -457,7 +636,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         const td = travelDesk({ kind: "found", snapshot: await snapshot(o) });
         const [checked, refused] = await Promise.all([check(o, id, td.overrides), refuse(o, id)]);
         const cancelled = checked.ok && checked.outcome === "cancelled";
-        expect(cancelled).toBe(!refused.ok);
+        expect(refused).toEqual(cancelled ? GOES_AHEAD : REFUSED);
         expect((await booking(o)).state).toBe(cancelled ? "cancelled" : "confirmed");
         expect((await row(id)).status).toBe(cancelled ? "requested" : "refused");
       }
@@ -474,7 +653,29 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         await svc.createCancellationService().advanceOpen({ max: 500 });
         expect(await row(id)).toMatchObject({ status: "refund_failed", reasonCode: "refund_lock_unreadable", refundId: null, attentionRequiredAt: expect.any(Date) });
         expect(await refunds(o)).toEqual([]);
-        expect(await svc.refundSettledElsewhere(prisma, id)).toBe(false);
+        // Nobody knows the percent, so it can be closed only once the whole item is back.
+        for (const [refundedMinor, settled] of [[0n, false], [P75, false], [PAYABLE - 1n, false], [PAYABLE, true]] as const) {
+          await prisma.payment.update({ where: { id: o.paymentId }, data: { refundedMinor } });
+          expect(await svc.refundSettledElsewhere(prisma, id), String(refundedMinor)).toBe(settled);
+        }
+      }
+    });
+
+    it("a refund already made at the provider: no second one is opened, staff are told, and it can be closed once the locked amount is back", async () => {
+      // At 50% the payment still has room for the locked amount after any of these, so the cap would not stop it.
+      const half = PAYABLE / 2n;
+      for (const [i, [outside, settled]] of ([[1n, false], [half, true], [half + 100n, true], [PAYABLE, true]] as const).entries()) {
+        const o = await stepped(`outside-${i}`);
+        const r = await cancel(o, 50, { now: IN_50 });
+        const id = (r as { requestId: string }).requestId;
+        await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides);
+        await prisma.payment.update({ where: { id: o.paymentId }, data: { refundedMinor: outside } });
+        for (let n = 0; n < 2; n++) await svc.createCancellationService({ now: IN_50 }).advanceOpen({ max: 500 });
+        expect(await row(id), String(outside)).toMatchObject({ status: "refund_failed", reasonCode: "refund_made_outside_outly", refundId: null, closedAt: null, attentionRequiredAt: expect.any(Date) });
+        expect(await refunds(o)).toEqual([]);
+        expect(await svc.refundSettledElsewhere(prisma, id), String(outside)).toBe(settled);
+        const shown = (await queue.orderDetail(as("ops"), o.reference))!.cancellations[0];
+        expect(shown.reason).toBe("Money was already refunded at the payment provider");
       }
     });
 
@@ -500,6 +701,16 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(await row(id)).toMatchObject({ reasonCode: "manual_supplier_cancel", attentionRequiredAt: null });
       await tick(new Date(Date.parse(UNTIL_75) - svc.CANCEL_DEADLINE_MARGIN_MS + 60_000));
       expect(await row(id)).toMatchObject({ reasonCode: "cancel_near_deadline", attentionRequiredAt: expect.any(Date) });
+      // Cleared again: quiet until the activity itself is close, which is an alert of its own.
+      await prisma.cancellationRequest.update({ where: { id }, data: { attentionRequiredAt: null } });
+      await tick(IN_50());
+      expect(await row(id)).toMatchObject({ reasonCode: "cancel_near_deadline", attentionRequiredAt: null });
+      const nearStart = new Date(Date.parse(STEPS.startUtc) - svc.CANCEL_DEADLINE_MARGIN_MS + 60_000);
+      await tick(nearStart);
+      expect(await row(id)).toMatchObject({ reasonCode: "cancel_near_start", attentionRequiredAt: expect.any(Date) });
+      await prisma.cancellationRequest.update({ where: { id }, data: { attentionRequiredAt: null } });
+      await tick(nearStart);
+      expect(await row(id)).toMatchObject({ reasonCode: "cancel_near_start", attentionRequiredAt: null });
     });
   });
 });

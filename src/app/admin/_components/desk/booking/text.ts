@@ -1,5 +1,6 @@
 import type { ActionResult } from "@/app/admin/_actions/result";
 import type { DeskCheck, DeskChangedField, DeskDraft, DeskFileView, DeskLineDraft, DeskOfferDetail, DeskPhase } from "@/server/staffdesk/contracts";
+import { refundStepsPhrase } from "@/lib/refund-steps";
 import { fmtDayTime } from "../format";
 
 /** Words and small lookups of the booking screen. Pure. Money, limits and states come from the server as they are. */
@@ -9,8 +10,8 @@ export function termsOf(check: Pick<DeskCheck, "freeCancellationUntil" | "nonRef
   const free = check.freeCancellationUntil;
   const steps = check.refundSteps?.steps ?? [];
   if (!check.nonRefundableAfterConfirm && steps.length) {
-    const until = steps.map((s, i) => `${s.percent}%${free || i ? "" : " back"} until ${fmtDayTime(s.untilUtc)}`).join(", ");
-    return { text: `${free ? `Free until ${fmtDayTime(free)}. Then ` : ""}${until}. No refund after.`, strict: false };
+    // The same words as the payment page: a percent without "back" could read as a charge.
+    return { text: `${free ? `Free until ${fmtDayTime(free)}. Then ` : ""}${refundStepsPhrase(steps, fmtDayTime)}. No refund after.`, strict: false };
   }
   if (check.nonRefundableAfterConfirm || !free) return { text: "Cannot be cancelled after issue", strict: true };
   return { text: `Free cancellation until ${fmtDayTime(free)}`, strict: false };

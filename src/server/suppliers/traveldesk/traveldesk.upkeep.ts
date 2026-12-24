@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import type { RefundRule } from "@/lib/refund-steps";
 import type { Activity } from "@/lib/types";
+import { tieredPolicyText } from "../../quotes/supplier-line-rules";
 import { activityInputSchema, type ActivityInput } from "../../schemas/activity.schema";
 import { EDITORIAL_FIELDS, NON_REFUNDABLE_POLICY, personLocksBetween, QUOTE_ONLY_LOCK, variantNameLock, variantPriceLock } from "./traveldesk.listing-build";
 import { stepOfClassKey } from "./traveldesk.listing-plan";
@@ -169,6 +171,8 @@ export interface MergeInput {
   soldOut: ReadonlySet<string>;
   /** The tour's free-cancellation window now (hours; 0 none; null unknown). */
   supplierPolicyHours: number | null;
+  /** The tour's refund rules now, only while partial steps may be promised (doc 32); null or absent otherwise. */
+  supplierRefundRules?: readonly RefundRule[] | null;
   priceMode: PriceMode;
   /** Newly copied photos, when the supplier's photo list changed. */
   images: string[] | null;
@@ -244,8 +248,29 @@ export function priceMoveBps(current: ActivityInput, draft: ActivityInput, kept:
   return worst;
 }
 
-/** A policy text stating hours, rewritten to new hours; non-refundable when the supplier has none or the text names no hours. */
-export function policyFor(text: string, hours: number, supplierHours: number | null): { text: string; hours: number } | null {
+/** The sentence `tieredPolicyText` makes: its free window in hours, and where its hours count from. */
+const TIERED_POLICY = /^Free cancellation up to (\d+) hours? before (the start|00:00 Dubai time on the day)(?:, \d+% back up to (?:\d+ hours? before|the start|00:00 Dubai time on the day))+\. No refund after that\.$/;
+
+/**
+ * Doc 32: a page text that is our own sentence with partial steps, made again from the
+ * supplier's rules now. null: not such a sentence, or nothing changed. Without steps to
+ * name, the plain sentence is left. Readiness still checks the text against every option.
+ */
+function tieredPolicyFor(text: string, hours: number, supplierHours: number, rules: readonly RefundRule[]): { text: string; hours: number } | null {
+  const own = TIERED_POLICY.exec(text);
+  if (!own || Number(own[1]) !== hours || supplierHours <= 0) return null;
+  const point = own[2] ?? "";
+  const next = tieredPolicyText(supplierHours, rules, point !== "the start") ?? `Free cancellation up to ${supplierHours} ${supplierHours === 1 ? "hour" : "hours"} before ${point}`;
+  return next === text ? null : { text: next, hours: supplierHours };
+}
+
+/**
+ * A policy text stating hours, rewritten to new hours; non-refundable when the supplier has none or the text names no hours.
+ * `rules`: the supplier's refund rules while partial steps may be promised, else null; a tiered text is then rewritten whole.
+ */
+export function policyFor(text: string, hours: number, supplierHours: number | null, rules: readonly RefundRule[] | null = null): { text: string; hours: number } | null {
+  const tiered = supplierHours === null || !rules ? null : tieredPolicyFor(text, hours, supplierHours, rules);
+  if (tiered) return tiered;
   if (hours <= 0 || supplierHours === null || supplierHours === hours) return null;
   if (supplierHours <= 0) return { text: NON_REFUNDABLE_POLICY, hours: 0 };
   // Review 108 N3-11: every stated "N hours" must be the old window and is rewritten; anything else is not ours to guess.
@@ -382,7 +407,7 @@ export function mergeDocument(m: MergeInput): MergeResult {
     return out;
   });
 
-  const policy = policyFor(m.current.cancellationPolicy, m.current.freeCancellationHours, m.supplierPolicyHours);
+  const policy = policyFor(m.current.cancellationPolicy, m.current.freeCancellationHours, m.supplierPolicyHours, m.supplierRefundRules);
   if (policy) {
     next.cancellationPolicy = policy.text;
     next.freeCancellationHours = policy.hours;

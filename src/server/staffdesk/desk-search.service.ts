@@ -50,7 +50,7 @@ export type DeskOfferVerdict =
   | { ok: true; activity: Activity; variant: Variant; units: UnitDefinition[]; mapping: ApprovedMapping }
   | { ok: false; reason: string; variant: Variant | null; mapping: MappingReadiness | null };
 
-type Assessed = Pick<ReadinessAssessment, "activity" | "mappings" | "reasons">;
+type Assessed = Pick<ReadinessAssessment, "activity" | "mappings" | "reasons" | "partialSteps">;
 
 /**
  * Whether the Desk may book one option of a product, and if not, why, in words for staff.
@@ -83,7 +83,7 @@ export function deskOfferVerdict(assessed: Assessed, variantId: string): DeskOff
   if (activity.addOns.length > 0) return no("Has extras the Desk cannot book.");
   if (!pickupAgrees(activity.pickupIncluded, mapping.pickupOffered ?? null)) return no("The pickup details do not match the supplier's.");
   const hours = activity.freeCancellationHours;
-  const termsAgree = policyTextAgrees(activity.cancellationPolicy, hours) || tieredTextAgrees(activity.cancellationPolicy, hours, mapping);
+  const termsAgree = policyTextAgrees(activity.cancellationPolicy, hours) || tieredTextAgrees(activity.cancellationPolicy, hours, mapping, assessed.partialSteps);
   if (!policyWithinSupplier(hours, mapping) || !termsAgree || (mapping.openDatedSellable === true && hours !== 0)) {
     return no("The cancellation terms need a review first.");
   }

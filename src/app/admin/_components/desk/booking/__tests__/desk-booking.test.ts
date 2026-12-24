@@ -189,7 +189,7 @@ describe("payment", () => {
 
   it("the words read to the client end once, with and without partial refund steps", () => {
     const refundSteps = { v: 1 as const, basis: "slot_start" as const, startUtc: "2026-12-28T10:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2026-12-26T10:00:00.000Z" }] };
-    expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).toContain("75% until Sat 26 Dec, 14:00. No refund after.");
+    expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).toContain("75% back until Sat 26 Dec, 14:00. No refund after.");
     expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).not.toContain("after..");
     expect(text(viewOf("awaiting", { check: check() }))).toContain("Free cancellation until Thu 24 Dec, 14:00.");
   });
@@ -269,11 +269,21 @@ describe("after payment", () => {
 
   it("not booked: never reads as booked, and says what happened to the money", () => {
     expect(text(viewOf("not_booked_released"))).toContain("Your card wasn't charged; the hold will drop off.");
-    const refunding = text(viewOf("not_booked_refunding"));
+    const refunding = text(viewOf("not_booked_refunding", { payment: qrPayment({ url: null, refundMinor: 62_500 }) }));
     expect(refunding).toMatch(/Refund: AED 625\.00/);
     expect(refunding).not.toContain("Check price again");
     expect(text(viewOf("not_booked_refunding", { label: { text: "Cancelled, refund started" } }))).not.toContain("We couldn't confirm it");
     expect(text(viewOf("not_booked_refunded"))).toContain("Not booked, refunded");
+  });
+
+  it("the refund is the money going back, never the payment, and no number when it is not known", () => {
+    for (const payment of [qrPayment({ url: null, refundMinor: 46_875 }), linkPayment({ url: null, refundMinor: 46_875 })]) {
+      const partial = text(viewOf("not_booked_refunding", { payment, label: { text: "Cancelled, refund started" } }));
+      expect(partial).toMatch(/Refund: AED 468\.75/);
+      expect(partial).not.toMatch(/Refund: AED 625/);
+    }
+    expect(text(viewOf("not_booked_refunding"))).not.toContain("Refund:");
+    expect(text(viewOf("not_booked_refunded"))).not.toContain("Refund:");
   });
 
   it("attention stops everything", () => {

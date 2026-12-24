@@ -104,7 +104,7 @@ export interface DeskQuoteDeps {
   margin: Pick<MarginService, "currentPolicy" | "evaluate">;
   /** The current rupees per dirham, or null when there is no usable rate. */
   inrPerAed(now: Date): Promise<string | null>;
-  /** Whether a new price may promise partial refund steps (doc 32), read fresh. A failed read counts as off. */
+  /** Whether a new price may promise partial refund steps (doc 32), read fresh. A failed read refuses the check for now. */
   partialRefundSteps(): Promise<boolean>;
   store: DeskQuoteStore;
   now(): Date;
@@ -170,9 +170,10 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
   }
 
   /** Everything our own data can decide about one line. Makes no supplier call. */
-  async function localLine(line: DeskLineDraft, now: Date): Promise<LocalLine> {
+  async function localLine(line: DeskLineDraft, partialSteps: boolean, now: Date): Promise<LocalLine> {
     const assessed = await deps.readiness.assess(line.productId);
-    const verdict = deskOfferVerdict(assessed, line.variantId);
+    // One reading of the switch for the page's text and for the steps of this price.
+    const verdict = deskOfferVerdict({ ...assessed, partialSteps }, line.variantId);
     if (!verdict.ok) throw refuse("not_bookable", verdict.reason);
     const { activity, variant, units, mapping } = verdict;
     if (mapping.mappingId !== line.mappingId) throw refuse("not_bookable", "The supplier offer behind this activity changed. Choose the activity again.");
@@ -251,13 +252,17 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
     return result;
   }
 
-  /** The switch for partial refund steps. A failed read promises less; it never fails the price check. */
+  /**
+   * The switch for partial refund steps. An unread setting says nothing about the booking, so the
+   * check ends in "try again": a price without the steps would close a client's link and undo an
+   * approval that were given with them.
+   */
   async function partialStepsOn(): Promise<boolean> {
     try {
       return await deps.partialRefundSteps();
     } catch (error) {
       log.warn("desk_quote.partial_steps_unreadable", { error });
-      return false;
+      throw refuse("supplier_unavailable", "We could not read the refund setting. Try again in a minute.");
     }
   }
 
@@ -372,8 +377,9 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
     const startedAt = deps.now();
     if (draft.lines.length === 0) throw refuse("draft_incomplete", "Choose an activity.");
     if (draft.lines.length > limits.maxItemsPerOrder) throw refuse("over_desk_limit", "Too many activities for one payment. Use the manual form.");
+    const partialSteps = await partialStepsOn();
     const locals: LocalLine[] = [];
-    for (const line of draft.lines) locals.push(await localLine(line, startedAt));
+    for (const line of draft.lines) locals.push(await localLine(line, partialSteps, startedAt));
     if (repeatsInstantLine(locals.map((l) => ({ productId: l.draft.productId, variantId: l.draft.variantId, serviceDate: l.serviceDate, slotRef: l.slotRef })))) {
       throw refuse("draft_incomplete", "The same activity is in the booking twice.");
     }
@@ -393,7 +399,6 @@ export function createDeskQuoteService(deps: DeskQuoteDeps): DeskQuoteService {
 
     const totals = await each(currencies, (c) => totalIn(c, locals, limits, link, startedAt));
     const policy = await currentPolicy();
-    const partialSteps = await partialStepsOn();
 
     // Only now, with every local rule passed, the supplier is asked: once per line, whatever the number of currencies.
     const answers: SupplierYes[] = [];

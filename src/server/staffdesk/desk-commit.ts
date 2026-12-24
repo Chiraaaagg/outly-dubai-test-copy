@@ -3,7 +3,7 @@ import { Prisma, type DeskFile, type DeskPayLink, type DeskSaleApproval } from "
 import { z } from "zod";
 import { supplierGuestName } from "@/lib/guest-name";
 import { PAY_PATH } from "@/lib/pay-link";
-import type { RefundSteps } from "@/lib/refund-steps";
+import { refundStepsPhrase, type RefundSteps } from "@/lib/refund-steps";
 import type { Currency, PaxCount } from "@/lib/types";
 import { dubaiDayStartUtc, dubaiToday } from "@/lib/utils";
 import { requirePermission, SYSTEM_ACTOR, type Actor } from "../lib/actor";
@@ -242,7 +242,6 @@ export function deskTermsOf(quote: Pick<DeskQuoteFacts, "currency" | "totalMinor
 type Side = Partial<DeskLineTerms> | undefined;
 const money = (t: Partial<DeskTerms> | null) => (typeof t?.totalMinor === "number" && t.currency ? plainMoney(t.totalMinor, t.currency) : "Not known");
 const guests = (l: Side) => Object.values(l?.party ?? {}).reduce((s, n) => s + n, 0);
-const instant = (iso: string | null | undefined) => (iso ? Date.parse(iso) : null);
 
 /** The steps as the client was told them: percent and deadline. "" for none, so terms stored before doc 32 compare as before. */
 const stepsKey = (r: RefundSteps | null | undefined) => (r?.steps ?? []).map((s) => `${s.percent}@${Date.parse(s.untilUtc)}`).join("|");
@@ -253,14 +252,27 @@ export function commonRefundSteps(lines: readonly (RefundSteps | null | undefine
   return lines.every((l) => stepsKey(l) === stepsKey(first)) ? first : null;
 }
 
-/** "Free until X, then 75% until Y, 50% until Z", as far as the line offers each. */
+/** What comes back and until when, the full refund first. None when the line cannot be cancelled. */
+function refundTiers(l: Side): { percent: number; until: number }[] {
+  if (!l || l.nonRefundableAfterConfirm) return [];
+  const free = l.freeCancellationUntil ? [{ percent: 100, until: Date.parse(l.freeCancellationUntil) }] : [];
+  return [...free, ...(l.refundSteps?.steps ?? []).map((s) => ({ percent: s.percent, until: Date.parse(s.untilUtc) }))];
+}
+
+/**
+ * Whether `b` gives back at least as much as `a` at every moment. Better terms are not a
+ * change (doc 32): they are the ones the order stores. A tier that ended is not covered.
+ */
+const refundsNoWorse = (a: Side, b: Side) => refundTiers(a).every((told) => refundTiers(b).some((now) => now.percent >= told.percent && now.until >= told.until));
+
+/** "Free until X, then 75% back until Y, then 50% back until Z", as far as the line offers each: the words of the payment page. */
 function refundWords(l: Side): string {
   const free = l?.freeCancellationUntil ? `Free until ${dubaiDayTime(l.freeCancellationUntil)}` : "";
-  const steps = (l?.refundSteps?.steps ?? []).map((s) => `${s.percent}% until ${dubaiDayTime(s.untilUtc)}`).join(", ");
+  const steps = refundStepsPhrase(l?.refundSteps?.steps ?? [], dubaiDayTime);
   return [free, steps].filter(Boolean).join(", then ") || "No refund after booking";
 }
 
-/** The compared fields of one line: whether they are the same, and the words for each side. */
+/** The compared fields of one line: whether `b` still holds what `a` says, and the words for each side. */
 const LINE_FIELDS: { field: Exclude<DeskChangedField["field"], "total">; same(a: Side, b: Side): boolean; show(l: Side, other: Side): string }[] = [
   {
     // A quote exists only when its party fits, so the number of free seats is never a change. Sold out is a refusal, not a quote.
@@ -276,7 +288,8 @@ const LINE_FIELDS: { field: Exclude<DeskChangedField["field"], "total">; same(a:
   { field: "terms", same: (a, b) => a?.termsHash === b?.termsHash, show: () => "" },
   {
     field: "cancellation",
-    same: (a, b) => instant(a?.freeCancellationUntil) === instant(b?.freeCancellationUntil) && a?.nonRefundableAfterConfirm === b?.nonRefundableAfterConfirm && stepsKey(a?.refundSteps) === stepsKey(b?.refundSteps),
+    // The one field with a direction: `a` is what the client was told or a manager approved, `b` the new check.
+    same: refundsNoWorse,
     show: refundWords,
   },
   {
@@ -287,9 +300,10 @@ const LINE_FIELDS: { field: Exclude<DeskChangedField["field"], "total">; same(a:
 ];
 
 /**
- * What changed from `a` to `b`, in words for staff; empty when nothing did. The one
- * comparison of the Desk. `a` may be a stored snapshot that holds more, such as a link's
- * summary (ignored), or less: missing lines or a missing total count as changed.
+ * What changed from `a` to `b`, in words for staff; empty when nothing did. `a` is the older
+ * side: better refund terms in `b` are not a change, worse ones are. The one comparison of
+ * the Desk. `a` may be a stored snapshot that holds more, such as a link's summary (ignored),
+ * or less: missing lines or a missing total count as changed.
  */
 export function diffDeskTerms(a: DeskTerms, b: DeskTerms): DeskChangedField[] {
   const before = (a ?? null) as Partial<DeskTerms> | null;
@@ -1247,6 +1261,8 @@ export const deskCommit: DeskCommit = createDeskCommit({
   async bookable(line) {
     const assessed = await readinessService.assess(line.productId, line.supplierEnvironment ? { environment: line.supplierEnvironment } : undefined);
     const verdict = deskOfferVerdict(assessed, line.variantId);
+    // An unread setting says nothing about the offer. "Not bookable" would close a client's link for it.
+    if (!verdict.ok && assessed.partialSteps === null) throw deskRefusal("supplier_unavailable");
     // The same offer on the same reviewed terms as the quote, or the price was for something else.
     return verdict.ok && verdict.mapping.mappingId === line.mappingId && verdict.mapping.approvedOfferHash === line.approvedOfferHash;
   },

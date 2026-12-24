@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Activity } from "@/lib/types";
 import type { Permission } from "../../lib/permissions";
+import { tieredPolicyText } from "../../quotes/supplier-line-rules";
 import type { ReadinessReason } from "../../quotes/contracts";
 import { assessReadiness, READINESS_RULES_VERSION, type MappingReadiness, type ReadinessProduct } from "../../services/readiness.service";
 import { ADULT, CHILD, fakeMargin, instantDoc, mapping, MAPPING_ID, product, PRODUCT_ID } from "../../services/__tests__/_b2-fakes";
@@ -15,13 +16,14 @@ const actor = (...permissions: Permission[]): DeskActor => ({ type: "agent", id:
 const AGENT = actor("desk.use");
 const REF = { productId: PRODUCT_ID, variantId: "shared" };
 
-function world(opts: { doc?: Partial<Activity>; mapping?: Partial<MappingReadiness>; mappings?: MappingReadiness[]; product?: Partial<ReadinessProduct>; releaseEnabled?: boolean; deps?: Partial<DeskSearchDeps> } = {}) {
+function world(opts: { doc?: Partial<Activity>; mapping?: Partial<MappingReadiness>; mappings?: MappingReadiness[]; product?: Partial<ReadinessProduct>; releaseEnabled?: boolean; partialSteps?: boolean | null; deps?: Partial<DeskSearchDeps> } = {}) {
   const assess = vi.fn(async (productId: string) => {
     const a = await assessReadiness({
       product: product(opts.product, instantDoc(opts.doc)),
       mappings: opts.mappings ?? [mapping(opts.mapping)],
       releaseEnabled: opts.releaseEnabled ?? true,
       margin: fakeMargin(),
+      partialSteps: opts.partialSteps,
     });
     return { ...a, result: { productId, requested: a.requested, effective: a.effective, reasons: a.reasons, readinessVersion: READINESS_RULES_VERSION, evaluatedAt: NOW.toISOString() } };
   });
@@ -82,9 +84,18 @@ describe("deskOfferVerdict", () => {
     }
   });
 
+  it("a page text with partial steps can be booked only while the switch is on (doc 32)", async () => {
+    const rules = [{ moreThanHours: 72, refundPercent: 100 }, { moreThanHours: 48, refundPercent: 75 }];
+    const page = { doc: { freeCancellationHours: 72, cancellationPolicy: tieredPolicyText(72, rules, false)! }, mapping: { issuesTicketsAtConfirm: "no" as const, supplierFreeCancellationHours: 72, supplierRefundRules: rules, pickupOffered: false } };
+    expect((await verdict({ ...page, partialSteps: true })).ok).toBe(true);
+    for (const partialSteps of [false, null, undefined]) {
+      expect(await verdict({ ...page, partialSteps })).toMatchObject({ ok: false, reason: "The cancellation terms need a review first." });
+    }
+  });
+
   it("an unpublished product is refused by its reason even when its content parses", () => {
     const reasons: ReadinessReason[] = ["not_published"];
-    expect(deskOfferVerdict({ activity: instantDoc(), mappings: [mapping()], reasons }, "shared").ok).toBe(false);
+    expect(deskOfferVerdict({ activity: instantDoc(), mappings: [mapping()], reasons, partialSteps: false }, "shared").ok).toBe(false);
   });
 });
 

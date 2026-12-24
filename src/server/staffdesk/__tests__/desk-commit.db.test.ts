@@ -495,12 +495,23 @@ describe.skipIf(!dbEnabled)("Desk commit", () => {
       ["a lower price", { total: 259_900 }],
       ["another start", { line: { slotRef: "zz-slot@15:30" } }],
       ["other supplier terms", { line: { approvedOfferHash: "zz-other" } }],
-      ["another cancellation", { line: { freeCancellationUntilUtc: "2030-01-14T11:00:00.000Z", nonRefundableAfterConfirm: false } }],
+      ["a shorter free cancellation", { line: { freeCancellationUntilUtc: "2030-01-13T11:00:00.000Z", nonRefundableAfterConfirm: false } }],
+      ["no cancellation any more", { line: { freeCancellationUntilUtc: null, nonRefundableAfterConfirm: true } }],
     ] as [string, QuoteOptions][])("ends with %s", async (_name, change) => {
       const w = deskWorld();
       const fileId = await newFile();
+      const line = { freeCancellationUntilUtc: "2030-01-14T11:00:00.000Z", nonRefundableAfterConfirm: false };
+      await approve(fileId, await quote(w, fileId, agent, { total: 260_000, line }));
+      await refused(take(w, fileId, await quote(w, fileId, agent, { total: 260_000, ...change, line: { ...line, ...change.line } })), "approval_changed", fileId);
+    });
+
+    it("holds for better refund terms, and the order stores the better ones (doc 32)", async () => {
+      const w = deskWorld();
+      const fileId = await newFile();
       await approve(fileId, await quote(w, fileId, agent, { total: 260_000 }));
-      await refused(take(w, fileId, await quote(w, fileId, agent, { total: 260_000, ...change })), "approval_changed", fileId);
+      const line = { freeCancellationUntilUtc: "2030-01-14T11:00:00.000Z", nonRefundableAfterConfirm: false };
+      const { orderId } = await take(w, fileId, await quote(w, fileId, agent, { total: 260_000, line }));
+      expect((await prisma.orderItem.findFirstOrThrow({ where: { orderId } })).cancellationPolicySnapshot).toEqual(line);
     });
 
     it("a new total under the limit sells directly", async () => {

@@ -337,6 +337,27 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       expect(await auditActions(fileId)).toContain("desk.link_changed");
     });
 
+    it("better refund terms take the payment and the page shows the order's own; worse ones close the link (doc 32)", async () => {
+      const until = "2030-01-12T11:00:00.000Z";
+      const refundSteps: RefundSteps = { v: 1, basis: "slot_start", startUtc: "2030-01-15T11:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2030-01-13T11:00:00.000Z" }] };
+      const plain = { freeCancellationUntilUtc: until };
+      const tiered = { ...plain, refundSteps };
+
+      const fileId = await newFile();
+      const link = await sent(fileId, agent, plain);
+      h.priceForLink.mockImplementationOnce((_i: unknown, id: string) => priced(id, tiered));
+      expect(await press(link.token)).toEqual({ ok: true, redirectUrl: PAGE });
+      expect((await row(link.linkId)).closedAt).toBeNull();
+      const { quoteId } = h.commit.mock.calls[0][0] as { quoteId: string };
+      await linkOrder(run, { staff: agent, product, fileId, linkId: link.linkId, quoteId });
+      expect(await links.view(link.token)).toMatchObject({ state: "paying", summary: { strict: false, cancellation: freeCancellationCopy(until, refundSteps) } });
+
+      const other = await sent(await newFile(), agent, tiered);
+      h.priceForLink.mockImplementationOnce((_i: unknown, id: string) => priced(id, plain));
+      expect(await press(other.token)).toMatchObject({ ok: false, view: { state: "changed" } });
+      expect((await row(other.linkId)).changedTo).toMatchObject({ changes: [{ field: "cancellation" }] });
+    });
+
     it("no seats closes the link without a total", async () => {
       const link = await sent(await newFile());
       h.priceForLink.mockRejectedValueOnce(deskRefusal("no_seats"));
@@ -443,7 +464,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
         ({
           status,
           paymentSaga: { state, payment: { gatewayPaymentId: "zz", authorizedAt: new Date(), capturedMinor: 0n, refundedMinor: 0n, refunds: [], ...over } },
-          items: [{ supplierBookings: booking ? [{ state: booking }] : [] }],
+          items: [{ supplierBookings: booking ? [{ state: booking, confirmedAt: booking === "cancelled" ? new Date() : null }] : [] }],
         }) as unknown as Parameters<typeof paidStateOf>[0];
       expect(paidStateOf(order("authorized", null), false)).toBe("paid");
       expect(paidStateOf(order("confirm_pending", "outcome_unknown", { capturedMinor: 1n }), false)).toBe("paid");
@@ -453,7 +474,7 @@ describe.skipIf(!dbEnabled)("payment link", () => {
       expect(paidStateOf(order("release_pending", "rejected"), false)).toBe("not_booked_released");
       expect(paidStateOf(order("release_pending", "rejected", { capturedMinor: 1n }), false)).toBe("not_booked_refunded");
       expect(paidStateOf(order("refunded", "rejected", { capturedMinor: 1n }), false)).toBe("not_booked_refunded");
-      expect(paidStateOf(order("fulfilled", "cancelled", { capturedMinor: 1n, refundedMinor: 1n }), false)).toBe("not_booked_refunded");
+      expect(paidStateOf(order("fulfilled", "cancelled", { capturedMinor: 1n, refundedMinor: 1n }), false)).toBe("cancelled_refunding");
     });
   });
 

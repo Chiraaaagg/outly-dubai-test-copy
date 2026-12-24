@@ -294,7 +294,8 @@ type StaffCancellation = OrderOpsDetail["items"][number]["staffCancellation"];
  *
  * Inside a refund step (doc 32) the refund is less than the full amount and
  * TravelDesk operations cancel it by hand. The form sends the percent it
- * shows, and the service refuses when another one is due by then.
+ * shows, and the service refuses when another one is due by then. A client
+ * who asked our team in an earlier step keeps that step's percent.
  */
 export function StaffCancelForm({ orderId, orderItemId, reference, booking, offer }: { orderId: string; orderItemId: string; reference: string; booking: string; offer: StaffCancellation }) {
   const [result, action, pending] = useActionState<CancelDeskBookingResult | null, FormData>((prev, fd) => reach(() => cancelDeskBookingAction(prev, fd)), null);
@@ -336,7 +337,8 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
                 }
               />
               <p className="text-sm text-ink-700">
-                {partial ? `${offer.percent}% refund` : "Free cancellation"} until {fmtDayTime(offer.untilUtc)}. Refund {refund}.
+                {partial ? `${offer.percent}% refund` : "Free cancellation"}
+                {offer.fixedByClient ? ", fixed when the client asked our team" : ` until ${fmtDayTime(offer.untilUtc)}`}. Refund {refund}.
               </p>
               {partial && <p className="basis-full text-2xs text-ink-500">First press Cancel booking to fix this refund. Then ask TravelDesk operations to cancel it by hand.</p>}
             </div>
@@ -404,6 +406,8 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
   const [open, setOpen] = useState(false);
   const answer = useRef<HTMLParagraphElement>(null);
   const closed = refused?.ok === true;
+  // After a check that found it cancelled, the refresh takes the pressed button away.
+  const buttonsGone = checked?.ok === true && (!request || request.supplierCancelled);
 
   useEffect(() => {
     if (!closed) return;
@@ -411,6 +415,11 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
     // The pressed button and its dialog are gone after the refresh: the answer takes the focus.
     answer.current?.focus();
   }, [closed]);
+
+  useEffect(() => {
+    // Only a focus that was lost with the button. A later refresh never takes it from somewhere else on the page.
+    if (buttonsGone && (!document.activeElement || document.activeElement === document.body)) answer.current?.focus();
+  }, [buttonsGone]);
 
   if (!request && !closed && !checked?.ok) return null;
 
@@ -459,7 +468,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
                       <AlertDialogHeader>
                         <AlertDialogTitle>Did TravelDesk refuse to cancel?</AlertDialogTitle>
                         <AlertDialogDescription>
-                          {booking}, order {reference}. The booking stays confirmed and nothing is refunded. The client sees that it could not be cancelled. This cannot be undone.
+                          {booking}, order {reference}. We check with TravelDesk first. If it is still booked there, the booking stays confirmed, nothing is refunded and the client sees that it could not be cancelled. This cannot be undone.
                         </AlertDialogDescription>
                       </AlertDialogHeader>
                       <form action={refuse} className="grid gap-3">

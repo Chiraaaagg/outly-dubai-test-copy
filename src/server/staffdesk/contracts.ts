@@ -209,6 +209,8 @@ export type DeskPayment =
       reference: string;
       totalMinor: number;
       currency: Currency;
+      /** What goes back, or went back, to the client. Null while it is not known, and without a refund. */
+      refundMinor: number | null;
       /** The provider's page, shown as a QR only. Null once it cannot take money. */
       url: string | null;
       openedAt: string;
@@ -220,6 +222,8 @@ export type DeskPayment =
       reference: string | null;
       totalMinor: number;
       currency: Currency;
+      /** As above. */
+      refundMinor: number | null;
       /** Our own /pay address; null once closed. */
       url: string | null;
       openedAt: string;

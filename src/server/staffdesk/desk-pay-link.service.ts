@@ -162,6 +162,20 @@ function whenOf(line: StoredLine): string {
   return `${serviceDay(line.serviceDate)}${start ? `, ${start}` : ""}`;
 }
 
+/** The cancellation sentence of these lines, and whether it gets the warning tone. */
+function cancellationOf(lines: StoredLine[]): Pick<StoredSummary, "cancellation" | "strict"> {
+  const until = lines.map((l) => l.freeCancellationUntilUtc);
+  // One line without a free window means none for the booking; the first to end is the one to state.
+  const free = until.every((u) => u !== null) ? ((until as string[]).sort()[0] ?? null) : null;
+  const steps = commonRefundSteps(lines.map((l) => readRefundSteps(l.refundSteps)));
+  // A free window that is over is not "no refund" while a partial step is open (doc 32).
+  const strict = lines.some((l) => l.nonRefundableAfterConfirm) || (free === null && !steps);
+  return {
+    cancellation: strict ? (lines.every((l) => l.openDatedTicket) ? TICKET_NON_REFUNDABLE_STATEMENT : NON_REFUNDABLE_STATEMENT) : freeCancellationCopy(free, steps),
+    strict,
+  };
+}
+
 /** The page's words, frozen at issue so that a later catalogue edit does not change what the client was sent. */
 async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): Promise<StoredSummary> {
   const products = await db.product.findMany({ where: { id: { in: lines.map((l) => l.productId) } }, select: { id: true, title: true, content: true } });
@@ -172,12 +186,6 @@ async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): P
   });
   const chosen = (l: StoredLine) => l.unitDefinitions.filter((u) => (l.units[u.unitId] ?? 0) > 0);
   const words = (list: string[]) => [...new Set(list.filter(Boolean))].join(" + ");
-  const until = lines.map((l) => l.freeCancellationUntilUtc);
-  // One line without a free window means none for the booking; the first to end is the one to state.
-  const free = until.every((u) => u !== null) ? ((until as string[]).sort()[0] ?? null) : null;
-  const steps = commonRefundSteps(lines.map((l) => readRefundSteps(l.refundSteps)));
-  // A free window that is over is not "no refund" while a partial step is open (doc 32).
-  const strict = lines.some((l) => l.nonRefundableAfterConfirm) || (free === null && !steps);
   return {
     activity: words(named.map((n) => n.title)),
     option: words(named.map((n) => n.option)),
@@ -190,8 +198,7 @@ async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): P
         return { label: lines.length > 1 ? `${title}: ${guests}` : guests, amountMinor: (currency === "INR" ? u.price.inr : u.price.aed) * 100 * n };
       }),
     ),
-    cancellation: strict ? (lines.every((l) => l.openDatedTicket) ? TICKET_NON_REFUNDABLE_STATEMENT : NON_REFUNDABLE_STATEMENT) : freeCancellationCopy(free, steps),
-    strict,
+    ...cancellationOf(lines),
   };
 }
 
@@ -210,7 +217,7 @@ const LINK_ORDER_SELECT = {
       payment: { select: { gatewayPaymentId: true, authorizedAt: true, capturedMinor: true, refundedMinor: true, refunds: { select: { status: true } } } },
     },
   },
-  items: { select: { supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true } } } },
+  items: { select: { supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true, confirmedAt: true } } } },
   staffAuthorisations: { select: { revokeReason: true } },
 } satisfies Prisma.OrderSelect;
 type LinkOrder = Prisma.OrderGetPayload<{ select: typeof LINK_ORDER_SELECT }>;
@@ -245,7 +252,10 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   const payment = o.paymentSaga?.payment ?? null;
   const back: PayLinkState = (payment?.capturedMinor ?? 0n) > 0n ? "not_booked_refunded" : "not_booked_released";
   if (saga === "release_pending" || saga === "released") return back;
-  if (saga === "refund_pending" || saga === "refunded") return "not_booked_refunded";
+  // A booking that was confirmed first was cancelled, not refused: "we couldn't confirm it" and "full refund" would both be wrong.
+  const wasBooked = o.items.some((i) => i.supplierBookings[0]?.state === "cancelled" && Boolean(i.supplierBookings[0].confirmedAt));
+  const refunding: PayLinkState = wasBooked ? "cancelled_refunding" : "not_booked_refunded";
+  if (saga === "refund_pending" || saga === "refunded") return refunding;
 
   const bookings = o.items.map((i) => i.supplierBookings[0]?.state ?? "");
   const held = bookings.filter((s) => HELD.has(s)).length;
@@ -253,7 +263,7 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   if (held > 0 && held + failed === bookings.length) return ticketsIssued ? "ticket_ready" : "booked";
 
   const refundStarted = o.status === "refunded" || (payment?.refundedMinor ?? 0n) > 0n || Boolean(payment?.refunds.some((r) => r.status !== "failed"));
-  if (refundStarted) return "not_booked_refunded";
+  if (refundStarted) return refunding;
   // An admin closed a stopped order after its money was cleared.
   if (o.status === "cancelled") return back;
   return "paid";
@@ -296,10 +306,13 @@ async function viewOf(link: DeskPayLink, now: Date): Promise<PayLinkView> {
   });
   const typed = file?.inquiry.leadEmail?.trim().toLowerCase() ?? null;
   const masked = maskEmail(typed);
+  // An order keeps the terms of its own price check. They may be better than the ones the link was sent with, never worse.
+  const sold = (bound ?? open)?.quote ?? null;
   return {
     state,
     summary: {
       ...snapshotOf(link).summary,
+      ...(sold ? cancellationOf(await storedLines(prisma, sold.id)) : {}),
       totalMinor: Number(link.totalMinor),
       currency: link.currency,
       payBefore: link.expiresAt.toISOString(),

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { PayLinkState, PayLinkSummary, PayLinkView } from "@/lib/pay-link";
 import { EmailCode } from "../email-code";
 import { payAnnouncement, PayReturned } from "../pay-client";
+import { isPayLinkView } from "../pay-state";
 import { PayView, type PayViewProps } from "../pay-view";
 
 /** Every state of the payment page, as the client reads it. Synthetic booking. */
@@ -114,17 +115,26 @@ describe("states that end the link", () => {
   it.each([
     ["not_booked_released", "Your card wasn't charged; the hold will drop off."],
     ["not_booked_refunded", "We've started your full refund."],
+    ["cancelled_refunding", "We've started your refund."],
     ["ended", "This link has ended"],
     ["replaced", "Use the latest one in our chat."],
     ["changed", "We'll send you a new link. Nothing was charged."],
     ["unavailable", "This link doesn't work"],
   ] as const)("%s", (state, part) => {
-    const summary = state.startsWith("not_booked") ? SUMMARY : null;
+    const summary = state.startsWith("not_booked") || state === "cancelled_refunding" ? SUMMARY : null;
     const html = render(view(state, { summary, reference: null }));
     expect(text(html)).toContain(part);
     expect(html).not.toContain("<button");
     expect(html.match(/<h1/g)).toHaveLength(1);
   });
+});
+
+it("a booking that was cancelled is not told that it was never confirmed, nor that all of the money comes back", () => {
+  const t = text(render(view("cancelled_refunding", { summary: SUMMARY })));
+  expect(t).toContain("Your booking is cancelled");
+  expect(t).not.toMatch(/full|couldn't confirm|[\u2013\u2014]/i);
+  expect(t).toContain("OUT-10000017");
+  expect(isPayLinkView(view("cancelled_refunding", { summary: SUMMARY }))).toBe(true);
 });
 
 describe("back without the link", () => {

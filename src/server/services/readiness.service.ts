@@ -9,6 +9,7 @@ import { activitySchema } from "../schemas/activity.schema";
 import { FX_INR_PER_AED_SETTING_KEY, MARGIN_COST_INPUTS_SETTING_KEY, marginService } from "./margin.service";
 import { ISSUED_TICKET_REFUND_POLICY, MARGIN_POLICY_SETTING_KEY } from "../quotes/contracts";
 import type { MarginPolicy, MarginService, ReadinessReason, ReadinessResult, ReadinessService, UnitDefinition } from "../quotes/contracts";
+import { partialRefundStepsOn } from "../quotes/refund-steps-setting";
 import { tieredPolicyText } from "../quotes/supplier-line-rules";
 import type { RefundRule } from "@/lib/refund-steps";
 import { PAGE_PAX_TYPES, pageUnitPrice } from "@/lib/pricing";
@@ -325,13 +326,16 @@ export function policyTextAgrees(text: string, hours: number): boolean {
  * Doc 32: a tiered text passes only as the exact sentence made from the
  * supplier's own steps (`tieredPolicyText`), and only for an offer whose quote
  * may promise them: known to have no pickup, no ticket issued at confirmation,
- * not open-dated.
+ * not open-dated. While the switch is off no quote promises steps, so no
+ * tiered text passes.
  */
 export function tieredTextAgrees(
   text: string,
   hours: number,
   m: Pick<MappingReadiness, "issuesTicketsAtConfirm" | "supplierRefundRules" | "pickupOffered" | "openDatedSellable" | "dateOnlySellable">,
+  partialSteps: boolean | null,
 ): boolean {
+  if (partialSteps !== true) return false;
   if (m.pickupOffered !== false || m.issuesTicketsAtConfirm !== "no" || m.openDatedSellable === true) return false;
   return text === tieredPolicyText(hours, m.supplierRefundRules, m.dateOnlySellable === true);
 }
@@ -381,6 +385,8 @@ export interface ReadinessInput {
   mappings: MappingReadiness[] | null;
   releaseEnabled: boolean;
   margin: MarginService | null;
+  /** Whether a quote may promise partial refund steps now (doc 32); null when the setting could not be read, absent = off. */
+  partialSteps?: boolean | null;
 }
 
 export interface ReadinessAssessment {
@@ -392,6 +398,8 @@ export interface ReadinessAssessment {
   /** `products.version` of the content assessed, when known. */
   productVersion: number | null;
   mappings: MappingReadiness[];
+  /** The switch this was assessed with; null when it could not be read, which counts as off. */
+  partialSteps: boolean | null;
 }
 
 async function unitMeetsFloor(margin: MarginService, policy: MarginPolicy, unit: UnitDefinition, netAedMinor: bigint): Promise<boolean> {
@@ -413,6 +421,7 @@ export async function assessReadiness(input: ReadinessInput): Promise<ReadinessA
   const product = input.product;
   const requested: FulfilmentMode = product?.fulfilmentMode === "instant" ? "instant" : "inquiry";
   const mappings = input.mappings ?? [];
+  const { partialSteps = false } = input;
 
   if (!input.releaseEnabled) reasons.add("release_switch_off");
   if (!product || product.deletedAt || product.status !== "published") reasons.add("not_published");
@@ -422,7 +431,7 @@ export async function assessReadiness(input: ReadinessInput): Promise<ReadinessA
   const productVersion = product?.version ?? null;
   if (!activity) {
     reasons.add("not_published");
-    return { requested, effective: "inquiry", reasons: [...reasons], activity: null, productVersion, mappings };
+    return { requested, effective: "inquiry", reasons: [...reasons], activity: null, productVersion, mappings, partialSteps };
   }
 
   // Doc 30 D4: an imported inquiry listing holds only never-instant offers, whatever its document says.
@@ -436,7 +445,7 @@ export async function assessReadiness(input: ReadinessInput): Promise<ReadinessA
     variants.length > 0 &&
     variants.every((v) => {
       const m = mappingForVariant(mappings, v.id, variants.length);
-      return m !== null && tieredTextAgrees(policyText, policyHours, m);
+      return m !== null && tieredTextAgrees(policyText, policyHours, m, partialSteps);
     });
   if (!policyTextAgrees(policyText, policyHours) && !tieredForAll()) reasons.add("safety_fact_unknown");
 
@@ -499,7 +508,7 @@ export async function assessReadiness(input: ReadinessInput): Promise<ReadinessA
   }
 
   const list = [...reasons];
-  return { requested, effective: requested === "instant" && list.length === 0 ? "instant" : "inquiry", reasons: list, activity, productVersion, mappings };
+  return { requested, effective: requested === "instant" && list.length === 0 ? "instant" : "inquiry", reasons: list, activity, productVersion, mappings, partialSteps };
 }
 
 /* ---------------------------------------------------------------------------
@@ -519,6 +528,8 @@ export interface ReadinessDeps {
   mappingSource(): Promise<MappingReadinessSource | null>;
   releaseEnabled(): boolean;
   margin(): MarginService | null;
+  /** The switch for partial refund steps (doc 32), read fresh. */
+  partialRefundSteps(): Promise<boolean>;
   readEligibility(ids: string[]): Promise<Map<string, EligibilityRow>>;
   /** Products requested instant or with an instant verdict on record: the ones a pricing setting can change. */
   listInstantCandidates(): Promise<string[]>;
@@ -564,10 +575,20 @@ export function demotedForTrigger(result: ReadinessResult, trigger: ReadinessTri
 }
 
 export function createReadinessService(deps: ReadinessDeps): ReadinessServiceImpl {
+  /** null when the setting cannot be read: a tiered page then stays on request, and the Desk can say "try again". */
+  async function partialStepsNow(): Promise<boolean | null> {
+    try {
+      return await deps.partialRefundSteps();
+    } catch (error) {
+      log.warn("readiness.partial_steps_unreadable", { error });
+      return null;
+    }
+  }
+
   async function assessOne(product: ReadinessProduct | null, productId: string, environment?: "test" | "production") {
     const source = await deps.mappingSource();
     const mappings = source && product ? await source.mappingReadinessFor(productId, { environment, content: product.content }) : null;
-    const assessment = await assessReadiness({ product, mappings, releaseEnabled: deps.releaseEnabled(), margin: deps.margin() });
+    const assessment = await assessReadiness({ product, mappings, releaseEnabled: deps.releaseEnabled(), margin: deps.margin(), partialSteps: await partialStepsNow() });
     const result: ReadinessResult = {
       productId,
       requested: assessment.requested,
@@ -800,6 +821,7 @@ export const readinessService = createReadinessService({
   mappingSource: supplierMappingSource,
   releaseEnabled: () => env().INSTANT_RELEASE_ENABLED === true,
   margin: () => marginService,
+  partialRefundSteps: () => partialRefundStepsOn(),
   async readEligibility(ids) {
     const rows = await prisma.productEligibility.findMany({ where: { productId: { in: ids } }, select: { productId: true, effectiveMode: true, reasons: true, readinessVersion: true } });
     return new Map(rows.map((r) => [r.productId, { effectiveMode: r.effectiveMode, reasons: asReasons(r.reasons), readinessVersion: r.readinessVersion }]));

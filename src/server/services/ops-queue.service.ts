@@ -15,7 +15,7 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal } from "./cancellation.service";
-import { readManualLock, requestRefundMinor } from "./manual-cancellation";
+import { MANUAL_CANCEL_REASON, MANUAL_REFUSED_REASON, readManualLock, REFUND_OUTSIDE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -573,6 +573,20 @@ function notificationSource(v: Viewer, where: Prisma.NotificationWhereInput): So
   };
 }
 
+/** What staff read instead of a reason code that tells them to act by hand (doc 32). Every other code shows as it is. */
+const CANCELLATION_REASON_LABEL: Record<string, string> = {
+  [MANUAL_CANCEL_REASON]: "Ask TravelDesk to cancel it by hand",
+  [MANUAL_REFUSED_REASON]: "TravelDesk refused to cancel",
+  [REFUND_OUTSIDE_REASON]: "Money was already refunded at the payment provider",
+  cancel_near_deadline: "Cancellation deadline is close",
+  cancel_near_start: "Activity starts soon",
+  refund_lock_unreadable: "The promised refund cannot be read",
+};
+
+function cancellationReasonLabel(code: string): string {
+  return CANCELLATION_REASON_LABEL[code] ?? code;
+}
+
 function cancellationSource(v: Viewer, where: Prisma.CancellationRequestWhereInput, since: "updatedAt" | "attentionRequiredAt" = "updatedAt"): Source {
   return {
     count: () => prisma.cancellationRequest.count({ where }),
@@ -584,7 +598,7 @@ function cancellationSource(v: Viewer, where: Prisma.CancellationRequestWhereInp
         select: { id: true, kind: true, status: true, reasonCode: true, attentionRequiredAt: true, updatedAt: true, order: { select: orderSelect(v) }, orderItem: { select: ITEM_SELECT } },
       });
       return rows.map((c) =>
-        row(v, "cancellation_request", { id: c.id, state: c.status, since: (since === "attentionRequiredAt" ? c.attentionRequiredAt : null) ?? c.updatedAt, detail: c.reasonCode ?? c.kind, attentionAt: c.attentionRequiredAt, order: c.order, item: c.orderItem }),
+        row(v, "cancellation_request", { id: c.id, state: c.status, since: (since === "attentionRequiredAt" ? c.attentionRequiredAt : null) ?? c.updatedAt, detail: (c.reasonCode && cancellationReasonLabel(c.reasonCode)) ?? c.kind, attentionAt: c.attentionRequiredAt, order: c.order, item: c.orderItem }),
       );
     },
   };
@@ -737,7 +751,8 @@ type Plain<T> = T extends bigint ? string : T extends Date ? string : T extends 
 /** What staff may do about cancelling one Desk item, from the stored policy (doc 31 §2.7). Never a supplier figure. */
 type StaffCancellationOffer =
   /** `percent`: 100 in free cancellation; less inside a refund step (doc 32), which TravelDesk operations cancel by hand. */
-  | { allowed: true; percent: number; refundMinor: string; currency: string; untilUtc: string }
+  /** `fixedByClient`: that step is over by now, but it was open when the client asked our team. */
+  | { allowed: true; percent: number; refundMinor: string; currency: string; untilUtc: string; fixedByClient: boolean }
   /** `canAskManager`: the exception request ("Send to a manager") is open to them. */
   | { allowed: false; message: string; canAskManager: boolean };
 
@@ -754,13 +769,13 @@ async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds
     const offer = evaluateCancellation(facts, now, "staff");
     // Not confirmed (or cancelled already): there is nothing to offer.
     if (offer.kind === "none") continue;
-    if (offer.kind === "eligible" || offer.kind === "partial") out.set(itemId, { allowed: true, percent: offer.kind === "partial" ? offer.percent : 100, refundMinor: offer.refundMinor, currency: offer.currency, untilUtc: offer.untilUtc });
+    if (offer.kind === "eligible" || offer.kind === "partial") out.set(itemId, { allowed: true, percent: offer.kind === "partial" ? offer.percent : 100, refundMinor: offer.refundMinor, currency: offer.currency, untilUtc: offer.untilUtc, fixedByClient: Date.parse(offer.untilUtc) <= now.getTime() });
     else out.set(itemId, { allowed: false, message: STAFF_CANCELLATION_REFUSAL_TEXT[staffCancellationRefusal(offer) ?? "not_supported"], canAskManager: offer.exceptionAllowed });
   }
   return out;
 }
 
-/** An open manual cancellation (doc 32) as staff see it: what the client was promised, and whether TravelDesk already shows it cancelled. */
+/** An open manual cancellation (doc 32) as staff see it: what the client was promised, when that step ends (null once it is over), and whether TravelDesk already shows it cancelled. */
 type ManualCancellation = { requestId: string; percent: number | null; refundMinor: string | null; currency: string; stepUntilUtc: string | null; supplierRef: string | null; supplierCancelled: boolean };
 
 /**
@@ -772,6 +787,7 @@ async function manualCancellations(
   orderId: string,
   requests: { id: string; orderItemId: string; supplierBookingId: string | null; status: string; eligibility: unknown }[],
   bookings: { id: string; state: string; clientRef: string; supplierBookingId: string | null }[],
+  now: Date,
 ): Promise<Map<string, ManualCancellation>> {
   const out = new Map<string, ManualCancellation>();
   const open = requests.flatMap((r) => {
@@ -789,7 +805,7 @@ async function manualCancellations(
       percent: r.lock.percent,
       refundMinor: requestRefundMinor(r.eligibility, f.payableMinor)?.toString() ?? null,
       currency: f.currency,
-      stepUntilUtc: r.lock.stepUntilUtc,
+      stepUntilUtc: r.lock.stepUntilUtc && Date.parse(r.lock.stepUntilUtc) > now.getTime() ? r.lock.stepUntilUtc : null,
       supplierRef: booking ? (booking.supplierBookingId ?? booking.clientRef) : null,
       supplierCancelled: booking?.state === "cancelled",
     });
@@ -857,8 +873,8 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   ]);
 
   const isDesk = items.some((i) => i.fulfilmentOrigin === "staff_desk");
-  const cancellations = requests.map(({ eligibility: _facts, ...c }) => c);
-  const manual = await manualCancellations(order.id, requests, bookings);
+  const cancellations = requests.map(({ eligibility: _facts, ...c }) => ({ ...c, reason: c.reasonCode && cancellationReasonLabel(c.reasonCode) }));
+  const manual = await manualCancellations(order.id, requests, bookings, now);
   const openItemIds = new Set(cancellations.filter((c) => c.closedAt === null).map((c) => c.orderItemId));
   const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, now) : new Map<string, StaffCancellationOffer>();
 

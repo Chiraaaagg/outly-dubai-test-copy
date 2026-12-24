@@ -12,6 +12,7 @@ import { uuidv7 } from "../lib/ids";
 import { log } from "../lib/logger";
 import { revalidateCatalog } from "../lib/catalog-cache";
 import { emitEvent } from "../lib/structured-events";
+import { partialRefundStepsOn } from "../quotes/refund-steps-setting";
 import { settingsRepo } from "../repositories/settings.repo";
 import { activitySchema, type ActivityInput } from "../schemas/activity.schema";
 import { RULE_TARGET_MARGIN_BPS } from "../domain/rule-price";
@@ -22,7 +23,7 @@ import { loadCapabilityGate } from "../suppliers/capability-gate";
 import type { TourContentFaq, TourContentItineraryStep, TourContentPhoto } from "../suppliers/traveldesk/traveldesk.content";
 import { buildListingDraft, personLocksBetween, variantPriceLock, type BuildContent } from "../suppliers/traveldesk/traveldesk.listing-build";
 import { inquiryListing, instantListing, type PlanOffer, type PlanTourContent } from "../suppliers/traveldesk/traveldesk.listing-plan";
-import { approvedSlotHoursHold, offerTermsHash, offerTermsOf, parseStoredOffer, type OfferTerms, type StoredOffer } from "../suppliers/traveldesk/traveldesk.offer-terms";
+import { approvedSlotHoursHold, offerTermsHash, offerTermsOf, parseStoredOffer, parseStoredPolicy, type OfferTerms, type StoredOffer } from "../suppliers/traveldesk/traveldesk.offer-terms";
 import { TEXT_RULES_VERSION } from "../suppliers/traveldesk/traveldesk.text-rules";
 import {
   canHoldPrices,
@@ -197,6 +198,8 @@ interface RunData {
   lastComplete: Date | null;
   items: Map<string, CatalogueRow>;
   content: Map<string, ContentRow>;
+  /** Whether pages and quotes may promise partial refund steps (doc 32). */
+  partialSteps: boolean;
   /** Offers linked by any active link of the environment. */
   linkedOffers: Set<string>;
   /** Active links per tour. */
@@ -217,7 +220,7 @@ async function loadRunData(code: string, environment: SupplierEnvironment, now: 
     orderBy: [{ upkeepAt: { sort: "asc", nulls: "first" } }, { id: "asc" }],
   });
   const tours = [...new Set(links.map((l) => l.tourExternalId))];
-  const [items, contents, { rules }, rule, lastComplete] = await Promise.all([
+  const [items, contents, { rules }, rule, lastComplete, partialSteps] = await Promise.all([
     prisma.supplierCatalogueItem.findMany({
       where: { supplierId: supplier.id, environment, OR: [{ kind: "tour", externalId: { in: tours } }, { kind: "offer", parentExternalId: { in: tours } }, { kind: "offer", externalId: { in: links.flatMap((l) => l.offerExternalIds) } }] },
       select: { kind: true, externalId: true, parentExternalId: true, name: true, bookingKind: true, isExternal: true, payload: true, firstSeenAt: true, lastSeenAt: true, removedAt: true },
@@ -230,6 +233,8 @@ async function loadRunData(code: string, environment: SupplierEnvironment, now: 
     readPlanRules(now),
     listingRule(),
     lastCompleteSync(code, environment),
+    // A failed read stops the run, like every other read here: guessing "off" would make tiered pages non-refundable.
+    partialRefundStepsOn(),
   ]);
   const gate = await loadCapabilityGate(prisma, { adapter: supplier.adapter, supplierId: supplier.id, environment, offerExternalIds: items.filter((i) => i.kind === "offer").map((i) => i.externalId) });
   const linksPerTour = new Map<string, { id: string; createdAt: Date; adopted: boolean }[]>();
@@ -245,6 +250,7 @@ async function loadRunData(code: string, environment: SupplierEnvironment, now: 
       rule,
       gate,
       lastComplete,
+      partialSteps,
       items: new Map(items.map((i) => [`${i.kind}:${i.externalId}`, i])),
       content: new Map(contents.map((c) => [c.tourExternalId, c])),
       linkedOffers: new Set(links.flatMap((l) => l.offerExternalIds)),
@@ -607,6 +613,7 @@ async function upkeepTx(
       kept,
       soldOut,
       supplierPolicyHours: (cls.kept[0] === undefined ? undefined : planOf.get(cls.kept[0]))?.freeCancellationHours ?? null,
+      supplierRefundRules: data.partialSteps && tour ? parseStoredPolicy(tour.payload) : null,
       priceMode,
       images: photo.images,
     });

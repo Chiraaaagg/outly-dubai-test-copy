@@ -268,11 +268,29 @@ describe("cancellation text against freeCancellationHours (CR-B2-7)", () => {
     const TEXT = tieredPolicyText(72, RULES, false)!;
     const page = (text: string, over: Parameters<typeof instantDoc>[0] = {}) => product({}, instantDoc({ freeCancellationHours: 72, cancellationPolicy: text, ...over }));
     const offer = (over: Partial<MappingReadiness> = {}) => mapping({ issuesTicketsAtConfirm: "no", supplierFreeCancellationHours: 72, supplierRefundRules: RULES, ...over });
-    const reasons = async (text: string, over: Partial<MappingReadiness> = {}) => (await reasonsFor(page(text), [offer(over)])).reasons;
+    const reasons = async (text: string, over: Partial<MappingReadiness> = {}) => (await reasonsFor(page(text), [offer(over)], { partialSteps: true })).reasons;
 
     it("passes as the exact sentence, and the plain one still does", async () => {
       expect(await reasons(TEXT)).toEqual([]);
       expect(await reasons(policyText(72))).toEqual([]);
+    });
+
+    it("fails while the switch is off or cannot be read; the plain sentence does not mind", async () => {
+      for (const partialSteps of [false, null, undefined]) {
+        const r = await reasonsFor(page(TEXT), [offer()], { partialSteps });
+        expect(r).toMatchObject({ effective: "inquiry", reasons: ["safety_fact_unknown"], partialSteps: partialSteps ?? (partialSteps === null ? null : false) });
+        expect((await reasonsFor(page(policyText(72)), [offer()], { partialSteps })).reasons).toEqual([]);
+      }
+    });
+
+    it("the service reads the switch fresh, and an unread one leaves the page on request", async () => {
+      let on: boolean | "down" = true;
+      const h = harness({ products: [page(TEXT)], mappings: [offer()], partialSteps: async () => (on === "down" ? Promise.reject(new Error("connect ECONNREFUSED")) : on) });
+      expect(await h.svc.assess(product().id)).toMatchObject({ effective: "instant", partialSteps: true });
+      on = false;
+      expect(await h.svc.assess(product().id)).toMatchObject({ effective: "inquiry", partialSteps: false });
+      on = "down";
+      expect(await h.svc.assess(product().id)).toMatchObject({ effective: "inquiry", partialSteps: null });
     });
 
     it("every other tiered text fails as before", async () => {
@@ -288,20 +306,20 @@ describe("cancellation text against freeCancellationHours (CR-B2-7)", () => {
     });
 
     it("fails for an offer whose quote never promises steps", () => {
-      expect(tieredTextAgrees(TEXT, 72, offer())).toBe(true);
+      expect(tieredTextAgrees(TEXT, 72, offer(), true)).toBe(true);
       for (const over of [{ pickupOffered: true }, { pickupOffered: null }, { issuesTicketsAtConfirm: "yes" }, { issuesTicketsAtConfirm: "unknown" }, { openDatedSellable: true }] as Partial<MappingReadiness>[]) {
-        expect(tieredTextAgrees(TEXT, 72, offer(over)), JSON.stringify(over)).toBe(false);
+        expect(tieredTextAgrees(TEXT, 72, offer(over), true), JSON.stringify(over)).toBe(false);
       }
-      expect(tieredTextAgrees(TEXT, 72, offer({ dateOnlySellable: true }))).toBe(false);
-      expect(tieredTextAgrees(tieredPolicyText(72, RULES, true)!, 72, offer({ dateOnlySellable: true }))).toBe(true);
+      expect(tieredTextAgrees(TEXT, 72, offer({ dateOnlySellable: true }), true)).toBe(false);
+      expect(tieredTextAgrees(tieredPolicyText(72, RULES, true)!, 72, offer({ dateOnlySellable: true }), true)).toBe(true);
     });
 
     it("must hold for every option of the page", async () => {
       const [v] = instantDoc().variants;
       const two = page(TEXT, { variants: [v, { ...v, id: "private" }] });
       const other = (over: Partial<MappingReadiness> = {}) => offer({ mappingId: "0190a000-0000-7000-8000-0000000000ab", variantId: "private", ...over });
-      expect((await reasonsFor(two, [offer(), other()])).reasons).toEqual([]);
-      expect((await reasonsFor(two, [offer(), other({ supplierRefundRules: [RULES[0], RULES[1]] })])).reasons).toEqual(["safety_fact_unknown"]);
+      expect((await reasonsFor(two, [offer(), other()], { partialSteps: true })).reasons).toEqual([]);
+      expect((await reasonsFor(two, [offer(), other({ supplierRefundRules: [RULES[0], RULES[1]] })], { partialSteps: true })).reasons).toEqual(["safety_fact_unknown"]);
     });
   });
 
@@ -333,7 +351,7 @@ describe("policyWithinSupplier (TKT-7, ISSUED_TICKET_REFUND_POLICY)", () => {
  * Service: persistence, audit, cache invalidation
  * ------------------------------------------------------------------------ */
 
-function harness(opts: { products?: ReadinessProduct[]; mappings?: MappingReadiness[] | null; rows?: Map<string, EligibilityRow>; release?: boolean; failLoad?: boolean; candidates?: string[] | "fail" } = {}) {
+function harness(opts: { products?: ReadinessProduct[]; mappings?: MappingReadiness[] | null; rows?: Map<string, EligibilityRow>; release?: boolean; failLoad?: boolean; candidates?: string[] | "fail"; partialSteps?: ReadinessDeps["partialRefundSteps"] } = {}) {
   const rows = opts.rows ?? new Map<string, EligibilityRow>();
   let products = opts.products ?? [product()];
   const calls = { writes: [] as unknown[], audits: [] as unknown[], invalidations: 0, mappingReads: 0, mappingContent: [] as unknown[] };
@@ -354,6 +372,7 @@ function harness(opts: { products?: ReadinessProduct[]; mappings?: MappingReadin
     },
     releaseEnabled: () => opts.release ?? true,
     margin: () => fakeMargin(),
+    partialRefundSteps: opts.partialSteps ?? (async () => false),
     async readEligibility(ids) {
       return new Map([...rows].filter(([id]) => ids.includes(id)));
     },

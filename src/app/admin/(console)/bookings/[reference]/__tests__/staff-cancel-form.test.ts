@@ -24,7 +24,7 @@ describe("StaffCancelForm", () => {
   });
 
   it("offers the cancel with its refund and deadline, and sends nothing before the dialog", () => {
-    const html = render({ allowed: true, percent: 100, refundMinor: "123450", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z" });
+    const html = render({ allowed: true, percent: 100, refundMinor: "123450", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: false });
     expect(html).toContain("Cancel booking");
     expect(html).toContain("Free cancellation until Fri 25 Dec, 15:00. Refund AED 1,234.50.");
     expect(html).not.toContain("<form");
@@ -33,10 +33,16 @@ describe("StaffCancelForm", () => {
   });
 
   it("in a refund step it says how much, until when, and what to do first", () => {
-    const html = render({ allowed: true, percent: 75, refundMinor: "17175", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z" });
+    const html = render({ allowed: true, percent: 75, refundMinor: "17175", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: false });
     expect(html).toContain("75% refund until Fri 25 Dec, 15:00. Refund AED 171.75.");
     expect(html).toContain("ask TravelDesk operations to cancel it by hand");
     expect(html).not.toContain("Free cancellation");
+  });
+
+  it("a step the client asked in earlier shows no deadline, only why it still counts", () => {
+    const html = render({ allowed: true, percent: 75, refundMinor: "17175", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: true });
+    expect(html).toContain("75% refund, fixed when the client asked our team. Refund AED 171.75.");
+    expect(html).not.toContain("until");
   });
 
   it("outside the policy it asks a manager, and says that this cancels nothing", () => {

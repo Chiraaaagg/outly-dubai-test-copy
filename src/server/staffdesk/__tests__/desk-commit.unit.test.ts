@@ -151,20 +151,55 @@ describe("comparing the terms", () => {
       const sold = deskTermsOf({ ...facts, lines: [{ ...facts.lines[0], refundSteps: two }] });
       expect(sold.lines[0].refundSteps).toEqual(two);
       expect(sameDeskTerms(JSON.parse(JSON.stringify(sold)), sold)).toBe(true);
-      expect(sameDeskTerms(terms, sold)).toBe(false);
+      // The steps on top of the same free window are better for the client; without them it is worse.
+      expect(sameDeskTerms(terms, sold)).toBe(true);
+      expect(sameDeskTerms(sold, terms)).toBe(false);
     });
 
-    it("a changed step is a changed cancellation, in words", () => {
+    it("a worse step is a changed cancellation, in the words of the payment page", () => {
       const before = changed({ refundSteps: two });
-      const text = `${FREE}, then 75% until Mon 14 Jan, 21:00, 50% until Tue 15 Jan, 03:00`;
-      expect(diffDeskTerms(terms, before)).toEqual([{ field: "cancellation", from: FREE, to: text }]);
+      const text = `${FREE}, then 75% back until Mon 14 Jan, 21:00, then 50% back until Tue 15 Jan, 03:00`;
+      expect(diffDeskTerms(before, terms)).toEqual([{ field: "cancellation", from: text, to: FREE }]);
       expect(diffDeskTerms(before, changed({ refundSteps: of(step(70, 18), step(50, 12)) }))).toEqual([{ field: "cancellation", from: text, to: text.replace("75%", "70%") }]);
-      expect(diffDeskTerms(before, changed({ refundSteps: of(step(75, 18), step(50, 6)) }))).toMatchObject([{ field: "cancellation" }]);
+      for (const worse of [of(step(75, 19), step(50, 12)), of(step(75, 18), step(50, 13)), of(step(75, 18)), of(step(50, 12)), of(step(74, 18), step(73, 1))]) {
+        expect(diffDeskTerms(before, changed({ refundSteps: worse })), JSON.stringify(worse.steps)).toMatchObject([{ field: "cancellation" }]);
+      }
+    });
+
+    it("terms that give back as much or more at every moment are no change", () => {
+      const before = changed({ refundSteps: two });
+      for (const better of [
+        { refundSteps: of(step(75, 18), step(50, 6)) },
+        { refundSteps: of(step(80, 18), step(50, 12)) },
+        { refundSteps: of(step(75, 12)) },
+        { freeCancellationUntil: two.steps[1].untilUtc },
+      ]) {
+        expect(diffDeskTerms(before, changed(better)), JSON.stringify(better)).toEqual([]);
+      }
+      const strict = changed({ freeCancellationUntil: null, nonRefundableAfterConfirm: true });
+      expect(sameDeskTerms(strict, terms)).toBe(true);
+      expect(sameDeskTerms(strict, before)).toBe(true);
+    });
+
+    it("better refund terms never hide another change", () => {
+      const better = { refundSteps: two };
+      expect(diffDeskTerms(terms, changed(better, { totalMinor: 255_000 })).map((c) => c.field)).toEqual(["total"]);
+      for (const [field, over] of [["seats", { party: { adult: 3 } }], ["slot", { serviceDate: "2030-01-16" }], ["terms", { termsHash: "zz-new" }], ["pickup", { pickupHotelRef: "h2" }]] as const) {
+        expect(diffDeskTerms(terms, changed({ ...better, ...over })).map((c) => c.field)).toEqual([field]);
+      }
+    });
+
+    it("a promise that ended or was removed stays a change", () => {
+      const before = changed({ refundSteps: two });
+      // The free window ended between the message and the press.
+      expect(sameDeskTerms(before, changed({ freeCancellationUntil: null, refundSteps: two }))).toBe(false);
+      // A line that cannot be cancelled offers nothing, whatever else it carries.
+      expect(sameDeskTerms(before, changed({ refundSteps: two, nonRefundableAfterConfirm: true }))).toBe(false);
     });
 
     it("no free window with steps open is not \"No refund after booking\"", () => {
       const after = changed({ freeCancellationUntil: null, refundSteps: of(step(50, 12)) });
-      expect(diffDeskTerms(terms, after)).toEqual([{ field: "cancellation", from: FREE, to: "50% until Tue 15 Jan, 03:00" }]);
+      expect(diffDeskTerms(terms, after)).toEqual([{ field: "cancellation", from: FREE, to: "50% back until Tue 15 Jan, 03:00" }]);
     });
 
     it("several lines state their steps only when all lines have the same", () => {

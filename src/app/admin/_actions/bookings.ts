@@ -6,7 +6,7 @@ import { Errors } from "@/server/lib/errors";
 import { parseWith } from "@/server/lib/http";
 import { authService } from "@/server/services/auth.service";
 import { fmtMinor } from "@/app/admin/_components/desk/format";
-import { cancellationService, type ManualCheckOutcome } from "@/server/services/cancellation.service";
+import { cancellationService, type ManualCheckOutcome, type ManualRefusalResult } from "@/server/services/cancellation.service";
 import { approvalEnvironment, opsQueueService, REFETCH_REASONS, type ResolutionResult } from "@/server/services/ops-queue.service";
 import { form, runAction, type ActionResult } from "./result";
 
@@ -143,6 +143,7 @@ export async function cancelDeskBookingAction(_prev: CancelDeskBookingResult | n
 export type ManualCancelResult = ActionResult<{ message: string }>;
 
 const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled">, string> = {
+  still_booked: "TravelDesk still shows it booked. Nothing changed. Ask their operations team, then check again.",
   not_cancelled: "TravelDesk does not show it cancelled yet. Nothing changed. Ask their operations team, then check again.",
   unknown: "TravelDesk gave no clear answer. Nothing changed. Try again in a few minutes.",
   busy: "Another TravelDesk request is running. Nothing changed. Try again in a minute.",
@@ -160,6 +161,9 @@ function manualInput(fd: FormData) {
   });
 }
 
+const cancelledText = (r: { refundMinor: string | null; currency: "INR" | "AED" }) =>
+  r.refundMinor === null ? "TravelDesk shows it cancelled. The refund amount could not be read, so a manager must handle it." : `TravelDesk shows it cancelled. The refund of ${fmtMinor(Number(r.refundMinor), r.currency)} starts by itself.`;
+
 /** "Check with TravelDesk": one read. The refund follows by itself, only once TravelDesk shows the booking cancelled. */
 export async function checkManualCancelAction(_prev: ManualCancelResult | null, fd: FormData): Promise<ManualCancelResult> {
   return runAction(async () => {
@@ -168,12 +172,21 @@ export async function checkManualCancelAction(_prev: ManualCancelResult | null, 
     const r = await cancellationService.checkManual(actor, { orderId: input.orderId, requestId: input.requestId });
     if (!r.ok) throw Errors.notFound("Cancellation");
     refreshPaths(input.reference);
-    if (r.outcome !== "cancelled") return { message: MANUAL_CHECK_TEXT[r.outcome] };
-    return { message: r.refundMinor === null ? "TravelDesk shows it cancelled. The refund amount could not be read, so a manager must handle it." : `TravelDesk shows it cancelled. The refund of ${fmtMinor(Number(r.refundMinor), r.currency)} starts by itself.` };
+    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome] };
   });
 }
 
-/** "TravelDesk refused": ends the request. The booking stands and nothing is refunded. */
+/** Why "TravelDesk refused" was not saved: the read before it gave no clear "still booked". */
+const REFUSAL_UNCLEAR_TEXT: Record<Extract<ManualRefusalResult, { reason: "unclear" }>["check"], string> = {
+  not_cancelled: "TravelDesk does not clearly show it still booked. Nothing changed. Try again in a few minutes.",
+  unknown: MANUAL_CHECK_TEXT.unknown,
+  busy: MANUAL_CHECK_TEXT.busy,
+  payment_open: "TravelDesk shows it cancelled, but the payment for this order is not finished yet. Nothing changed. Try again later.",
+  other_account: MANUAL_CHECK_TEXT.other_account,
+  not_configured: MANUAL_CHECK_TEXT.not_configured,
+};
+
+/** "TravelDesk refused": one read first, then the request ends if TravelDesk still shows it booked. The booking stands and nothing is refunded. */
 export async function refuseManualCancelAction(_prev: ManualCancelResult | null, fd: FormData): Promise<ManualCancelResult> {
   return runAction(async () => {
     const { actor } = await authService.requireCookies("orders.cancel");
@@ -182,8 +195,9 @@ export async function refuseManualCancelAction(_prev: ManualCancelResult | null,
     refreshPaths(input.reference);
     if (!r.ok) {
       if (r.reason === "not_found") throw Errors.notFound("Cancellation");
-      throw Errors.conflict(r.reason === "already_cancelled" ? "TravelDesk already shows it cancelled, so the refund goes ahead." : "This request is not open any more. Nothing changed.");
+      throw Errors.conflict(r.reason === "unclear" ? REFUSAL_UNCLEAR_TEXT[r.check] : "This request is not open any more. Nothing changed.");
     }
+    if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}` };
     return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused." };
   });
 }
