@@ -1120,10 +1120,6 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         // A flag that only said this refund was waiting is over, and so is its code: a mismatch seen from here on is a new one.
         const waited = (REFUND_WAIT_REASONS as readonly (string | null)[]).includes(locked.reason_code);
         await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refund_pending", refundId: result.refundId, updatedAt: now, ...(waited ? { attentionRequiredAt: null, reasonCode: null } : {}) } });
-        // Staff found it cancelled before a late read did: the first, full cancel may be the one that landed.
-        if (lock?.percent && lock.percent < 100 && row.supplierBookingId && (await fullCancelSentBefore(tx, row.supplierBookingId))) {
-          await flagShortRefund(tx, { ...row, supplierBookingId: row.supplierBookingId, eligibility: locked.eligibility }, now);
-        }
         // Staff requests only (doc 31 §2.13): the booking tick opens the refund; `requestedBy` says who asked.
         if (staffId) {
           await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_refund_opened", { type: "cancellation_request", id: row.id }, { fields: ["refundId", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, refundId: result.refundId, requestedBy: staffId } }, tx);
@@ -1133,6 +1129,11 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         }
       } else {
         await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refund_failed", reasonCode: result.refusal, attentionRequiredAt: row.attentionRequiredAt ?? now, updatedAt: now } });
+      }
+      // Staff found it cancelled before a late read did: the first, full cancel may be the one that landed. Also when the
+      // refund was refused, since staff can then close the request at its lower percent.
+      if (lock?.percent && lock.percent < 100 && row.supplierBookingId && (await fullCancelSentBefore(tx, row.supplierBookingId))) {
+        await flagShortRefund(tx, { ...row, supplierBookingId: row.supplierBookingId, eligibility: locked.eligibility }, now);
       }
       return result;
     }, TX_OPTIONS);
@@ -1173,9 +1174,18 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const waited = now.getTime() - since.getTime();
     const waiting = { id: row.id, closedAt: null, status: { in: WAITING_ON_OPERATOR } } satisfies Prisma.CancellationRequestWhereInput;
     if (reason === REFUND_MISMATCH_REASON && row.reasonCode === reason && now.getTime() - row.updatedAt.getTime() >= REFUND_MISMATCH_ENDS_AFTER_MS) {
-      const ended = await prisma.cancellationRequest.updateMany({ where: waiting, data: { status: "refund_failed", attentionRequiredAt: row.attentionRequiredAt ?? now, updatedAt: now } });
-      if (ended.count) emitEvent("cancellation.refund_refused", { requestId: row.id, reason }, "error");
-      return ended.count ? "refund_failed" : (row.status as CancellationRequestStatus);
+      const ended = await prisma.$transaction(async (tx) => {
+        const done = await tx.cancellationRequest.updateMany({ where: waiting, data: { status: "refund_failed", attentionRequiredAt: row.attentionRequiredAt ?? now, updatedAt: now } });
+        // Staff can now close it at its lower percent, so they learn of a full cancel sent before it, as in `openItemRefund`.
+        // Only the booking says so: the request keeps the mismatch code, which is what lets it be closed (`refundCloseProof`).
+        const percent = readManualLock(row.eligibility)?.percent;
+        if (done.count && percent && percent < 100 && row.supplierBookingId && (await fullCancelSentBefore(tx, row.supplierBookingId))) {
+          await flagShortRefund(tx, { ...row, supplierBookingId: row.supplierBookingId }, now, { onRequest: false });
+        }
+        return done.count > 0;
+      }, TX_OPTIONS);
+      if (ended) emitEvent("cancellation.refund_refused", { requestId: row.id, reason }, "error");
+      return ended ? "refund_failed" : (row.status as CancellationRequestStatus);
     }
     // The same code: raised already, or raised and cleared by staff.
     const known = row.reasonCode === reason || (row.reasonCode === REFUND_MISMATCH_REASON && reason === "refund_provider_unreadable");
@@ -1379,14 +1389,14 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * is paid by itself. The request says so, and the flag is on the booking:
    * the request closes with its refund, and then nobody could clear it there.
    */
-  async function flagShortRefund(tx: Tx, row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string; eligibility: unknown }, now: Date): Promise<void> {
-    await tx.cancellationRequest.updateMany({ where: { id: row.id, closedAt: null }, data: { reasonCode: SHORT_REFUND_REASON } });
+  async function flagShortRefund(tx: Tx, row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string; eligibility: unknown }, now: Date, { onRequest = true } = {}): Promise<void> {
+    if (onRequest) await tx.cancellationRequest.updateMany({ where: { id: row.id, closedAt: null }, data: { reasonCode: SHORT_REFUND_REASON } });
     await supplierBookingService.flagShortRefund(tx, row.supplierBookingId, now);
     await auditFieldChanges(
       SYSTEM_ACTOR,
       "order.cancel_refund_short",
       { type: "cancellation_request", id: row.id },
-      { fields: ["reasonCode"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, counts: { refundPercent: readManualLock(row.eligibility)?.percent ?? 0, fullPercent: 100 } },
+      { fields: onRequest ? ["reasonCode"] : ["attentionRequiredAt"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, counts: { refundPercent: readManualLock(row.eligibility)?.percent ?? 0, fullPercent: 100 } },
       tx,
     );
   }

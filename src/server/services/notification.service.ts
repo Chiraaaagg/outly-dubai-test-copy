@@ -36,6 +36,7 @@ import { ACCOUNT_LINK_NOTICE_EVENT, notMeLink, renderAccountLinkDigest, type Acc
 import { whatsappAdapter, WhatsAppSendError } from "../notifications/whatsapp.adapter";
 import { isRecipientAllowed } from "../notifications/allowlist";
 import { latestConsent } from "../repositories/consent.repo";
+import { cancelMayHaveLanded } from "./manual-cancellation";
 
 /**
  * Notification service — channel-agnostic dispatch and the notification
@@ -90,6 +91,12 @@ import { latestConsent } from "../repositories/consent.repo";
  * dedup key is a keyed hash. While the ring holds an older key, a row whose
  * key was built from ANY ring key is the same message: it is looked up
  * before the insert, so a rotation never re-sends what already exists.
+ *
+ * A ticket email waits while TravelDesk may have cancelled the booking
+ * already (`cancelMayHaveLanded`): its link would show no ticket. The row is
+ * kept as a retryable failure (`cancellation_check`), the sweep leaves it
+ * alone while the check is open, and it is sent once the booking stands. If
+ * the booking was cancelled it is suppressed (`booking_cancelled`).
  *
  * WhatsApp has no provider idempotency key (see `whatsapp.adapter.ts`): an
  * ambiguous WhatsApp row (`unknown`, or `queued` after a crash) is never
@@ -147,7 +154,7 @@ export interface DispatchResult {
   error?: string;
 }
 
-type SuppressedReason = "non_production_allowlist" | "opted_out" | "no_consent" | "unsupported_channel" | "switch_off" | "unchecked_address";
+type SuppressedReason = "non_production_allowlist" | "opted_out" | "no_consent" | "unsupported_channel" | "switch_off" | "unchecked_address" | "booking_cancelled";
 
 /** Outcome of one attempt, before it is recorded. `code` is a short machine code, never provider text. */
 type Outcome =
@@ -485,6 +492,17 @@ async function prepareAccountLinkNotice(ref: { linkIds: readonly string[] }): Pr
 
 type Prepared = { ok: true; rendered: Rendered; grantId?: string; attachments?: EmailSend["attachments"] } | { ok: false; outcome: Outcome };
 
+/** Why an item's ticket email may not go out now: its cancellation is being checked, or its booking is cancelled. Null: it may. */
+async function ticketEmailBlocked(ref: TicketMessageRef): Promise<"checking" | "cancelled" | null> {
+  const bookings = await prisma.supplierBooking.findMany({
+    where: { orderId: ref.orderId, orderItemId: ref.orderItemId, state: { in: ["confirmed", "cancelled"] } },
+    select: { state: true, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } },
+  });
+  const live = bookings.filter((b) => b.state === "confirmed");
+  if (!live.length) return bookings.length ? "cancelled" : null;
+  return live.some((b) => b.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility))) ? "checking" : null;
+}
+
 /** Ticket message, rendered at send time from ids (TKT-6). Mints the row's capability on the first attempt. */
 /** "Pickup at 08:15 Dubai time from Example Hotel" for the tickets email (doc 29 §8.7); null without a usable time. */
 export function pickupLine(minutes: number | null, hotel: string | null | undefined): string | null {
@@ -687,6 +705,10 @@ async function attempt(row: Notification, now: Date): Promise<{ outcome: Outcome
   //    Only inquiry rows can be marketing; their purpose is not stored, so rows count as transactional.
   const consent = await latestConsent({ recipient: row.recipient, channel, purpose: "transactional" });
   if (consent && consent.granted === false) return { outcome: { status: "suppressed", reason: "opted_out" } };
+
+  const blocked = ref ? await ticketEmailBlocked(ref) : null;
+  if (blocked === "cancelled") return { outcome: { status: "suppressed", reason: "booking_cancelled" } };
+  if (blocked === "checking") return { outcome: { status: "failed", retryable: true, code: "cancellation_check" } };
 
   // 3. Render.
   let prepared: Prepared;
@@ -1746,6 +1768,14 @@ export const notificationService = {
           const linkRef = n.event === ACCOUNT_LINK_NOTICE_EVENT ? parseAccountLinkRef(n.payload) : null;
           if (linkRef) await prisma.orderAccountLink.updateMany({ where: { id: { in: linkRef.linkIds } }, data: { disputeTokenCiphertext: null } }).catch(() => {});
         }
+        continue;
+      }
+
+      // Held while the cancellation is checked: no attempt is used. A `failed` row was never sent, so its retry window
+      // starts again and it still goes out after a long check. An ambiguous row keeps its age: the provider forgets its key.
+      const ticketRef = n.event === TICKETS_READY ? parseTicketRef(n.payload) : null;
+      if (ticketRef && (await ticketEmailBlocked(ticketRef)) === "checking") {
+        if (!ambiguous) await prisma.notification.updateMany({ where: claimWhere, data: { createdAt: now } });
         continue;
       }
 

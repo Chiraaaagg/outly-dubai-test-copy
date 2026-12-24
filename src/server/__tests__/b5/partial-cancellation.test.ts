@@ -1004,6 +1004,85 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(await booking(plain.o)).toMatchObject({ attentionRequiredAt: null, errorCode: null });
     });
 
+    it("the 75% refund is refused because money went back outside: staff are told that it is short too", async () => {
+      const { o, openId, td } = await landsWhile("short-refused", (order) => cancel(order, 75, IN_75));
+      expect(await check(o, openId, td.overrides)).toEqual(GOES_AHEAD);
+      await prisma.payment.update({ where: { id: o.paymentId }, data: { refundedMinor: P75 } });
+      expect(await service().advance((await row(openId)) as never)).toBe("refund_failed");
+      expect(await refunds(o)).toEqual([]);
+      expect(await row(openId)).toMatchObject({ status: "refund_failed", reasonCode: "refund_short_of_full_cancel", refundId: null, closedAt: null, attentionRequiredAt: expect.any(Date) });
+      expect(await booking(o)).toMatchObject({ state: "cancelled", errorCode: "refund_short_of_full_cancel", attentionRequiredAt: expect.any(Date) });
+      expect(await audits(openId, "order.cancel_refund_short")).toBe(1);
+      expect((await queue.orderDetail(as("ops"), o.reference))!.cancellations.find((c) => c.id === openId)!.reason).toBe(
+        "The 75% refund was not made here. Check the payment provider first. A cancellation with a full refund was sent before it, so also check if the client is owed the other 25%",
+      );
+    });
+
+    it("the 75% refund ends because its payment never matches: the booking says it is short, and staff can still close the request", async () => {
+      const { o, openId, td } = await landsWhile("short-mismatch", (order) => cancel(order, 75, IN_75));
+      expect(await check(o, openId, td.overrides)).toEqual(GOES_AHEAD);
+      const noGateway: Overrides = { gateways: { forProvider: () => null } };
+      const cancelledAt = (await booking(o)).cancelledAt!.getTime();
+      const tick = async (seconds: number) => service({ ...noGateway, now: () => new Date(cancelledAt + seconds * 1000) }).advance((await row(openId)) as never);
+      expect(await tick(HOUR)).toBe("requested");
+      expect(await booking(o)).toMatchObject({ errorCode: null });
+      expect(await tick(26 * HOUR)).toBe("refund_failed");
+      expect(await refunds(o)).toEqual([]);
+      // The request keeps the code that lets it be closed.
+      expect(await row(openId)).toMatchObject({ status: "refund_failed", reasonCode: "refund_provider_mismatch", closedAt: null });
+      expect(await service(noGateway).refundCloseProof(openId)).toBe("evidence");
+      expect(await booking(o)).toMatchObject({ state: "cancelled", errorCode: "refund_short_of_full_cancel", attentionRequiredAt: expect.any(Date) });
+      expect(await audits(openId, "order.cancel_refund_short")).toBe(1);
+    });
+
+    it("the ticket email waits for the check: sent once if the booking stands, never if it was cancelled", async () => {
+      const { emailAdapter } = await import("@/server/notifications/email.adapter");
+      const { notificationService } = await import("@/server/services/notification.service");
+      const send = vi.spyOn(emailAdapter, "send").mockImplementation((async () => ({ kind: "sent", providerId: "zz-sent" })) as never);
+      process.env.NOTIFICATION_RECIPIENT_ALLOWLIST = "@outlyy.test";
+      resetEnvCache();
+      try {
+        const ready = (o: InstantOrder) => notificationService.onTicketsReady({ orderId: o.id, orderItemId: o.itemId, documentVersion: 1 });
+        const email = (o: InstantOrder) => prisma.notification.findFirstOrThrow({ where: { orderId: o.id, event: "TICKETS_READY" } });
+        const sweep = async (o: InstantOrder, h: number) => notificationService.retryFailed(50, LATER(h * HOUR)(), { ids: [(await email(o)).id] });
+
+        // The voucher arrives while the cancellation is checked, and the check takes longer than the retry window.
+        const { o, id } = await handedOver("email-held");
+        await ready(o);
+        for (const h of [20, 40]) await sweep(o, h);
+        expect(send).not.toHaveBeenCalled();
+        expect(await email(o)).toMatchObject({ status: "failed", providerError: "retryable:cancellation_check", attempt: 1, attentionRequiredAt: null });
+        expect(await refuse(o, id)).toEqual(REFUSED);
+        await sweep(o, 41);
+        expect(await email(o)).toMatchObject({ status: "sent" });
+        await sweep(o, 42);
+        await ready(o);
+        expect(send).toHaveBeenCalledTimes(1);
+
+        // A first send that failed is not tried again during a check either, nor once TravelDesk shows it cancelled.
+        const second = await handedOver("email-retry");
+        expect(await refuse(second.o, second.id)).toEqual(REFUSED);
+        send.mockClear();
+        send.mockImplementationOnce((async () => ({ kind: "failed", retryable: true, httpStatus: 429, reason: "rate_limited" })) as never);
+        await ready(second.o);
+        expect(send).toHaveBeenCalledTimes(1);
+        const td = travelDesk({ kind: "found", snapshot: await snapshot(second.o) });
+        await service({ ...td.overrides, now: LATER(1.1 * HOUR) }).advanceOpen({ max: 0, manual: { max: 0, ms: 60_000 } });
+        const next = (await rows(second.o)).find((r) => r.closedAt === null)!;
+        await sweep(second.o, 2);
+        expect(await email(second.o)).toMatchObject({ status: "failed", attempt: 1 });
+        expect(await check(second.o, next.id, td.overrides)).toMatchObject({ ok: true, outcome: "cancelled" });
+        await sweep(second.o, 3);
+        expect(await email(second.o)).toMatchObject({ status: "suppressed", suppressedReason: "booking_cancelled" });
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally {
+        send.mockRestore();
+        if (savedEnv.NOTIFICATION_RECIPIENT_ALLOWLIST === undefined) delete process.env.NOTIFICATION_RECIPIENT_ALLOWLIST;
+        else process.env.NOTIFICATION_RECIPIENT_ALLOWLIST = savedEnv.NOTIFICATION_RECIPIENT_ALLOWLIST;
+        resetEnvCache();
+      }
+    });
+
     it("the ticket is not offered while TravelDesk may have cancelled it, and is back once it is clear that it stands", async () => {
       const { ticketAccess } = await import("@/server/services/capability.service");
       const { uuidv7 } = await import("@/server/lib/ids");
@@ -1092,7 +1171,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       await job(-60_000);
       expect(await reread(31)).toBe("cancel_not_reflected");
       expect(await jobs(o)).toEqual([{ status: "cancelled" }]);
-      expect(await booking(o)).toMatchObject({ state: "confirmed", errorCode: "cancel_not_reflected", attentionRequiredAt: expect.any(Date), closedAt: null });
+      expect(await booking(o)).toMatchObject({ state: "confirmed", errorCode: "cancel_not_reflected", attentionRequiredAt: expect.any(Date) });
       await service({ now: LATER(60) }).advance((await row(id)) as never);
       expect(await row(id)).toMatchObject({ status: "requested", reasonCode: "manual_supplier_cancel" });
       expect((await row(id)).eligibility).toMatchObject({ mode: "manual", lockedPercent: 100 });

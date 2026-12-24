@@ -631,6 +631,8 @@ const WAITING_REASONS: readonly string[] = [MANUAL_CANCEL_REASON, CANCELLED_AFTE
 export function cancellationReason(c: { status: string; reasonCode: string | null; eligibility?: unknown }, bookingState: string | undefined): string | null {
   if (!c.reasonCode) return null;
   const percent = c.reasonCode === SHORT_REFUND_REASON ? readManualLock(c.eligibility)?.percent : null;
+  // Refused, so the code above took the place of why. The provider may show money that already went back.
+  if (percent && c.status === "refund_failed") return `The ${percent}% refund was not made here. Check the payment provider first. A cancellation with a full refund was sent before it, so also check if the client is owed the other ${100 - percent}%`;
   if (percent) return `Refund of ${percent}% only. A cancellation with a full refund was sent first. Check if the client is owed the other ${100 - percent}%`;
   const waiting = ["requested", "cancelling", "cancel_unverified"].includes(c.status) && bookingState !== "cancelled";
   if (!waiting && WAITING_REASONS.includes(c.reasonCode)) return null;
