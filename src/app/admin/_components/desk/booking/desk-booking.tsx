@@ -32,9 +32,10 @@ import { HandOverDialog, ManualDialog, WithdrawDialog } from "./dialogs";
 import { checkIsLive, nextSteps, wayBack, type NextStep } from "./next-step";
 import { openForPrint } from "./open-ticket";
 import { deliveryShown, Rail } from "./rail";
-import { approvalRefused, isUnconfirmed, ticketToPrint } from "./text";
+import { approvalRefused, isBooked, isUnconfirmed, ticketToPrint } from "./text";
 import { useClock, useCountdownNotice } from "./use-clock";
 import { useDraft, useIntentKey, useRunner, useStatusPoll } from "./use-desk-file";
+import { TeamNotes } from "./team-notes";
 import { useKeepFocus } from "./use-keep-focus";
 
 const EDITED: DeskLabel = { text: "Price not checked", tone: "neutral", next: "Check the price", rank: 0 };
@@ -185,7 +186,8 @@ export function DeskBooking({ view, serverNow, qr }: { view: DeskFileView; serve
       </Link>
       <header className="mb-5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <h1 className="min-w-0 text-2xl leading-tight break-words sm:text-[1.75rem]">{view.client.name}</h1>
-        <StatusPill tone={label.tone}>{label.text}</StatusPill>
+        {/* An open change request is what a person acts on, as in the lists. */}
+        {isBooked(phase) && view.change?.open ? <StatusPill tone="warning">Change asked</StatusPill> : <StatusPill tone={label.tone}>{label.text}</StatusPill>}
         {reference ? (
           <p className="text-sm text-ink-700 tnum">
             {reference}
@@ -199,9 +201,9 @@ export function DeskBooking({ view, serverNow, qr }: { view: DeskFileView; serve
       <p role="status" aria-live="polite" className="sr-only">
         {spoken}
       </p>
-      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_22.5rem] lg:grid-rows-[auto_1fr]">
+      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_22.5rem] lg:grid-rows-[auto_auto_1fr]">
         <BookingForm view={view} editor={editor} today={today} onSaveClient={saveClient} />
-        <div className="h-full min-w-0 lg:row-span-2">
+        <div className="h-full min-w-0 lg:row-span-3">
           <Rail
             panel={rail}
             view={shown}
@@ -227,6 +229,7 @@ export function DeskBooking({ view, serverNow, qr }: { view: DeskFileView; serve
             onWithdraw={() => (wayBack(shown, phase)?.confirm ? setDialog("withdraw") : void run("withdraw", () => withdrawApproval(fileId)))}
           />
         </div>
+        <TeamNotes fileId={fileId} notes={view.notes} />
         <Log log={view.log} crm={view.crm} today={today} />
       </div>
       {main ? (

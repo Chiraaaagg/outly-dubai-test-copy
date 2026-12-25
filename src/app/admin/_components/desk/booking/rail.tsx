@@ -11,6 +11,8 @@ import { fmtDayTime, fmtMinor } from "../format";
 import { refusalText } from "../home/reach";
 import { SellStop } from "../sell-stop";
 import { AnotherBooking } from "./another-booking";
+import { ChangeRequestBlock } from "./change-request";
+import { SameActivity } from "./client-history";
 import { Delivery } from "./delivery";
 import { replaceStep, wayBack, type NextStep } from "./next-step";
 import { LinkPayment, QrPayment } from "./payment";
@@ -182,6 +184,7 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
         <>
           <Progress view={view} phase={phase} now={now} runner={props.side} mainButton={mainButton} />
           {isBooked(phase) ? <AnotherBooking client={view.client} /> : null}
+          {isBooked(phase) && view.change ? <ChangeRequestBlock slot={view.change} className="border-t border-ink-200 pt-4" /> : null}
         </>
       );
     case "cancel_waiting":
@@ -345,6 +348,7 @@ function Priced({ view, phase, now, live, runner, side, mainButton, second, rech
       ) : view.previousTotalMinor !== null && view.previousTotalMinor !== check.totalMinor ? (
         <PriceChanged title="The price changed" from={fmtMinor(view.previousTotalMinor, check.currency)} to={fmtMinor(check.totalMinor, check.currency)} />
       ) : null}
+      <SameActivity same={view.sameActivity} />
       <Total check={check} now={now} live={live || rechecking} />
       <Terms check={check} />
       <Policy check={check} cost={view.can.seeCosts ? view.cost : null} />

@@ -150,6 +150,10 @@ export const deskReviewService: DeskReviewService = {
       .sort(reviewOrder);
   },
 
+  async salesPage() {
+    throw new Error("not built yet");
+  },
+
   async markReviewed(actor, orderId, note) {
     requirePermission(actor, "desk.approve");
     if (!isFileId(orderId)) throw deskRefusal("file_not_found");

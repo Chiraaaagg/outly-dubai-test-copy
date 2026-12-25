@@ -517,6 +517,9 @@ const HISTORY: Record<string, string> = {
   "desk.delivery_chosen": "Changed how the ticket is given",
   "desk.ticket_resent": "Sent the ticket again by email",
   "desk.sale_reviewed": "Marked the sale as reviewed",
+  "desk.note_added": "Added a note for the team",
+  "desk.change_requested": "Recorded a change the client asked for",
+  "desk.change_closed": "Closed the change request",
   "tickets.view_document": "Opened the ticket",
   "tickets.view_generated_document": "Opened the ticket",
 };

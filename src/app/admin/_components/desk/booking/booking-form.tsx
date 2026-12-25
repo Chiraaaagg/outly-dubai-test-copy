@@ -11,6 +11,7 @@ import { AsyncSearch } from "./async-search";
 import { ClientForm, type ClientInput } from "./client-form";
 import { lineFor, lineOf, optionKey } from "./text";
 import type { DraftEditor } from "./use-desk-file";
+import { ClientHistory } from "./client-history";
 import { useKeepFocus } from "./use-keep-focus";
 import { WhenStep } from "./when-step";
 
@@ -83,6 +84,7 @@ export const BookingForm = memo(function BookingForm({
             {view.client.name}
             <span className="text-ink-600">, {view.client.phoneMasked}</span>
             {view.client.email ? <span className="break-all text-ink-600">, {view.client.email}</span> : null}
+            <ClientHistory history={view.history} />
           </>
         }
         open={show("client", true)}

@@ -16,6 +16,7 @@
 import type { RefundSteps } from "@/lib/refund-steps";
 import type { Currency } from "@/lib/types";
 import type { Actor } from "@/server/lib/actor";
+import type { ChangeSlot, ClientHistoryView, DeskSalesFilter, DeskSalesPage, SameActivityView, TeamNote } from "./after-sale-contracts";
 
 /* ------------------------------------------------------------------ limits */
 
@@ -293,6 +294,14 @@ export interface DeskFileView {
   status: DeskStatus;
   /** Reference and stored times of each step that is on. */
   steps: { paidAt: string | null; confirmedAt: string | null; ticketReadyAt: string | null };
+  /** Notes for the team, newest first. Never sent to the client. */
+  notes: TeamNote[];
+  /** Earlier bookings of this phone number; null when there are none, or when they could not be read. */
+  history: ClientHistoryView | null;
+  /** The client already holds the drafted activity on that date. Only before payment. */
+  sameActivity: SameActivityView | null;
+  /** The change request of the booked activity. Null until it is booked. */
+  change: ChangeSlot | null;
   /** Net-free history for the screen, newest last. */
   log: { at: string; who: string; text: string }[];
   /** Null when this person may sell. Otherwise the screen says why, once, and offers no way to pay. */
@@ -540,6 +549,8 @@ export interface DeskStatusService {
 
 export interface DeskReviewService {
   sales(actor: DeskActor, filter: { reviewed: boolean }): Promise<DeskSaleRow[]>;
+  /** The same rows with a date range, a seller and pages (doc 34 section 3.4). */
+  salesPage(actor: DeskActor, filter: DeskSalesFilter): Promise<DeskSalesPage>;
   markReviewed(actor: DeskActor, orderId: string, note?: string): Promise<void>;
 }
 

@@ -19,14 +19,18 @@ import { itemPayableMinor } from "../services/order.service";
 import { createOpsAlertService, type OpsIncident } from "../services/ops-alert.service";
 import { readinessService } from "../services/readiness.service";
 import { currentHolder, deskApprovalState, deskDraftOf, deskEmailChecked, isFileId, loadDeskFile, type DeskApprovalState, type DeskDb } from "./desk-access";
+import { changeRequestService } from "./change-request.service";
 import { deskEventIncidents } from "./desk-alerts";
 import { deskTermsOf, diffDeskTerms, needsApproval, paidOrderRefusal, readDeskQuote, type DeskTerms } from "./desk-commit";
 import { deskDeliveryService } from "./desk-delivery.service";
 import { readDeskLimits } from "./desk-limits";
 import { CANCEL_WAITING, deskPayLinkService } from "./desk-pay-link.service";
+import { historyFor } from "./desk-history";
+import { notesOf } from "./desk-notes.service";
 import { deskOfferVerdict, unitNeedsAges } from "./desk-search.service";
 import {
   cancelWaiting,
+  dubaiDayTime,
   historyText,
   isUnsettled,
   isWaiting,
@@ -61,6 +65,7 @@ import {
   type DeskLineDraft,
   type DeskListRow,
   type DeskPayment,
+  type DeskPhase,
   type DeskRefusalCode,
   type DeskSellStop,
   type DeskStatus,
@@ -90,6 +95,8 @@ const LIST_LIMIT = 200;
 const UNREAD_BACK_MS = 7 * 24 * 60 * 60_000;
 const UNREAD_LIMIT = 100;
 const LOG_LIMIT = 200;
+/** The phases in which a client can ask for a change. */
+const BOOKED: ReadonlySet<DeskPhase> = new Set(["confirmed", "ticket_ready"]);
 /** Ready tickets older than this no longer raise an alert. */
 const TICKET_ALERT_BACK_MS = 24 * 60 * 60_000;
 
@@ -99,7 +106,7 @@ const newestOf = (dates: (Date | null | undefined)[]): Date | null => dates.redu
 /* ------------------------------------------------------------------- scope */
 
 /** The caller's files, as a query. The same rule as `loadDeskFile` (desk-access.ts), which guards each single file. */
-function visibleTo(actor: DeskActor): Prisma.DeskFileWhereInput {
+export function visibleTo(actor: DeskActor): Prisma.DeskFileWhereInput {
   if (hasPermission(actor, "desk.approve")) return {};
   return {
     OR: [
@@ -797,7 +804,7 @@ export const deskStatusService: DeskStatusService = {
       holders(files),
       productIds.length ? prisma.product.findMany({ where: { id: { in: productIds } }, select: { id: true, title: true } }) : [],
     ]);
-    const name = await staffNames([...held.values()].flatMap((h) => [h.id, h.from]));
+    const [name, changes] = await Promise.all([staffNames([...held.values()].flatMap((h) => [h.id, h.from])), changeRequestService.openOrders(loaded.flatMap((l) => (l.order ? [l.order.id] : [])))]);
     const titles = new Map(products.map((p) => [p.id, p.title]));
 
     const rows = loaded.map((l) => {
@@ -805,6 +812,8 @@ export const deskStatusService: DeskStatusService = {
       const { stage, status } = readStatus(actor, l, limits, now);
       const line = firstLine.get(id);
       const owner = held.get(id)!;
+      // On a booked activity the open request is what a person acts on next.
+      const asked = l.order && BOOKED.has(stage.phase) ? changes.get(l.order.id) : undefined;
       const row: DeskListRow = {
         id,
         clientName: leadNames.get(id) ?? "",
@@ -813,7 +822,7 @@ export const deskStatusService: DeskStatusService = {
         handedOverBy: owner.from ? name(owner.from) : null,
         activity: (line && titles.get(line.productId)) ?? "No activity yet",
         when: whenOf(line),
-        label: status.label,
+        label: asked ? { text: "Change asked", tone: "warning", next: `A manager answers by ${dubaiDayTime(asked.answerBy)}`, rank: 0 } : status.label,
         waiting: status.waiting,
         createdAt: l.file.createdAt.toISOString(),
       };
@@ -844,7 +853,7 @@ export const deskStatusService: DeskStatusService = {
     const paid = !BEFORE_PAYMENT.has(stage.phase);
     // After payment the cost is that of the quote that was sold, not of a later check.
     const quoteId = (paid ? l.facts.order?.quoteId : null) ?? l.stored.check?.quoteId ?? null;
-    const [rows, crm, ticket, payment, priced, sold, codeSentAt, described] = await Promise.all([
+    const [rows, crm, ticket, payment, priced, sold, codeSentAt, described, notes, client, changes] = await Promise.all([
       historyRows(fileId, l.order),
       crmChipFor(fileId, l.order?.id ?? null),
       stage.phase === "ticket_ready" && hasPermission(actor, "desk.tickets.own") ? deskDeliveryService.ticket(actor, fileId) : null,
@@ -853,6 +862,9 @@ export const deskStatusService: DeskStatusService = {
       l.order ? prisma.order.findUnique({ where: { id: l.order.id }, select: { leadEmail: true } }) : null,
       email ? deskEmailCodes.lastSentAt(fileId, email) : null,
       describeDraft(draft, inquiry.leadName),
+      notesOf(fileId),
+      historyFor(actor, { fileId, phone: inquiry.leadPhone, lines: paid ? [] : draft.lines }),
+      l.order && BOOKED.has(stage.phase) ? changeRequestService.forOrder(actor, l.order.id) : [],
     ]);
     const name = await staffNames([holderId, file.createdBy, file.approvalRequestedBy, file.approvalOpenedBy, l.approval.latest?.approvedBy, handler?.staffUserId, handler?.addedBy, ...rows.map((a) => a.actorId)]);
 
@@ -914,6 +926,11 @@ export const deskStatusService: DeskStatusService = {
       crm,
       status: r.status,
       steps,
+      notes,
+      history: client.history,
+      sameActivity: client.same,
+      // One activity per order in release 1.
+      change: changes[0] ?? null,
       log,
       websiteHotel: inquiry.hotel?.trim() || null,
       sellStop: r.ctx.stop,

@@ -17,11 +17,16 @@ export function DeskHome({ list, loadedAt, me, manager, sellStop }: { list: Acti
         title="Desk"
         sub="Book an activity for a client."
         actions={
-          manager ? (
-            <ButtonLink href="/admin/desk/sales" variant="outline">
-              Sales to review
+          <>
+            <ButtonLink href="/admin/bookings/all" variant="outline">
+              Find a booking
             </ButtonLink>
-          ) : null
+            {manager ? (
+              <ButtonLink href="/admin/desk/sales" variant="outline">
+                Sales to review
+              </ButtonLink>
+            ) : null}
+          </>
         }
       />
       {sellStop ? <SellStop stop={sellStop} className="mb-4" /> : null}

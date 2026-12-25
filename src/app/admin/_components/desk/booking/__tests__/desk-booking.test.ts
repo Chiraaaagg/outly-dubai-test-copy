@@ -356,7 +356,7 @@ describe("source rules", () => {
       const source = readFileSync(join(dir, f), "utf8");
       expect(source, f).not.toMatch(/desk-imports\/qr-code|from "qrcode"|requireFreshTotp|totp/i);
       // From the server only the shared vocabulary, which holds no server code.
-      for (const m of source.matchAll(/from "@\/server\/([^"]+)"/g)) expect(m[1], f).toBe("staffdesk/contracts");
+      for (const m of source.matchAll(/from "@\/server\/([^"]+)"/g)) expect(["staffdesk/contracts", "staffdesk/after-sale-contracts"], f).toContain(m[1]);
     }
     expect(readFileSync(join(process.cwd(), "src/components/desk-imports/qr-code.tsx"), "utf8")).toContain('import "server-only";');
   });

@@ -329,6 +329,8 @@ model AdminUser {
   availability       AgentAvailability?
   assignedInquiries  Inquiry[]            @relation("InquiryAssignedAgent")
   ordersCreated      Order[]              @relation("OrderCreatedByAgent")
+  changesRequested    BookingChangeRequest[]      @relation("ChangeRequestedBy")
+  changesResolved     BookingChangeRequest[]      @relation("ChangeResolvedBy")
   settingsUpdated    Setting[]
   waConversations    WaConversation[]
   approvalsRequested PrivilegedApproval[] @relation("ApprovalRequestedBy")
@@ -1545,6 +1547,7 @@ model Inquiry {
   /// Set once the inquiry is served on the staff Desk.
   deskFile       DeskFile?
   deskHandlers   DeskFileHandler[]
+  changeRequests BookingChangeRequest[]
   deskApprovals  DeskSaleApproval[]
   deskPayLinks   DeskPayLink[]
 
@@ -1756,6 +1759,7 @@ model Order {
   documents            SupplierDocument[]
   capabilityGrants     GuestCapabilityGrant[]
   cancellationRequests CancellationRequest[]
+  changeRequests       BookingChangeRequest[]
   staffAuthorisations  StaffBookingAuthorisation[]
   deskApproval         DeskSaleApproval?
   deskReview           DeskSaleReview?
@@ -1832,6 +1836,7 @@ model OrderItem {
   remedies             CustomerRemedy[]
   documents            SupplierDocument[]
   cancellationRequests CancellationRequest[]
+  changeRequests       BookingChangeRequest[]
   staffAuthorisations  StaffBookingAuthorisation[]
 
   @@index([orderId], map: "order_items_order_idx")
@@ -3167,6 +3172,43 @@ model DeskSaleReview {
   reviewer   AdminUser? @relation(fields: [reviewedBy], references: [id], onDelete: Restrict)
 
   @@map("desk_sale_reviews")
+}
+
+/// Doc 34 section 3.3. A client's wish to change one booked activity, and a manager's answer. A tracked note with a
+/// deadline: it moves no money, calls no supplier and no worker reads it. At most one row per item with status `open`
+/// (partial unique index, SQL only). Checks, the guard trigger and RLS are in migration 20261225150000 (SQL only).
+model BookingChangeRequest {
+  id                String     @id @db.Uuid
+  orderId           String     @map("order_id") @db.Uuid
+  orderItemId       String     @map("order_item_id") @db.Uuid
+  /// The Desk file. Null for a website booking.
+  inquiryId         String?    @map("inquiry_id") @db.Uuid
+  /// date | guests | name | hotel | other
+  kind              String
+  /// Free text, may hold a guest's name. Cleared by the data deletion flow.
+  details           String
+  wantedDate        DateTime?  @map("wanted_date") @db.Date
+  /// open | changed | rebooked | refused | withdrawn
+  status            String     @default("open")
+  requestedBy       String     @map("requested_by") @db.Uuid
+  requestedAt       DateTime   @default(now()) @map("requested_at") @db.Timestamptz(6)
+  dueAt             DateTime   @map("due_at") @db.Timestamptz(6)
+  resolvedBy        String?    @map("resolved_by") @db.Uuid
+  resolvedAt        DateTime?  @map("resolved_at") @db.Timestamptz(6)
+  outcomeNote       String?    @map("outcome_note")
+  evidenceRef       String?    @map("evidence_ref")
+  newOrderReference String?    @map("new_order_reference")
+  order             Order      @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  orderItem         OrderItem  @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+  inquiry           Inquiry?   @relation(fields: [inquiryId], references: [id], onDelete: SetNull)
+  requester         AdminUser  @relation("ChangeRequestedBy", fields: [requestedBy], references: [id], onDelete: Restrict)
+  resolver          AdminUser? @relation("ChangeResolvedBy", fields: [resolvedBy], references: [id], onDelete: Restrict)
+
+  @@index([status, dueAt], map: "booking_change_requests_status_due_idx")
+  @@index([orderId], map: "booking_change_requests_order_idx")
+  @@index([orderItemId], map: "booking_change_requests_item_idx")
+  @@index([inquiryId], map: "booking_change_requests_inquiry_idx")
+  @@map("booking_change_requests")
 }
 
 /// Permission to pay for one draft (doc 31 §2.26). Not an order, not a payment
