@@ -663,9 +663,8 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
             const none: string[] = [];
             const lateAsk = await desk("warn-late-ask");
             none.push(await asksOurTeam(lateAsk));
-            const after = await askedFree("warn-asked-after");
-            await prisma.cancellationRequest.update({ where: { id: after.exception }, data: { createdAt: new Date(FREE_UNTIL) } });
-            none.push(after.exception);
+            const after = await desk("warn-asked-after", { freeCancellationUntilUtc: FREE_UNTIL });
+            none.push(await asksOurTeam(after, new Date(FREE_UNTIL)));
             const website = await stepped("warn-website", { freeCancellationUntilUtc: FREE_UNTIL });
             const staff = await desk("warn-staff", { freeCancellationUntilUtc: FREE_UNTIL });
             const { uuidv7 } = await import("@/server/lib/ids");
