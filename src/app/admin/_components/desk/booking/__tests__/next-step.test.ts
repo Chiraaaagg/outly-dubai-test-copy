@@ -152,7 +152,8 @@ describe("a booking that is done", () => {
 describe("an open change request", () => {
   it("keeps the screen asking in every phase, so the answer appears by itself", () => {
     const change = { open: { id: "c1" } } as unknown as ReturnType<typeof viewOf>["change"];
-    for (const phase of ALL_PHASES) expect(nextAskMs({ ...viewOf(phase), change }, false, 3_600_000, NOW), phase).toBe(30_000);
+    for (const phase of ALL_PHASES) expect(nextAskMs({ ...viewOf(phase), change }, false, 0, NOW), phase).toBe(30_000);
+    expect(nextAskMs({ ...viewOf("ticket_ready"), change }, false, 600_000, NOW)).toBe(120_000);
     expect(nextAskMs({ ...viewOf("not_booked_refunded"), change: null }, false, 0, NOW)).toBeNull();
   });
 });

@@ -133,8 +133,6 @@ export function pollDelay(unchangedMs: number, base = 5_000): number {
   return base;
 }
 
-const CHANGE_ASK_MS = 30_000;
-
 /**
  * When the open screen asks again, or null for not by itself. A ticket that is ready waits for nothing, but the booking
  * may still be cancelled elsewhere: the screen then looks now and then until the activity is over.
@@ -142,7 +140,7 @@ const CHANGE_ASK_MS = 30_000;
 export function nextAskMs(view: Pick<DeskFileView, "draft" | "pollAfterMs" | "status" | "change">, waiting: boolean, unchangedMs: number, now: number): number | null {
   if (waiting) return pollDelay(unchangedMs, view.pollAfterMs || undefined);
   // Somebody waits for a manager's answer, whatever became of the booking.
-  if (view.change?.open) return CHANGE_ASK_MS;
+  if (view.change?.open) return unchangedMs < 10 * MINUTE ? 30_000 : 2 * MINUTE;
   if (view.status.phase !== "ticket_ready") return null;
   const days = view.draft.lines.flatMap((l) => l.serviceDate ?? []).sort();
   return quietPollMs(unchangedMs, days.at(-1) ?? null, now);

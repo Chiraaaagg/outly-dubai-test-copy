@@ -96,17 +96,18 @@ describe("the time of the confirmation", () => {
 });
 
 describe("the refund of a cancelled booking", () => {
-  const given = (refundedMinor: bigint, ...refunds: string[]) =>
+  const facts = (refundedMinor: bigint, refunds: string[], open: string | null = null) =>
     orderFactsOf({
       id: "o1",
       status: "confirmed",
       placedAt: new Date(0),
       quote: null,
       paymentSaga: { state: "fulfilled", payment: { quoteId: "q1", amountMinor: 100n, capturedMinor: 100n, refundedMinor, authorizedAt: null, capturedAt: null, refunds: refunds.map((status) => ({ status, amountMinor: 50n })) } },
-      items: [],
+      items: [{ cancellationRequests: open ? [{ kind: open, status: "refund_failed", requestedVia: "staff", eligibility: null, attentionRequiredAt: null, createdAt: new Date(0) }] : [], supplierBookings: [] }],
       staffAuthorisations: [],
       remedies: [],
     } as unknown as Parameters<typeof orderFactsOf>[0]).refundDone;
+  const given = (refundedMinor: bigint, ...refunds: string[]) => facts(refundedMinor, refunds);
   const done = (...refunds: string[]) => given(refunds.includes("succeeded") ? 50n : 0n, ...refunds);
 
   it("has arrived when the newest one succeeded and none is on its way", () => {
@@ -115,6 +116,11 @@ describe("the refund of a cancelled booking", () => {
   });
 
   it("has arrived when ours failed and the money was sent at the provider", () => {
-    expect([given(50n, "failed"), given(50n), given(50n, "failed", "accepted")]).toEqual([true, true, false]);
+    expect([given(50n, "failed"), given(100n), given(50n), given(50n, "failed", "accepted")]).toEqual([true, true, false, false]);
+  });
+
+  it("has not arrived while the cancellation is open: some of the money is not all that is owed", () => {
+    expect([facts(50n, ["failed"], "supported"), facts(100n, [], "supported"), facts(50n, ["succeeded"], "supported")]).toEqual([false, false, false]);
+    expect(facts(50n, ["succeeded"], "exception")).toBe(true);
   });
 });

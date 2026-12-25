@@ -205,6 +205,18 @@ function cancelOf(i: DeskOrderRow["items"][number]): DeskCancelFacts | null {
 
 const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "unknown"]);
 
+/**
+ * The newest refund arrived and none is on its way, or our team sent the money at the provider after ours failed. Only for
+ * an order with no open cancellation: that stays open until the client has the whole amount owed, so some money back is
+ * not enough.
+ */
+function refundArrived(p: { capturedMinor: bigint; refundedMinor: bigint; refunds: { status: string }[] }): boolean {
+  if (p.refunds.some((r) => REFUND_MOVING.has(r.status))) return false;
+  const last = p.refunds.at(-1);
+  if (!last) return p.capturedMinor > 0n && p.refundedMinor >= p.capturedMinor;
+  return last.status === "succeeded" || (p.refundedMinor > 0n && p.refunds.every((r) => r.status === "failed"));
+}
+
 export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
   const saga = o.paymentSaga;
   const payment = saga?.payment ?? null;
@@ -229,11 +241,7 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
     sagaFlagged: Boolean(saga?.attentionRequiredAt),
     captured: payment !== null && payment.capturedMinor > 0n && payment.capturedMinor >= payment.amountMinor,
     refundStarted: payment !== null && (payment.refundedMinor > 0n || payment.refunds.some((r) => r.status !== "failed")),
-    // Money that went back although every refund of ours failed was sent at the provider by hand.
-    refundDone:
-      payment !== null &&
-      !payment.refunds.some((r) => REFUND_MOVING.has(r.status)) &&
-      (payment.refunds.at(-1)?.status === "succeeded" || (payment.refundedMinor > 0n && payment.refunds.every((r) => r.status === "failed"))),
+    refundDone: payment !== null && !o.items.some((i) => i.cancellationRequests[0]?.kind === "supported") && refundArrived(payment),
     remedy: o.remedies[0]?.reason ?? null,
     items,
     changedAt: (changed ?? o.placedAt).toISOString(),
