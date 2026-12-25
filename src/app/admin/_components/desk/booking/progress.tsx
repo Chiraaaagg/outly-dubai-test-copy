@@ -7,7 +7,7 @@ import { Timeline, TimelineContent, TimelineIndicator, TimelineItem, TimelineSep
 import { Button, PrivateButtonLink } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Alert } from "@/components/ui/primitives";
-import type { DeskFileView, DeskPhase } from "@/server/staffdesk/contracts";
+import { CLIENT_ASKED_TEXT, type DeskFileView, type DeskPhase } from "@/server/staffdesk/contracts";
 import { fmtLeft, fmtTime } from "../format";
 import { reach, refusalText } from "../home/reach";
 import { EmailCode } from "./delivery";
@@ -71,7 +71,8 @@ export function Progress({ view, phase, now, runner, mainButton }: { view: DeskF
       ) : (
         <Alert tone={slow ? "warning" : "info"} title={slow ? status.label.text : TELL[phase].title}>
           {slow ? <p className="mb-1.5">{status.label.next}</p> : null}
-          <p>You can tell the client: &quot;{TELL[phase].say}&quot;</p>
+          {/* "Your ticket is on its way" is no answer to a client who asked to cancel. */}
+          {status.label.text !== CLIENT_ASKED_TEXT ? <p>You can tell the client: &quot;{TELL[phase].say}&quot;</p> : null}
           <p className="mt-1.5">You can start the next client. This one stays on the list.</p>
         </Alert>
       )}

@@ -13,7 +13,7 @@
  */
 
 import type { Currency } from "@/lib/types";
-import type { DeskLabel, DeskPhase, DeskRefusalCode, DeskSellStop, DeskTone, PayLinkCloseReason } from "./contracts";
+import { CLIENT_ASKED_TEXT, type DeskLabel, type DeskPhase, type DeskRefusalCode, type DeskSellStop, type DeskTone, type PayLinkCloseReason } from "./contracts";
 
 /* ------------------------------------------------------------------- facts */
 
@@ -343,7 +343,7 @@ function clientAsked(s: DeskStage, c: DeskLabelContext): DeskLabel {
     : c.now < ms(s.freeUntil)
       ? `Free cancellation ends ${dubaiDayTime(s.freeUntil)}. Ask operations to cancel it before then. The booking stands until they do`
       : "Free cancellation has ended, but the client asked in time. Call operations now. The booking stands until they cancel it";
-  return say("Client asked to cancel", "warning", next, 1);
+  return say(CLIENT_ASKED_TEXT, "warning", next, 1);
 }
 
 const cancelRefused = (next: string) => say("Cancellation refused, booking stands", "warning", next, 1);

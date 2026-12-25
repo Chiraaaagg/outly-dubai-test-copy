@@ -194,6 +194,9 @@ export interface DeskLabel {
   rank: number;
 }
 
+/** The label of a booking whose client asked our team to cancel. Shared, so the screen knows not to offer words that ignore it. */
+export const CLIENT_ASKED_TEXT = "Client asked to cancel";
+
 /** The light poll. No personal data. `token` changes whenever the screen must reload the file. */
 export interface DeskStatus {
   fileId: string;

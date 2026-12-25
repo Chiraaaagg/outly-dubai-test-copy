@@ -4,7 +4,7 @@ import { createElement as h, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { QRCode } from "@/components/desk-imports/qr-code";
-import type { DeskFileView } from "@/server/staffdesk/contracts";
+import { CLIENT_ASKED_TEXT, type DeskFileView } from "@/server/staffdesk/contracts";
 import { DeskBooking } from "../desk-booking";
 import { ALL_PHASES, approval, check, linkPayment, NOW, qrPayment, viewOf } from "./_view";
 
@@ -303,6 +303,15 @@ describe("after payment", () => {
     const out = text(viewOf("ticket_ready", { label: { text: "Client asked to cancel", tone: "warning", next: "Operations answers the client. The booking stands until then" } }));
     expect(out).toContain("Operations answers the client. The booking stands until then");
     expect(out).toContain("Print ticket");
+  });
+
+  it("a client who asked to cancel is not told that the ticket is on its way; everybody else still is", () => {
+    const words = "You're booked. Your ticket is on its way.";
+    const asked = text(viewOf("confirmed", { label: { text: CLIENT_ASKED_TEXT, tone: "warning", next: "Free cancellation ends Fri 25 Dec, 19:23. Ask operations to cancel it before then" } }));
+    expect(asked).toContain("Free cancellation ends Fri 25 Dec, 19:23.");
+    expect(asked).toContain("You can start the next client.");
+    expect(asked).not.toMatch(/You can tell the client|on its way/);
+    for (const label of [{}, { text: "Booked, ticket pending", tone: "warning" }, { text: "Cancellation refused, booking stands", tone: "warning" }] as const) expect(text(viewOf("confirmed", { label }))).toContain(words);
   });
 
   it("only a booking still on its way to a confirmation reads as not confirmed yet", () => {
