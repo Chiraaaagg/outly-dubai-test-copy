@@ -26,7 +26,7 @@ export default async function DeskSalesPage({ searchParams }: { searchParams: Pr
   if (q.tab === "agents") {
     const sales = problem || !range ? null : await runAction(() => deskSalesSummaryService.byAgent(deskActorFrom(session), range));
     return (
-      <SalesReview tab="agents" sales={null} filters={<SalesFilters q={q} problem={problem} sellers={[]} today={today} />}>
+      <SalesReview tab="agents" sales={null} filters={<SalesFilters key="filters" q={q} problem={problem} sellers={[]} today={today} />}>
         {sales && range ? <SalesByAgent sales={sales} range={range} /> : null}
       </SalesReview>
     );
@@ -42,7 +42,7 @@ export default async function DeskSalesPage({ searchParams }: { searchParams: Pr
       tab={q.tab}
       address={salesHref(q)}
       sales={sales?.ok ? { ok: true, data: sales.data.rows } : sales}
-      filters={<SalesFilters q={q} problem={problem} sellers={sellers.ok ? sellers.data : []} today={today} />}
+      filters={<SalesFilters key="filters" q={q} problem={problem} sellers={sellers.ok ? sellers.data : []} today={today} />}
       pager={found && found.total > found.pageSize ? <Pagination key="pager" page={found.page} pageSize={found.pageSize} total={found.total} hrefFor={(page) => salesHref({ ...q, page })} /> : null}
     />
   );

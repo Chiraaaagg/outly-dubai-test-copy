@@ -13,9 +13,9 @@ const noChange = () => () => {};
 /** The section "Messages" (doc 34 §3.6): the selling line of the WhatsApp ticket message. */
 export function MessagesForm({ line }: { line: string }) {
   const [state, action, pending] = useActionState<UpdateSettingResult | null, FormData>(updateSettingAction, null);
-  // What was said about the last save is over once the line changes.
+  // What was said about the last save is over once the line changes, or is saved again.
   const [typing, setTyping] = useState(false);
-  const said = typing ? null : state;
+  const said = typing || pending ? null : state;
   const error = said && !said.ok ? said.fields?.line : undefined;
   // Pressed before the page is ready, the browser would send the form itself: nothing saved, and the text in the address.
   const ready = useSyncExternalStore(noChange, () => true, () => false);
