@@ -17,6 +17,7 @@ import { deskQuoteService } from "@/server/staffdesk/desk-quote.service";
 import { deskReviewService } from "@/server/staffdesk/desk-review.service";
 import { deskSearchService } from "@/server/staffdesk/desk-search.service";
 import { deskStatusService } from "@/server/staffdesk/desk-status.service";
+import type { DeskSalesFilter, DeskSalesPage } from "@/server/staffdesk/after-sale-contracts";
 import type {
   DeskActor,
   DeskChangedField,
@@ -28,7 +29,6 @@ import type {
   DeskListRow,
   DeskOffer,
   DeskOfferDetail,
-  DeskSaleRow,
   DeskSellStop,
   DeskStatus,
   NewBookingInput,
@@ -273,8 +273,14 @@ export async function deskUnread(): Promise<ActionResult<number>> {
   return run("desk.use", (actor) => deskStatusService.unread(actor));
 }
 
-export async function deskSales(filter: { reviewed: boolean }): Promise<ActionResult<DeskSaleRow[]>> {
-  return run("desk.approve", (actor) => deskReviewService.sales(actor, parseWith(z.strictObject({ reviewed: z.boolean() }), filter)));
+const salesFilter = z.strictObject({
+  reviewed: z.boolean(),
+  range: z.strictObject({ from: dubaiDate, to: dubaiDate }).nullish(),
+  soldBy: id.nullish(),
+  page: z.number().int().min(1).optional(),
+});
+export async function deskSales(filter: DeskSalesFilter): Promise<ActionResult<DeskSalesPage>> {
+  return run("desk.approve", (actor) => deskReviewService.salesPage(actor, parseWith(salesFilter, filter)));
 }
 
 export async function markReviewed(orderId: string, note?: string): Promise<ActionResult<void>> {

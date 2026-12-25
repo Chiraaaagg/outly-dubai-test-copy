@@ -21,6 +21,8 @@ vi.mock("next/link", async () => {
     default: ({ href, children, prefetch: _p, ...rest }: { href: string; children?: unknown; prefetch?: unknown } & Record<string, unknown>) => createElement("a", { href, ...rest }, children as never),
   };
 });
+vi.mock("@/app/admin/_actions/change-requests", () => ({ openChangeRequest: vi.fn(), closeChangeRequest: vi.fn() }));
+vi.mock("@/app/admin/_actions/desk-notes", () => ({ addTeamNote: vi.fn() }));
 vi.mock("@/app/admin/_actions/desk", () => {
   const names = [
     "approve", "cancelLink", "cancelPayment", "changeTicketEmail", "checkEmailCode", "checkPrice", "colleagues", "createBooking", "deskStatus", "getOffer", "giveTicketMyself", "handOver", "linkCopied", "moveToManual",
@@ -316,9 +318,20 @@ describe("after payment", () => {
     expect(html(viewOf("attention", { bookingHref: "/admin/bookings/OUT-TEST-1" }))).toMatch(/href="\/admin\/bookings\/OUT-TEST-1"[^>]*>Open the booking page/);
   });
 
+  it("a request that is still open after the booking was cancelled can be closed on the file", () => {
+    const open = { id: "c1", orderItemId: "i1", kind: "date" as const, details: "Please move it to Sunday", wantedDate: "2026-12-27", askedBy: "Test Agent", mine: false, askedAt: "2026-12-25T06:00:00.000Z", answerBy: "2026-12-25T10:00:00.000Z", closed: null };
+    const change = { orderItemId: "i1", what: "Example Desert Drive, Sat 26 Dec", open, last: null, canAsk: false, canAnswer: true, cancelledSince: true, answerHref: null };
+    for (const phase of ["confirmed", "cancel_waiting", "not_booked_refunding", "not_booked_refunded", "attention"] as const) {
+      const out = text(viewOf(phase, { change }));
+      expect(out, phase).toContain("Change asked");
+      expect(out, phase).toContain("Please move it to Sunday");
+      expect(text(viewOf(phase)), phase).not.toContain("Change asked");
+    }
+  });
+
   it("a refused cancellation: the booking stands and the ticket is still handed over, and nobody is sent to a page with nothing to do", () => {
     const label = { text: "Cancellation refused, booking stands", tone: "warning", next: "Tell the client they can still use the ticket. Print it or send it in the chat" } as const;
-    const out = text(viewOf("ticket_ready", { label }));
+    const out = text(viewOf("ticket_ready", { label, bookingHref: "/admin/bookings/OUT-TEST-1" }));
     expect(out).toContain("Cancellation refused, booking stands");
     expect(out).toContain("Tell the client they can still use the ticket. Print it or send it in the chat");
     expect(out).toContain("Print ticket");

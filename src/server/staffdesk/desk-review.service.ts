@@ -1,14 +1,17 @@
 import "server-only";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import type { Currency } from "@/lib/types";
+import { dubaiDayStartUtc } from "@/lib/utils";
 import { hasPermission, requirePermission } from "../lib/actor";
 import { audit } from "../lib/audit";
 import { prisma, TX_OPTIONS } from "../lib/db";
+import { Errors } from "../lib/errors";
+import { SALES_MAX_DAYS, SALES_PAGE_SIZE, type SalesRange } from "./after-sale-contracts";
 import { isFileId, type DeskDb } from "./desk-access";
 import { dubaiDay, saleLabel, ticketGiven, type DeskTicketFacts } from "./desk-labels";
 import { deskRefusal } from "./desk-refusal";
 import { costOf, DESK_ORDER_SELECT, orderFactsOf, staffNames, ticketFactsFor } from "./desk-status.service";
-import type { DeskReviewService, DeskSaleRow } from "./contracts";
+import type { DeskActor, DeskReviewService, DeskSaleRow } from "./contracts";
 import { must } from "@/lib/invariant";
 
 /**
@@ -24,8 +27,19 @@ import { must } from "@/lib/invariant";
 const LIMIT = 200;
 const DAY_MS = 24 * 60 * 60_000;
 
-const deskOrder = { sourceInquiryId: { not: null }, items: { some: { fulfilmentOrigin: "staff_desk" } } } satisfies Prisma.OrderWhereInput;
-const cardApproved = { OR: [{ authorizedAt: { not: null } }, { capturedMinor: { gt: 0 } }] } satisfies Prisma.PaymentWhereInput;
+export const deskOrder = { sourceInquiryId: { not: null }, items: { some: { fulfilmentOrigin: "staff_desk" } } } satisfies Prisma.OrderWhereInput;
+export const cardApproved = { OR: [{ authorizedAt: { not: null } }, { capturedMinor: { gt: 0 } }] } satisfies Prisma.PaymentWhereInput;
+
+/** The moments a range of Dubai days covers: from the first midnight, up to and without the last. */
+export function salesRangeBounds(range: SalesRange): { gte: Date; lt: Date } {
+  const gte = dubaiDayStartUtc(range.from);
+  const lt = new Date(dubaiDayStartUtc(range.to).getTime() + DAY_MS);
+  const days = (lt.getTime() - gte.getTime()) / DAY_MS;
+  if (Number.isNaN(days)) throw Errors.validation({ from: "Choose a date" });
+  if (days < 1) throw Errors.validation({ to: "The To date is before the From date." });
+  if (days > SALES_MAX_DAYS) throw Errors.validation({ from: `Pick ${SALES_MAX_DAYS} days or fewer.` });
+  return { gte, lt };
+}
 
 /* ------------------------------------------------------------------- split */
 
@@ -78,12 +92,69 @@ async function salesAround(db: DeskDb, sales: readonly CapturedSale[]): Promise<
   return known(rows.map(capturedSale));
 }
 
-/* ----------------------------------------------------------------- service */
+/* -------------------------------------------------------------------- rows */
 
 /** Sales no second person saw come first, then the newest payment. */
 export function reviewOrder(a: Pick<DeskSaleRow, "kind" | "paidAt">, b: Pick<DeskSaleRow, "kind" | "paidAt">): number {
   return Number(a.kind === "approved") - Number(b.kind === "approved") || b.paidAt.localeCompare(a.paidAt);
 }
+
+const ROW_SELECT = {
+  ...DESK_ORDER_SELECT,
+  leadName: true,
+  leadPhone: true,
+  staffAuthorisations: {
+    orderBy: { id: "asc" },
+    select: { payLinkId: true, revokeReason: true, authorisedBy: true, orderTotalAedMinor: true, approvalFromMinor: true, approval: { select: { approvedBy: true } } },
+  },
+  deskReview: { select: { kind: true, splitFlag: true, reviewedBy: true, reviewedAt: true, note: true } },
+} satisfies Prisma.OrderSelect;
+
+async function toRows(actor: DeskActor, orders: Prisma.OrderGetPayload<{ select: typeof ROW_SELECT }>[]): Promise<DeskSaleRow[]> {
+  const now = Date.now();
+  const facts = new Map(orders.map((o) => [o.id, orderFactsOf(o)]));
+  const quoteIds = [...facts.values()].map((f) => f.quoteId).filter((q): q is string => q !== null);
+  const captured = known(orders.map(capturedSale));
+  const [tickets, around, quotes, name] = await Promise.all([
+    ticketFactsFor(orders),
+    salesAround(prisma, captured),
+    // The lines hold our cost: read only for someone who may see it.
+    hasPermission(actor, "desk.costs.view") && quoteIds.length ? prisma.quote.findMany({ where: { id: { in: quoteIds } }, select: { id: true, lines: true } }) : [],
+    staffNames(orders.flatMap((o) => [o.staffAuthorisations[0]?.authorisedBy, o.staffAuthorisations[0]?.approval?.approvedBy, o.deskReview?.reviewedBy])),
+  ]);
+  const saleOf = new Map(captured.map((s) => [s.orderId, s]));
+  const costs = new Map(quotes.map((q) => [q.id, costOf(q.lines)]));
+
+  return orders.map((o): DeskSaleRow => {
+    const f = facts.get(o.id)!;
+    const payment = o.paymentSaga?.payment ?? null;
+    const authorisation = o.staffAuthorisations[0];
+    const review = o.deskReview;
+    const ticket: DeskTicketFacts = tickets.get(o.id) ?? { openedAt: null, chatOpenedAt: null, emailedAt: null };
+    const sale = saleOf.get(o.id);
+    return {
+      orderId: o.id,
+      fileId: o.sourceInquiryId!,
+      reference: o.reference,
+      paidAt: (payment?.capturedAt ?? payment?.authorizedAt ?? o.placedAt).toISOString(),
+      soldBy: name(authorisation?.authorisedBy),
+      approvedBy: authorisation?.approval ? name(authorisation.approval.approvedBy) : null,
+      // Without a stored row nobody is known to have looked at the sale.
+      kind: (review?.kind as DeskSaleRow["kind"] | undefined) ?? "direct",
+      clientName: o.leadName,
+      activity: o.items.map((i) => i.titleSnapshot).join(", "),
+      totalMinor: Number(payment?.amountMinor ?? 0n),
+      currency: o.currency as Currency,
+      state: saleLabel(f, ticket, now),
+      ticketGiven: ticketGiven(ticket),
+      split: review?.reviewedAt ? review.splitFlag : sale !== undefined && isSplit(sale, around, Number(must(authorisation, "Desk review: the sale has no authorisation").approvalFromMinor)),
+      cost: (f.quoteId && costs.get(f.quoteId)) || null,
+      reviewed: review?.reviewedAt ? { by: name(review.reviewedBy), at: review.reviewedAt.toISOString(), note: review.note } : null,
+    };
+  });
+}
+
+/* ----------------------------------------------------------------- service */
 
 export const deskReviewService: DeskReviewService = {
   async sales(actor, filter) {
@@ -93,65 +164,45 @@ export const deskReviewService: DeskReviewService = {
       where: { ...deskOrder, paymentSaga: { payment: cardApproved }, deskReview: filter.reviewed ? { is: done } : { isNot: done } },
       orderBy: [{ placedAt: "desc" }, { id: "desc" }],
       take: LIMIT,
-      select: {
-        ...DESK_ORDER_SELECT,
-        leadName: true,
-        leadPhone: true,
-        staffAuthorisations: {
-          orderBy: { id: "asc" },
-          select: { payLinkId: true, revokeReason: true, authorisedBy: true, orderTotalAedMinor: true, approvalFromMinor: true, approval: { select: { approvedBy: true } } },
-        },
-        deskReview: { select: { kind: true, splitFlag: true, reviewedBy: true, reviewedAt: true, note: true } },
-      },
+      select: ROW_SELECT,
     });
-
-    const now = Date.now();
-    const facts = new Map(orders.map((o) => [o.id, orderFactsOf(o)]));
-    const quoteIds = [...facts.values()].map((f) => f.quoteId).filter((q): q is string => q !== null);
-    const captured = known(orders.map(capturedSale));
-    const [tickets, around, quotes, name] = await Promise.all([
-      ticketFactsFor(orders),
-      salesAround(prisma, captured),
-      // The lines hold our cost: read only for someone who may see it.
-      hasPermission(actor, "desk.costs.view") && quoteIds.length ? prisma.quote.findMany({ where: { id: { in: quoteIds } }, select: { id: true, lines: true } }) : [],
-      staffNames(orders.flatMap((o) => [o.staffAuthorisations[0]?.authorisedBy, o.staffAuthorisations[0]?.approval?.approvedBy, o.deskReview?.reviewedBy])),
-    ]);
-    const saleOf = new Map(captured.map((s) => [s.orderId, s]));
-    const costs = new Map(quotes.map((q) => [q.id, costOf(q.lines)]));
-
-    return orders
-      .map((o): DeskSaleRow => {
-        const f = facts.get(o.id)!;
-        const payment = o.paymentSaga?.payment ?? null;
-        const authorisation = o.staffAuthorisations[0];
-        const review = o.deskReview;
-        const ticket: DeskTicketFacts = tickets.get(o.id) ?? { openedAt: null, chatOpenedAt: null, emailedAt: null };
-        const sale = saleOf.get(o.id);
-        return {
-          orderId: o.id,
-          fileId: o.sourceInquiryId!,
-          reference: o.reference,
-          paidAt: (payment?.capturedAt ?? payment?.authorizedAt ?? o.placedAt).toISOString(),
-          soldBy: name(authorisation?.authorisedBy),
-          approvedBy: authorisation?.approval ? name(authorisation.approval.approvedBy) : null,
-          // Without a stored row nobody is known to have looked at the sale.
-          kind: (review?.kind as DeskSaleRow["kind"] | undefined) ?? "direct",
-          clientName: o.leadName,
-          activity: o.items.map((i) => i.titleSnapshot).join(", "),
-          totalMinor: Number(payment?.amountMinor ?? 0n),
-          currency: o.currency as Currency,
-          state: saleLabel(f, ticket, now),
-          ticketGiven: ticketGiven(ticket),
-          split: review?.reviewedAt ? review.splitFlag : sale !== undefined && isSplit(sale, around, Number(must(authorisation, "Desk review: the sale has no authorisation").approvalFromMinor)),
-          cost: (f.quoteId && costs.get(f.quoteId)) || null,
-          reviewed: review?.reviewedAt ? { by: name(review.reviewedBy), at: review.reviewedAt.toISOString(), note: review.note } : null,
-        };
-      })
-      .sort(reviewOrder);
+    return (await toRows(actor, orders)).sort(reviewOrder);
   },
 
-  async salesPage() {
-    throw new Error("not built yet");
+  /**
+   * Raw SQL for the ids only: Prisma cannot order by "seen by a second person" and by the first
+   * known payment time, and the order must hold across pages. It is `reviewOrder` above.
+   * A range counts by the capture, as "By agent" does, so its numbers and this list agree.
+   */
+  async salesPage(actor, filter) {
+    requirePermission(actor, "desk.approve");
+    const bounds = filter.range ? salesRangeBounds(filter.range) : null;
+    const pageSize = SALES_PAGE_SIZE;
+    if (filter.soldBy && !isFileId(filter.soldBy)) return { rows: [], total: 0, page: 1, pageSize };
+    const matching = Prisma.sql`
+      FROM "orders" o
+      JOIN "payment_sagas" s ON s."order_id" = o."id"
+      JOIN "payments" p ON p."id" = s."payment_id"
+      LEFT JOIN "desk_sale_reviews" r ON r."order_id" = o."id"
+      WHERE o."source_inquiry_id" IS NOT NULL
+        AND EXISTS (SELECT 1 FROM "order_items" i WHERE i."order_id" = o."id" AND i."fulfilment_origin" = 'staff_desk')
+        AND (p."authorized_at" IS NOT NULL OR p."captured_minor" > 0)
+        AND ${filter.reviewed ? Prisma.sql`r."reviewed_at" IS NOT NULL` : Prisma.sql`r."reviewed_at" IS NULL`}
+        ${bounds ? Prisma.sql`AND p."captured_minor" > 0 AND p."captured_at" >= ${bounds.gte} AND p."captured_at" < ${bounds.lt}` : Prisma.empty}
+        ${filter.soldBy ? Prisma.sql`AND (SELECT a."authorised_by" FROM "staff_booking_authorisations" a WHERE a."order_id" = o."id" ORDER BY a."id" LIMIT 1) = ${filter.soldBy}::uuid` : Prisma.empty}`;
+
+    const [count] = await prisma.$queryRaw<{ total: number }[]>`SELECT COUNT(*)::int AS total ${matching}`;
+    const total = count?.total ?? 0;
+    const page = Math.min(Math.max(1, Math.trunc(filter.page ?? 1)), Math.max(1, Math.ceil(total / pageSize)));
+    const ids = (
+      await prisma.$queryRaw<{ id: string }[]>`
+        SELECT o."id" ${matching}
+        ORDER BY (COALESCE(r."kind", 'direct') = 'approved'), COALESCE(p."captured_at", p."authorized_at", o."placed_at") DESC, o."id" DESC
+        LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`
+    ).map((r) => r.id);
+    const place = new Map(ids.map((id, i) => [id, i]));
+    const rows = await toRows(actor, await prisma.order.findMany({ where: { id: { in: ids } }, select: ROW_SELECT }));
+    return { rows: rows.sort((a, b) => place.get(a.orderId)! - place.get(b.orderId)!), total, page, pageSize };
   },
 
   async markReviewed(actor, orderId, note) {

@@ -4,8 +4,10 @@ import { requirePage } from "@/app/admin/_lib/guard";
 import { DataTable, PageHeader, Pagination, StatusPill, type DataColumn } from "@/app/admin/_components/ui";
 import { RelativeTime } from "@/app/admin/_components/inquiry/sla-countdown";
 import { fmtDate, truncate } from "@/app/admin/_components/inquiry/format";
+import { ChangeQueue } from "@/app/admin/_components/bookings/change-queue";
+import { QueueTabs } from "@/app/admin/_components/bookings/queue-tabs";
+import { ButtonLink } from "@/components/ui/button";
 import { Alert, EmptyState } from "@/components/ui/primitives";
-import { cn } from "@/lib/utils";
 import { AppError } from "@/server/lib/errors";
 import { hasPermission } from "@/server/lib/actor";
 import {
@@ -19,6 +21,7 @@ import {
   type QueuePage,
   type QueueRow,
 } from "@/server/services/ops-queue.service";
+import { changeRequestService } from "@/server/staffdesk/change-request.service";
 
 /**
  * /admin/bookings — operations queues for instant bookings (doc 22 §23 B5).
@@ -33,25 +36,34 @@ import {
  * same permission, masks customer contact without `customers.view_pii` and
  * never selects net costs for a queue row. Server-rendered and driven by URL
  * parameters, like the inquiry queue.
+ *
+ * People who see every booking (`desk.approve` or `tickets.view`) also get the
+ * tab "Change requests" and the way to All bookings (doc 34 §3.1, §3.3).
  */
 export const dynamic = "force-dynamic";
 
 type Params = Record<string, string | string[] | undefined>;
 
-const TAB_LABELS: Record<QueueKey, string> = {
+/** The sixth tab. Not an operations queue: it has its own service, rights and table. */
+const CHANGES = "changes";
+type TabKey = QueueKey | typeof CHANGES;
+
+const TAB_LABELS: Record<TabKey, string> = {
   paid_unconfirmed: "Paid, not confirmed",
   unknown_outcome: "Unknown outcome",
   missing_ticket: "Missing ticket",
   refunds: "Refunds and exceptions",
   attention: "Needs attention",
+  changes: "Change requests",
 };
 
-const TAB_HELP: Record<QueueKey, string> = {
+const TAB_HELP: Record<TabKey, string> = {
   paid_unconfirmed: `Payment taken more than ${PAID_UNCONFIRMED_AFTER_MS / 60_000} minutes ago and the booking is still not confirmed with the operator.`,
   unknown_outcome: `A supplier call or capture whose result we did not see, a cancel not yet verified, or a confirm running longer than ${CONFIRMING_LONG_MS / 60_000} minutes. Recovery keeps looking; nothing is resent.`,
   missing_ticket: "Confirmed bookings whose tickets are still pending, incomplete, or whose latest copy failed or was quarantined.",
   refunds: "Failed refunds and remedies, cancellations whose refund failed, and exception requests waiting for our team.",
   attention: "Every row flagged for a human, across bookings, payments, tickets, messages and cancellations.",
+  changes: "Clients who asked for a change. Oldest deadline first.",
 };
 
 const SOURCE_LABELS: Record<QueueRow["source"], string> = {
@@ -73,21 +85,32 @@ export default async function BookingQueuesPage({ searchParams }: { searchParams
   const sp = await searchParams;
   const queueParam = one(sp.queue);
   const queue: QueueKey = (QUEUES as readonly string[]).includes(queueParam ?? "") ? (queueParam as QueueKey) : "paid_unconfirmed";
+  const seesAll = hasPermission(actor, "desk.approve") || hasPermission(actor, "tickets.view");
+  const tab: TabKey = seesAll && queueParam === CHANGES ? CHANGES : queue;
   const page = Math.max(1, Number.parseInt(one(sp.page) ?? "1", 10) || 1);
   const now = new Date();
   const pii = hasPermission(actor, "customers.view_pii");
 
   let error: AppError | null = null;
   let list: QueuePage = { queue, rows: [], total: 0, page, pageSize: QUEUE_PAGE_SIZE };
-  let counts: Record<QueueKey, number> = { paid_unconfirmed: 0, unknown_outcome: 0, missing_ticket: 0, refunds: 0, attention: 0 };
+  let counts: Record<TabKey, number> = { paid_unconfirmed: 0, unknown_outcome: 0, missing_ticket: 0, refunds: 0, attention: 0, changes: 0 };
+  let changes: Awaited<ReturnType<typeof changeRequestService.listOpen>> | null = null;
   try {
-    [list, counts] = await Promise.all([opsQueueService.list(actor, queue, { page, now }), opsQueueService.counts(actor, { now })]);
+    const [rows, ops, asked, askedCount] = await Promise.all([
+      tab === CHANGES ? list : opsQueueService.list(actor, queue, { page, now }),
+      opsQueueService.counts(actor, { now }),
+      tab === CHANGES ? changeRequestService.listOpen(actor, page) : null,
+      seesAll && tab !== CHANGES ? changeRequestService.countOpen(actor) : 0,
+    ]);
+    list = rows;
+    changes = asked;
+    counts = { ...ops, changes: asked?.total ?? askedCount };
   } catch (e) {
     if (e instanceof AppError) error = e;
     else throw e;
   }
 
-  const href = (q: QueueKey, p?: number) => {
+  const href = (q: TabKey, p?: number) => {
     const s = new URLSearchParams({ queue: q, ...(p && p > 1 ? { page: String(p) } : {}) }).toString();
     return `/admin/bookings?${s}`;
   };
@@ -148,6 +171,9 @@ export default async function BookingQueuesPage({ searchParams }: { searchParams
     },
   ];
 
+  const shown: readonly TabKey[] = seesAll ? [...QUEUES, CHANGES] : QUEUES;
+  const tabs = shown.map((q) => ({ key: q, label: TAB_LABELS[q], href: href(q), count: counts[q], current: q === tab, strong: q === "attention" }));
+
   return (
     <div className="space-y-4">
       <PageHeader
@@ -159,35 +185,25 @@ export default async function BookingQueuesPage({ searchParams }: { searchParams
             {!pii && <span className="ml-2 text-ink-500">· Customer contact is masked for your role.</span>}
           </>
         }
+        actions={
+          seesAll ? (
+            <ButtonLink href="/admin/bookings/all" variant="outline">
+              All bookings
+            </ButtonLink>
+          ) : null
+        }
       />
 
-      <nav aria-label="Queue" className="no-scrollbar -mx-1 flex gap-1 overflow-x-auto border-b border-ink-200 px-1">
-        {QUEUES.map((q) => {
-          const active = q === queue;
-          const n = counts[q];
-          return (
-            <Link
-              key={q}
-              href={href(q)}
-              aria-current={active ? "page" : undefined}
-              className={cn(
-                "-mb-px flex min-h-11 shrink-0 items-center gap-1.5 border-b-2 px-3 text-sm font-bold transition-colors",
-                active ? "border-sun-500 text-ink-900" : "border-transparent text-ink-500 hover:text-ink-800",
-              )}
-            >
-              {TAB_LABELS[q]}
-              {n > 0 && <span className={cn("rounded-full px-1.5 py-0.5 text-2xs tnum", q === "attention" ? "bg-sun-100 text-sun-800" : "bg-ink-100 text-ink-600")}>{n}</span>}
-            </Link>
-          );
-        })}
-      </nav>
+      <QueueTabs tabs={tabs} />
 
-      <p className="text-sm text-ink-600">{TAB_HELP[queue]}</p>
+      <p className="text-sm text-ink-600">{TAB_HELP[tab]}</p>
 
       {error ? (
         <Alert tone="danger" title={error.message}>
           {error.recovery}
         </Alert>
+      ) : changes ? (
+        <ChangeQueue list={changes} serverNow={serverNow} hrefFor={(p) => href(CHANGES, p)} />
       ) : list.rows.length === 0 && list.page === 1 ? (
         <EmptyState icon={<ClipboardCheck className="h-6 w-6" />} title="Nothing waiting here" body="When a booking reaches this state it will show up here, oldest first." />
       ) : (

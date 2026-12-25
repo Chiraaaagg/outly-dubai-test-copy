@@ -101,6 +101,42 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
     expect((await desk.status(me(), s.fileId)).token).toBe(confirmed.token);
   });
 
+  it("an open change request leads the file in the list and stays on it after a cancellation, until it is closed", async () => {
+    const { changeRequestService } = await import("../change-request.service");
+    const s = await sale("change-open", { ticket: false, bookingState: "confirmed", orderStatus: "confirmed" });
+    await setSaga(s, "fulfilled");
+    const inList = async () => (await desk.list(boss())).find((r) => r.id === s.fileId)?.label.text;
+    expect((await desk.view(me(), s.fileId)).change).toMatchObject({ open: null, last: null, canAsk: true });
+    const asked = await changeRequestService.open(me(), { orderItemId: s.itemId, kind: "guests", details: "One guest more, please" });
+    try {
+      expect((await desk.view(me(), s.fileId)).change).toMatchObject({ open: { id: asked.id, mine: true } });
+      expect(await inList()).toBe("Change asked");
+
+      await prisma.supplierBooking.update({ where: { id: s.bookingId! }, data: { state: "cancelled", cancelledAt: new Date(), closedAt: new Date() } });
+      await setSaga(s, "refunded");
+      const after = await desk.view(boss(), s.fileId);
+      expect(after.status.phase).toBe("not_booked_refunded");
+      expect(after.change).toMatchObject({ open: { id: asked.id }, canAnswer: true, cancelledSince: true, answerHref: null });
+      expect(await inList()).toBe("Change asked");
+
+      await changeRequestService.close(boss(), { id: asked.id, outcome: "rebooked" });
+      expect((await desk.view(boss(), s.fileId)).change).toBeNull();
+      expect(await inList()).not.toBe("Change asked");
+    } finally {
+      await prisma.bookingChangeRequest.deleteMany({ where: { orderId: s.id } });
+    }
+  });
+
+  it("a refused cancellation: the booking stands, and nobody is sent to the booking page for it", async () => {
+    const s = await sale("cancel-refused", { ticket: false, bookingState: "confirmed", orderStatus: "confirmed" });
+    await setSaga(s, "fulfilled");
+    await prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: s.bookingId!, kind: "state_change", fromState: "awaiting_payment", toState: "confirmed" } });
+    await prisma.supplierBooking.update({ where: { id: s.bookingId! }, data: { state: "cancel_refused", confirmedAt: new Date() } });
+    const view = await desk.view(plus(boss(), "orders.view_all"), s.fileId);
+    expect(view.status).toMatchObject({ phase: "confirmed", label: { text: "Cancellation refused, booking stands" } });
+    expect(view.bookingHref).toBeNull();
+  });
+
   it("pending never booked: an unknown outcome stays unknown, even after the money went back", async () => {
     const s = await sale("unknown", { ticket: false, bookingState: "outcome_unknown", orderStatus: "paid" });
     for (const state of ["confirm_pending", "refunded"]) {

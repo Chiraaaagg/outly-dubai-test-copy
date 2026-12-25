@@ -97,6 +97,8 @@ const UNREAD_LIMIT = 100;
 const LOG_LIMIT = 200;
 /** The phases in which a client can ask for a change. */
 const BOOKED: ReadonlySet<DeskPhase> = new Set(["confirmed", "ticket_ready"]);
+/** Cancelled, for example to book again: a request that is still open has to be closed. */
+const CANCELLED: ReadonlySet<DeskPhase> = new Set(["not_booked_released", "not_booked_refunding", "not_booked_refunded"]);
 /** Ready tickets older than this no longer raise an alert. */
 const TICKET_ALERT_BACK_MS = 24 * 60 * 60_000;
 
@@ -812,8 +814,8 @@ export const deskStatusService: DeskStatusService = {
       const { stage, status } = readStatus(actor, l, limits, now);
       const line = firstLine.get(id);
       const owner = held.get(id)!;
-      // On a booked activity the open request is what a person acts on next.
-      const asked = l.order && BOOKED.has(stage.phase) ? changes.get(l.order.id) : undefined;
+      // The open request is what a person acts on next, also after the booking was cancelled for it.
+      const asked = l.order && (BOOKED.has(stage.phase) || CANCELLED.has(stage.phase)) ? changes.get(l.order.id) : undefined;
       const row: DeskListRow = {
         id,
         clientName: leadNames.get(id) ?? "",
@@ -864,7 +866,7 @@ export const deskStatusService: DeskStatusService = {
       describeDraft(draft, inquiry.leadName),
       notesOf(fileId),
       historyFor(actor, { fileId, phone: inquiry.leadPhone, lines: paid ? [] : draft.lines }),
-      l.order && BOOKED.has(stage.phase) ? changeRequestService.forOrder(actor, l.order.id) : [],
+      l.order && paid ? changeRequestService.forOrder(actor, l.order.id) : [],
     ]);
     const name = await staffNames([holderId, file.createdBy, file.approvalRequestedBy, file.approvalOpenedBy, l.approval.latest?.approvedBy, handler?.staffUserId, handler?.addedBy, ...rows.map((a) => a.actorId)]);
 
@@ -930,7 +932,7 @@ export const deskStatusService: DeskStatusService = {
       history: client.history,
       sameActivity: client.same,
       // One activity per order in release 1.
-      change: changes[0] ?? null,
+      change: changes[0] && (BOOKED.has(stage.phase) || changes[0].open) ? changes[0] : null,
       log,
       websiteHotel: inquiry.hotel?.trim() || null,
       sellStop: r.ctx.stop,

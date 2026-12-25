@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AFTER_TICKET_LINE_DEFAULT, CHANGE_LINE_EMAIL } from "@/lib/ticket-lines";
 import { MAX_SUBJECT_LENGTH, renderTicketsReady, ticketLink } from "../templates";
 
 /**
@@ -57,6 +58,15 @@ describe("tickets-ready email", () => {
     const r = render();
     const blob = `${r.subject}\n${r.text}\n${r.html}`;
     expect(blob).not.toMatch(/downloadcode|downloadCodeLink|Guid=|traveldesk|supabase|storage|\.s3\.|ticketCode|barcode|qr/i);
+  });
+
+  it("both parts end with who to ask for a change, and never sell", () => {
+    const r = render();
+    expect(r.text.endsWith(`\n\n${CHANGE_LINE_EMAIL}`)).toBe(true);
+    expect(r.html!.split(CHANGE_LINE_EMAIL)).toHaveLength(2);
+    expect(r.html!.indexOf(CHANGE_LINE_EMAIL)).toBeGreaterThan(r.html!.indexOf("If you did not make this booking"));
+    expect(r.html).toContain("No marketing unless you ask for it.");
+    expect(`${r.text}${r.html}`).not.toContain(AFTER_TICKET_LINE_DEFAULT.split("?")[0]);
   });
 
   it("escapes customer text in html and keeps the subject short", () => {

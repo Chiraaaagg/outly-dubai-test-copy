@@ -8,14 +8,14 @@ import { settingKeySchema } from "@/server/schemas/admin.schemas";
 import { form, runAction, type ActionResult } from "./result";
 
 /**
- * Settings forms (sla / routing / followup / pricing). The form is flat
+ * Settings forms (sla / routing / followup / pricing / messages). The form is flat
  * strings; this action shapes them into the typed value and lets
  * `settingsService.update` validate with the per-key zod schema and audit.
  */
 
 export type UpdateSettingResult = ActionResult<{ key: string }>;
 
-function shape(key: "sla" | "routing" | "followup" | "pricing", fd: FormData): Record<string, unknown> {
+function shape(key: "sla" | "routing" | "followup" | "pricing" | "messages", fd: FormData): Record<string, unknown> {
   switch (key) {
     case "sla":
       return {
@@ -38,6 +38,9 @@ function shape(key: "sla" | "routing" | "followup" | "pricing", fd: FormData): R
       };
     case "pricing":
       return { tolerancePercent: form.num(fd, "tolerancePercent") };
+    case "messages":
+      // Not `form.str`: an empty line is a real answer here (no line), a missing field is not.
+      return { line: fd.get("line") };
   }
 }
 

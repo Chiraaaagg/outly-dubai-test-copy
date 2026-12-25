@@ -5,12 +5,14 @@ import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/primitives";
 import { updateSettingAction, type UpdateSettingResult } from "../../_actions/settings";
 import { FormField, INPUT_CLASS, Panel } from "../../_components/ui";
+import { MessagesForm } from "./messages-form";
 
 interface Initial {
   sla: { responseMinutes: number; businessStart: string; businessEnd: string; timeZone: string; escalationMinutes: number };
   routing: { premiumThresholdInr: number; groupThresholdPax: number; maxConcurrentDefault: number };
   followup: { ladderHours: number[]; autoLostAfterHours: number };
   pricing: { tolerancePercent: number };
+  messages: { line: string };
 }
 
 export function SettingsForms({ initial }: { initial: Initial }) {
@@ -78,6 +80,8 @@ export function SettingsForms({ initial }: { initial: Initial }) {
           </FormField>
         )}
       </SettingForm>
+
+      <MessagesForm line={initial.messages.line} />
     </div>
   );
 }

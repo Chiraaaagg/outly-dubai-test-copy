@@ -300,7 +300,7 @@ export interface DeskFileView {
   history: ClientHistoryView | null;
   /** The client already holds the drafted activity on that date. Only before payment. */
   sameActivity: SameActivityView | null;
-  /** The change request of the booked activity. Null until it is booked. */
+  /** The change request of the booked activity. Null until it is booked; after a cancellation only while a request is still open. */
   change: ChangeSlot | null;
   /** Net-free history for the screen, newest last. */
   log: { at: string; who: string; text: string }[];

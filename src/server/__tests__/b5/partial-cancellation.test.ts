@@ -1100,7 +1100,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       try {
         const o = await stepped("email-unanswered");
         await prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: o.bookingId!, kind: "state_change", fromState: "awaiting_payment", toState: "confirmed" } });
-        const state = (to: "cancelling" | "cancel_unverified" | "outcome_unknown" | "confirmed") => prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: to, closedAt: to === "confirmed" ? new Date() : null } });
+        const state = (to: "cancelling" | "cancel_unverified" | "outcome_unknown" | "manual_review" | "confirmed") => prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: to, closedAt: to === "confirmed" ? new Date() : null } });
         const email = () => prisma.notification.findFirstOrThrow({ where: { orderId: o.id, event: "TICKETS_READY" } });
         const sweep = async (h: number) => notificationService.retryFailed(50, LATER(h * HOUR)(), { ids: [(await email()).id] });
         const held = { status: "failed", providerError: "retryable:cancellation_check", attempt: 1, attentionRequiredAt: null };
@@ -1108,14 +1108,14 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         await state("cancelling");
         await notificationService.onTicketsReady({ orderId: o.id, orderItemId: o.itemId, documentVersion: 1 });
         expect(await email()).toMatchObject(held);
-        for (const [h, to] of [[1, "cancelling"], [2, "cancel_unverified"], [3, "outcome_unknown"]] as const) {
+        for (const [h, to] of [[1, "cancelling"], [2, "cancel_unverified"], [3, "outcome_unknown"], [4, "manual_review"]] as const) {
           await state(to);
           await sweep(h);
           expect(await email(), to).toMatchObject(held);
         }
         expect(send).not.toHaveBeenCalled();
         await state("confirmed");
-        await sweep(4);
+        await sweep(5);
         expect(await email()).toMatchObject({ status: "sent" });
         expect(send).toHaveBeenCalledTimes(1);
       } finally {

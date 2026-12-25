@@ -6,6 +6,7 @@ import { cleanupBusinessRows, db, forbidNetwork, publishedProduct } from "@/serv
 import { resetEnvCache } from "@/server/lib/env";
 import { uuidv7 } from "@/server/lib/ids";
 import { SYSTEM_ACTOR } from "@/server/lib/actor";
+import { AFTER_TICKET_LINE_DEFAULT, AFTER_TICKET_LINE_KEY, CHANGE_LINE_CHAT } from "@/lib/ticket-lines";
 import { addVoucher, cleanupDeskSales, deskActor, deskSale, markChecked, testEmail, type DeskSale, type DeskSaleOptions } from "./_delivery-fixtures";
 
 /**
@@ -87,6 +88,26 @@ describe.skipIf(!dbEnabled)("Desk ticket delivery", () => {
       expect(text).toContain(s.reference);
       expect(text).not.toMatch(/https?:|AED|INR|₹/);
       expect(forbiddenKeys(view)).toEqual([]);
+    });
+
+    it("the message ends with the change line and the line stored in Settings; a bad stored line is left out", async () => {
+      const s = await sale("closing-line");
+      const { settingsRepo } = await import("@/server/repositories/settings.repo");
+      const before = await prisma.setting.findUnique({ where: { key: AFTER_TICKET_LINE_KEY } });
+      const ending = async () => new URL((await delivery.ticket(me(), s.fileId))!.chatHref!).searchParams.get("text")!.split("\n\n")[1];
+      try {
+        await prisma.setting.deleteMany({ where: { key: AFTER_TICKET_LINE_KEY } });
+        settingsRepo.invalidate(AFTER_TICKET_LINE_KEY);
+        expect(await ending()).toBe(`${CHANGE_LINE_CHAT} ${AFTER_TICKET_LINE_DEFAULT}`);
+        for (const [line, shown] of [["Synthetic line.", " Synthetic line."], ["", ""], ["See https://example.test", ""]]) {
+          await settingsRepo.set(AFTER_TICKET_LINE_KEY, { line });
+          expect(await ending()).toBe(`${CHANGE_LINE_CHAT}${shown}`);
+        }
+      } finally {
+        await prisma.setting.deleteMany({ where: { key: AFTER_TICKET_LINE_KEY } });
+        if (before) await prisma.setting.create({ data: { key: before.key, value: before.value as object, updatedBy: before.updatedBy } });
+        settingsRepo.invalidate(AFTER_TICKET_LINE_KEY);
+      }
     });
 
     it("nothing before the ticket is ready, and nothing once the booking is cancelled", async () => {

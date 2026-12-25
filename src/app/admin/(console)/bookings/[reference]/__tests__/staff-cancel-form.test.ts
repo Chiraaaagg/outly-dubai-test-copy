@@ -183,9 +183,9 @@ describe("answers and typed fields", () => {
 });
 
 describe("keyboard focus", () => {
-  it("a refresh that takes the focused button away moves the focus to the cancellation, never on the first load", () => {
+  it("source: a refresh that takes the focused button away moves the focus to the cancellation without scrolling, never on the first load", () => {
     expect(src).toContain("if (seen.current === step) return;");
-    expect(src).toContain("if (step) focusIfLost(panel.current);");
+    expect(src).toContain("if (step) focusIfLost(panel.current, { preventScroll: true });");
   });
 
   it("a pressed submit button is never switched off while its form runs: aria-disabled and a click guard", () => {

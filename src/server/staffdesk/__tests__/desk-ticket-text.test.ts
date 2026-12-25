@@ -1,17 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { waLink } from "@/app/admin/_components/inquiry/format";
+import { AFTER_TICKET_LINE_DEFAULT } from "@/lib/ticket-lines";
 import { renderPaymentReceived, type PaymentReceivedContext } from "@/server/notifications/templates";
 import { DESK_ALERT_AFTER_MS, DESK_INCIDENT_TITLES } from "@/server/services/ops-alert.kinds";
 import { ticketChatText } from "../desk-delivery.service";
 
-/** Words of the Desk's ticket chat, payment email and alerts (doc 31 §2.8, §2.13, §2.20). No database, synthetic values. */
+/** Words of the Desk's ticket chat, payment email and alerts (doc 31 §2.8, §2.13, §2.20; doc 34 §3.6). No database, synthetic values. */
 
 const safari = { title: "Specimen Desert Safari", serviceDate: new Date("2026-12-25T00:00:00Z"), timeslot: "4711@15:00", validUntil: null };
-const text = (items: Parameters<typeof ticketChatText>[0]["items"], leadName = "Sara Specimen") => ticketChatText({ leadName, reference: "OUT-000000", items });
+const text = (items: Parameters<typeof ticketChatText>[0]["items"], leadName = "Sara Specimen", sellingLine = "") => ticketChatText({ leadName, reference: "OUT-000000", items, sellingLine });
+const CHANGE = "\n\nNeed to change anything? Message us here.";
 
 describe("ticket chat text", () => {
   it("a timed activity: first name, activity, date, time and reference", () => {
-    expect(text([safari])).toBe("Hi Sara, here's your ticket for Specimen Desert Safari on Fri 25 Dec at 3:00 pm. Show the PDF when you arrive. Booking reference OUT-000000.");
+    expect(text([safari])).toBe(`Hi Sara, here's your ticket for Specimen Desert Safari on Fri 25 Dec at 3:00 pm. Show the PDF when you arrive. Booking reference OUT-000000.${CHANGE}`);
   });
 
   it("midnight and noon read as a clock does", () => {
@@ -21,7 +23,7 @@ describe("ticket chat text", () => {
 
   it("an open-dated ticket gives its last day in place of the time", () => {
     expect(text([{ ...safari, timeslot: null, validUntil: "2027-01-30" }])).toBe(
-      "Hi Sara, here's your ticket for Specimen Desert Safari on Fri 25 Dec. It's valid until 30 Jan 2027. Show the PDF when you arrive. Booking reference OUT-000000.",
+      `Hi Sara, here's your ticket for Specimen Desert Safari on Fri 25 Dec. It's valid until 30 Jan 2027. Show the PDF when you arrive. Booking reference OUT-000000.${CHANGE}`,
     );
   });
 
@@ -30,14 +32,19 @@ describe("ticket chat text", () => {
     expect(t).toContain("here are your tickets for Specimen Desert Safari on Fri 25 Dec at 3:00 pm and Specimen Tower on Sat 26 Dec. Specimen Tower is valid until 30 Jan 2027.");
   });
 
+  it("ends with who to ask for a change, then the selling line; an empty one adds nothing", () => {
+    expect(text([safari], undefined, AFTER_TICKET_LINE_DEFAULT).endsWith(`Booking reference OUT-000000.${CHANGE} Planning more in Dubai? Tell us and we'll sort it.`)).toBe(true);
+    expect(text([safari]).endsWith(CHANGE)).toBe(true);
+  });
+
   it("holds no link, price or em dash, and nothing it cannot say plainly", () => {
-    const t = text([{ ...safari, timeslot: "Evening / AED 100 https://supplier.example/x" }]);
+    const t = text([{ ...safari, timeslot: "Evening / AED 100 https://supplier.example/x" }], undefined, AFTER_TICKET_LINE_DEFAULT);
     expect(t).not.toMatch(/https?:|wa\.me|AED|INR|₹|—|supplier/);
     expect(text([safari], "  ")).toMatch(/^Hi, here's/);
   });
 
   it("travels in the chat address whole", () => {
-    const t = text([safari]);
+    const t = text([safari], undefined, AFTER_TICKET_LINE_DEFAULT);
     const url = new URL(waLink(["+971", "4", "0001234"].join(""), t));
     expect(url.origin + url.pathname).toBe("https://wa.me/97140001234");
     expect(url.searchParams.get("text")).toBe(t);

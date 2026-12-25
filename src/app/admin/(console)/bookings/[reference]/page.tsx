@@ -4,6 +4,8 @@ import type { ReactNode } from "react";
 import { requirePage } from "@/app/admin/_lib/guard";
 import { DataTable, fmtDateTime, KeyValueList, PageHeader, Panel, StatusPill, type DataColumn } from "@/app/admin/_components/ui";
 import { fmtDate } from "@/app/admin/_components/inquiry/format";
+import { ChangePanel } from "@/app/admin/_components/bookings/change-panel";
+import { ChangeRequestBlock } from "@/app/admin/_components/desk/booking/change-request";
 import { CloseDeskOrder } from "@/app/admin/_components/desk/home/close-order";
 import { deskOrderCanClose, showsDesk } from "@/app/admin/_components/desk/home/desk-file-link";
 import { ButtonLink } from "@/components/ui/button";
@@ -23,6 +25,7 @@ import {
   type OrderOpsDetail,
   type QueueSource,
 } from "@/server/services/ops-queue.service";
+import { changeRequestService } from "@/server/staffdesk/change-request.service";
 import { KeepFresh } from "./keep-fresh";
 import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseManualRequestForm, CloseRefundFailedForm, DeliberateReadForm, ManualCancelPanel, RefetchForm, StaffCancelForm } from "./booking-actions";
 
@@ -44,7 +47,9 @@ import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseMan
  * cancelled here when the service offers it (doc 31 §2.7), and an admin can
  * close it once its stopped payment was cleared (doc 31 §2.5). A cancellation
  * TravelDesk operations must make by hand (doc 32) shows on any order, with
- * what was promised and, for staff who may cancel, how to finish it. An open
+ * what was promised and, for staff who may cancel, how to finish it. What a
+ * client asks to change is recorded per item, and answered at the top (doc 34
+ * §3.3); closing that record moves no money and cancels nothing. An open
  * page keeps itself up to date (`KeepFresh`), but never while a field is in use.
  */
 export const dynamic = "force-dynamic";
@@ -104,6 +109,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
   const stamp = await opsQueueService.pageStamp(actor, reference);
   const detail = await opsQueueService.orderDetail(actor, reference);
   if (!detail) notFound();
+  const changes = await changeRequestService.forOrder(actor, detail.order.id);
 
   const canTickets = hasPermission(actor, "tickets.resend");
   const canResolve = hasPermission(actor, "bookings.privileged_resolution");
@@ -113,6 +119,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
   const refetchReasons = REFETCH_REASONS.map((r) => ({ value: r, label: REFETCH_LABELS[r] }));
   const { order, viewer } = detail;
   const contact = order.contact;
+  const serverNow = new Date().getTime();
   const deskFile = showsDesk(actor) ? order.desk?.fileId : null;
   // Also with the Desk switched off: this is how a blocked order is freed.
   const mayClose = order.desk !== null && actor.roles.includes("admin") && hasPermission(actor, "desk.approve");
@@ -183,6 +190,10 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
 
       {mayClose && <CloseDeskOrder orderId={order.id} canClose={deskOrderCanClose(detail)} />}
 
+      {changes.map((slot) => (
+        <ChangePanel key={slot.orderItemId} slot={slot} serverNow={serverNow} />
+      ))}
+
       <Panel title="Order">
         <KeyValueList
           items={[
@@ -224,6 +235,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
         // At most one request per item is open.
         const open = cancellations.find((c) => !c.closedAt);
         const manual = item.manualCancellation;
+        const change = changes.find((c) => c.orderItemId === item.id);
         const bookingText = `${item.titleSnapshot}, ${fmtDate(item.serviceDate.slice(0, 10))}${item.timeslot ? `, ${customerTimeslot(item.timeslot)}` : ""}`;
         return (
           <section key={item.id} id={`item-${item.id}`} aria-labelledby={`item-${item.id}-title`} className="scroll-mt-20">
@@ -245,10 +257,17 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     reference={order.reference}
                     booking={bookingText}
                     offer={item.staffCancellation}
-                    request={open ? { id: open.id, status: open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
+                    // Cancelled at TravelDesk while the request still waits for its refund: never "being cancelled" again.
+                    request={open ? { id: open.id, status: manual?.requestId === open.id && manual.supplierCancelled ? "refund_pending" : open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
                   />
                 )}
                 <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={cancellations.at(-1)?.id ?? null} mayAct={mayCancel} />
+                {change && (change.open || change.last || change.canAsk) && (
+                  <Sub title="Change">
+                    {/* This is the page the link would open, and the form is at its top. */}
+                    <ChangeRequestBlock slot={{ ...change, canAnswer: false, answerHref: null }} />
+                  </Sub>
+                )}
                 <Sub title="Operator booking">
                   <DataTable columns={bookingColumns} rows={bookings} rowKey={(b) => b.id} empty="No operator booking for this item." caption="Operator booking attempts" />
                   {bookings.map((b) => (

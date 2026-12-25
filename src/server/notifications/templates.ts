@@ -2,6 +2,7 @@ import "server-only";
 import type { PaxCount } from "@/lib/types";
 import { ACK_AVAILABILITY, FOLLOWUP_SENTENCES, WHATSAPP_TEMPLATES, renderWhatsAppBody } from "./whatsapp-templates";
 import { siteConfig } from "@/lib/site-config";
+import { CHANGE_LINE_EMAIL } from "@/lib/ticket-lines";
 import { TICKET_NON_REFUNDABLE_STATEMENT } from "@/lib/utils";
 
 /**
@@ -624,6 +625,7 @@ export function renderTicketsReady(ctx: TicketsReadyContext): Rendered {
     `Open your tickets: ${ctx.link}`,
     `This link is personal to your booking. Please do not forward it. ${validity}`.trim(),
     `If you did not make this booking, reply to this email and we will look into it.`,
+    CHANGE_LINE_EMAIL,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -634,7 +636,8 @@ export function renderTicketsReady(ctx: TicketsReadyContext): Rendered {
     (openDated ? p(`<strong>${escapeHtml(TICKET_NON_REFUNDABLE_STATEMENT)}</strong>`) : "") +
     p(`<a href="${safeHref(ctx.link)}" style="display:inline-block;background:#1c1917;color:#fff;padding:10px 16px;border-radius:999px;text-decoration:none">Open your tickets</a>`) +
     p(escapeHtml(`This link is personal to your booking. Please do not forward it. ${validity}`.trim())) +
-    p(`If you did not make this booking, reply to this email and we will look into it.`);
+    p(`If you did not make this booking, reply to this email and we will look into it.`) +
+    p(CHANGE_LINE_EMAIL);
   return { subject: clampSubject(`Your tickets for ${ctx.orderReference} are ready`), text, html: emailShell("Your tickets are ready", html, shellCtx) };
 }
 

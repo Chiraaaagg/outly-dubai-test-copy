@@ -1,5 +1,6 @@
 import "server-only";
 import { waLink } from "@/app/admin/_components/inquiry/format";
+import { CHANGE_LINE_CHAT } from "@/lib/ticket-lines";
 import { requirePermission, SYSTEM_ACTOR } from "../lib/actor";
 import { audit } from "../lib/audit";
 import { hmacFor, sha256Hex } from "../lib/crypto";
@@ -15,6 +16,7 @@ import { documentService } from "../services/document.service";
 import { generatedKindEnabled, invoiceFileForPayment } from "../services/generated-document.read";
 import { notificationService } from "../services/notification.service";
 import { customerTimeslot } from "../services/order-status.service";
+import { settingsService } from "../services/settings.service";
 import { ticketFactsForOrder } from "../services/ticket-facts.service";
 import type { DeskActor, DeskDeliveryService, DeskTicketView } from "./contracts";
 import { deskEmailChecked, loadDeskFile, lockDeskFile, type DeskDb } from "./desk-access";
@@ -114,6 +116,8 @@ export interface TicketChatText {
   leadName: string;
   reference: string;
   items: { title: string; serviceDate: Date; timeslot: string | null; validUntil: string | null }[];
+  /** The selling line from Settings, already checked. Empty: none. */
+  sellingLine: string;
 }
 
 const utc = (d: Date, opts: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat("en-GB", { ...opts, timeZone: "UTC" }).format(d);
@@ -126,7 +130,7 @@ function clock(timeslot: string | null): string | null {
   return `${h % 12 || 12}:${m[2]} ${h < 12 ? "am" : "pm"}`;
 }
 
-/** The ready chat message (doc 31 §2.8). First name, activity, date and reference only: no link, code or price. */
+/** The ready chat message (doc 31 §2.8, doc 34 §3.6). First name, activity, date, reference and the two closing lines: no link, code or price. */
 export function ticketChatText(input: TicketChatText): string {
   const first = input.leadName.trim().split(/\s+/)[0];
   const items = input.items.map((i) => {
@@ -142,16 +146,17 @@ export function ticketChatText(input: TicketChatText): string {
   const validity = items.filter((i) => i.validUntil).map((i) => ` ${one ? "It's" : `${i.title} is`} valid until ${i.validUntil}.`);
   return (
     `${first ? `Hi ${first}` : "Hi"}, ${one ? "here's your ticket" : "here are your tickets"} for ${items.map((i) => i.when).join(" and ")}.${validity.join("")}` +
-    ` Show the PDF when you arrive. Booking reference ${input.reference}.`
+    ` Show the PDF when you arrive. Booking reference ${input.reference}.` +
+    `\n\n${[CHANGE_LINE_CHAT, input.sellingLine].filter(Boolean).join(" ")}`
   );
 }
 
 async function chatHref(order: DeskOrder, itemIds: string[]): Promise<string> {
-  const facts = await ticketFactsForOrder(order.id, { orderItemIds: itemIds });
+  const [facts, messages] = await Promise.all([ticketFactsForOrder(order.id, { orderItemIds: itemIds }), settingsService.messages()]);
   const items = order.items
     .filter((i) => itemIds.includes(i.id))
     .map((i) => ({ title: i.titleSnapshot, serviceDate: i.serviceDate, timeslot: i.timeslot, validUntil: facts.get(i.id)?.validUntil ?? null }));
-  return waLink(order.leadPhone, ticketChatText({ leadName: order.leadName, reference: order.reference, items }));
+  return waLink(order.leadPhone, ticketChatText({ leadName: order.leadName, reference: order.reference, items, sellingLine: messages.line }));
 }
 
 /* ---------------------------------------------------------------- service */

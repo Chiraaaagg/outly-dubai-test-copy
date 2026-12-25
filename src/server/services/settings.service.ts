@@ -7,6 +7,7 @@ import type { Actor } from "../lib/actor";
 import { requirePermission } from "../lib/actor";
 import { audit } from "../lib/audit";
 import { parseWith } from "../lib/http";
+import { AFTER_TICKET_LINE_DEFAULT, AFTER_TICKET_LINE_KEY, AFTER_TICKET_LINE_MAX, isPlainLine } from "@/lib/ticket-lines";
 
 /**
  * Typed access to the settings that Inquiry Mode reads at runtime. Defaults
@@ -19,6 +20,7 @@ export const SETTING_KEYS = {
   routing: "routing",
   followup: "followup",
   pricing: "pricing",
+  messages: AFTER_TICKET_LINE_KEY,
 } as const;
 
 export const slaSchema = z.object({
@@ -48,9 +50,15 @@ export const pricingSchema = z.object({
   tolerancePercent: z.number().min(0).max(100),
 });
 
+/** The selling line after the ticket in the WhatsApp message (doc 34 §3.6). Empty: no line. */
+export const messagesSchema = z.object({
+  line: z.string().trim().max(AFTER_TICKET_LINE_MAX, `${AFTER_TICKET_LINE_MAX} characters at most.`).refine(isPlainLine, "One sentence, no links."),
+});
+
 export type RoutingConfig = z.infer<typeof routingSchema>;
 export type FollowupConfig = z.infer<typeof followupSchema>;
 export type PricingConfig = z.infer<typeof pricingSchema>;
+export type MessagesConfig = z.infer<typeof messagesSchema>;
 
 /** "1,2,3,4,5,6" → [1,2,3,4,5,6]; anything unusable falls back to the Mon–Sat default. */
 function parseBusinessDays(raw: string): number[] {
@@ -101,20 +109,28 @@ export const settingsService = {
     return r.success ? r.data : envDefaults().pricing;
   },
 
+  /** Checked again on every read: no row means the default line, a stored value that fails the check means no line. */
+  async messages(): Promise<MessagesConfig> {
+    const stored = await settingsRepo.get<unknown>(SETTING_KEYS.messages, null);
+    if (stored === null) return { line: AFTER_TICKET_LINE_DEFAULT };
+    const r = messagesSchema.safeParse(stored);
+    return r.success ? r.data : { line: "" };
+  },
+
   async all() {
-    const [sla, routing, followup, pricing] = await Promise.all([
+    const [sla, routing, followup, pricing, messages] = await Promise.all([
       settingsService.sla(),
       settingsService.routing(),
       settingsService.followup(),
       settingsService.pricing(),
+      settingsService.messages(),
     ]);
-    return { sla, routing, followup, pricing };
+    return { sla, routing, followup, pricing, messages };
   },
 
   async update(actor: Actor, key: keyof typeof SETTING_KEYS, value: unknown) {
     requirePermission(actor, "settings.edit");
-    const schema =
-      key === "sla" ? slaSchema : key === "routing" ? routingSchema : key === "followup" ? followupSchema : pricingSchema;
+    const schema = { sla: slaSchema, routing: routingSchema, followup: followupSchema, pricing: pricingSchema, messages: messagesSchema }[key];
     const parsed = parseWith(schema as ZodType<unknown>, value);
     const before = await settingsRepo.get<unknown>(SETTING_KEYS[key], null);
     await settingsRepo.set(SETTING_KEYS[key], parsed, actor.id);

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { markReviewed } from "@/app/admin/_actions/desk";
 import type { ActionResult } from "@/app/admin/_actions/result";
 import { DataTable, PageHeader, StatusPill, type DataColumn } from "@/app/admin/_components/ui";
@@ -14,6 +14,7 @@ import { ErrorState } from "@/components/ui/primitives";
 import type { DeskSaleRow } from "@/server/staffdesk/contracts";
 import { fmtAed, fmtBps, fmtDayTime, fmtMinor } from "../format";
 import { holdFocus, reach, refusalText } from "./reach";
+import { salesHref, type SalesTab } from "./sales-query";
 import { useKeepFocus } from "./use-keep-focus";
 
 /** Who sold it, and who else looked at it before the client paid. */
@@ -56,7 +57,9 @@ function ReviewForm({ sale, saving, onMark }: { sale: DeskSaleRow; saving: boole
   );
 }
 
-export function SalesReview({ sales, reviewed }: { sales: ActionResult<DeskSaleRow[]>; reviewed: boolean }) {
+/** The frame of all three tabs. `sales` is null when nothing was read; "By agent" brings its own content as `children`. */
+export function SalesReview({ sales, tab, filters, pager, children }: { sales: ActionResult<DeskSaleRow[]> | null; tab: SalesTab; filters: ReactNode; pager?: ReactNode; children?: ReactNode }) {
+  const reviewed = tab === "reviewed";
   const router = useRouter();
   // Marked here just now, with its note: the row stays in place, so nothing jumps under the pointer.
   const [marked, setMarked] = useState<ReadonlyMap<string, string>>(new Map());
@@ -80,7 +83,7 @@ export function SalesReview({ sales, reviewed }: { sales: ActionResult<DeskSaleR
     setSpoken(`${s.reference} reviewed.`);
   };
 
-  const rows = sales.ok ? sales.data : [];
+  const rows = sales?.ok ? sales.data : [];
   const columns: DataColumn<DeskSaleRow>[] = [
     {
       key: "ref",
@@ -179,10 +182,12 @@ export function SalesReview({ sales, reviewed }: { sales: ActionResult<DeskSaleR
         label="Which sales"
         className="mb-4"
         items={[
-          { href: "/admin/desk/sales", label: "Not reviewed", current: !reviewed },
-          { href: "/admin/desk/sales?show=reviewed", label: "Reviewed", current: reviewed },
+          { href: salesHref({ tab: "open" }), label: "Not reviewed", current: tab === "open" },
+          { href: salesHref({ tab: "reviewed" }), label: "Reviewed", current: reviewed },
+          { href: salesHref({ tab: "agents" }), label: "By agent", current: tab === "agents" },
         ]}
       />
+      {filters}
       <p role="status" className="sr-only">
         {spoken}
       </p>
@@ -190,11 +195,13 @@ export function SalesReview({ sales, reviewed }: { sales: ActionResult<DeskSaleR
         {failure}
       </p>
       <div ref={panel} tabIndex={-1} className="outline-none">
-        {sales.ok ? (
+        {children}
+        {!sales ? null : sales.ok ? (
           <DataTable columns={columns} rows={rows} rowKey={(s) => s.orderId} caption={reviewed ? "Reviewed Desk sales" : "Desk sales to review"} empty={reviewed ? "No reviewed sales yet." : "Nothing to review."} />
         ) : (
           <ErrorState title="The sales did not load" body={refusalText(sales)} onRetry={() => router.refresh()} />
         )}
+        {pager}
       </div>
     </>
   );

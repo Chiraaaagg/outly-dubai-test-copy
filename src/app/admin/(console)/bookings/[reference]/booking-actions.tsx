@@ -547,7 +547,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   useEffect(() => {
     if (seen.current === step) return;
     seen.current = step;
-    if (step) focusIfLost(panel.current);
+    if (step) focusIfLost(panel.current, { preventScroll: true });
   }, [step]);
 
   if (!request && !closed && !ended) return null;

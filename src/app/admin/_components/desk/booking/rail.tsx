@@ -131,6 +131,8 @@ function inCodeField({ runner, view, phase, live }: RailProps): boolean {
 function Body(props: RailProps & { mainButton: ReactNode }) {
   const { view, phase, now, runner, mainButton, qr, second, onStep } = props;
   const { payment, status } = view;
+  // The server sends it for a booked activity, and after a cancellation while a request is still open.
+  const change = view.change ? <ChangeRequestBlock slot={view.change} className="border-t border-ink-200 pt-4" /> : null;
   switch (phase) {
     case "draft":
     case "refused":
@@ -184,28 +186,31 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
         <>
           <Progress view={view} phase={phase} now={now} runner={props.side} mainButton={mainButton} />
           {isBooked(phase) ? <AnotherBooking client={view.client} /> : null}
-          {isBooked(phase) && view.change ? <ChangeRequestBlock slot={view.change} className="border-t border-ink-200 pt-4" /> : null}
+          {change}
         </>
       );
     case "cancel_waiting":
       return (
-        <Alert tone={status.label.tone === "warning" ? "warning" : "info"} title={status.label.text} action={<BookingPageLink href={view.bookingHref} />}>
-          <p>{sentence(status.label.next)}</p>
-          {view.promisedRefund ? (
-            <p className="mt-1.5">
-              Refund once TravelDesk confirms: <b className="tnum">{view.promisedRefund.percent}%</b>
-              {view.promisedRefund.refundMinor !== null ? (
-                <>
-                  ,{" "}
-                  <b className="tnum">
-                    <PriceText text={fmtMinor(view.promisedRefund.refundMinor, view.promisedRefund.currency)} />
-                  </b>
-                </>
-              ) : null}
-            </p>
-          ) : null}
-          <p className="mt-1.5">You can tell the client: &quot;We&apos;re cancelling your booking with the operator. Your refund starts once they confirm it.&quot;</p>
-        </Alert>
+        <>
+          <Alert tone={status.label.tone === "warning" ? "warning" : "info"} title={status.label.text} action={<BookingPageLink href={view.bookingHref} />}>
+            <p>{sentence(status.label.next)}</p>
+            {view.promisedRefund ? (
+              <p className="mt-1.5">
+                Refund once TravelDesk confirms: <b className="tnum">{view.promisedRefund.percent}%</b>
+                {view.promisedRefund.refundMinor !== null ? (
+                  <>
+                    ,{" "}
+                    <b className="tnum">
+                      <PriceText text={fmtMinor(view.promisedRefund.refundMinor, view.promisedRefund.currency)} />
+                    </b>
+                  </>
+                ) : null}
+              </p>
+            ) : null}
+            <p className="mt-1.5">You can tell the client: &quot;We&apos;re cancelling your booking with the operator. Your refund starts once they confirm it.&quot;</p>
+          </Alert>
+          {change}
+        </>
       );
     case "not_booked_released":
     case "not_booked_refunding":
@@ -224,20 +229,24 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
             ) : null}
             <Tell view={view} phase={phase} />
           </Alert>
+          {change}
           {mainButton}
         </>
       );
     case "attention":
       return (
-        <Alert
-          tone="danger"
-          title={status.label.text}
-          action={<BookingPageLink href={view.bookingHref} />}
-        >
-          <p>{sentence(status.label.next)}</p>
-          <p className="mt-1.5 font-semibold">Do not book again and do not take another payment.</p>
-          <Tell view={view} phase={phase} />
-        </Alert>
+        <>
+          <Alert
+            tone="danger"
+            title={status.label.text}
+            action={<BookingPageLink href={view.bookingHref} />}
+          >
+            <p>{sentence(status.label.next)}</p>
+            <p className="mt-1.5 font-semibold">Do not book again and do not take another payment.</p>
+            <Tell view={view} phase={phase} />
+          </Alert>
+          {change}
+        </>
       );
     case "manual":
       return (

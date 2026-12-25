@@ -36,6 +36,11 @@ export const DB_SUITES = [
   "src/server/staffdesk/__tests__/desk-crm-slow.db.test.ts",
   "src/server/staffdesk/__tests__/desk-switch-way-to-pay.db.test.ts",
   "src/server/staffdesk/__tests__/desk-pilot-alerts.db.test.ts",
+  "src/server/staffdesk/__tests__/desk-notes.db.test.ts",
+  "src/server/staffdesk/__tests__/desk-history.db.test.ts",
+  "src/server/staffdesk/__tests__/desk-sales.db.test.ts",
+  "src/server/staffdesk/__tests__/change-request.db.test.ts",
+  "src/server/__tests__/after-sale-migration.db.test.ts",
   // Migration safety (doc 27 §3): scratch databases next to the guarded one.
   "src/server/__tests__/migration-safety.test.ts",
   // Audit M4 off the normal path (missing table, foreign owner, unrevocable grant, RLS off, API grants), on scratch databases.

@@ -87,7 +87,7 @@ const ACCEPTED: Record<string, unknown[]> = {
   deskStatus: [FILE],
   deskSellStop: [],
   deskUnread: [],
-  deskSales: [{ reviewed: false }],
+  deskSales: [{ reviewed: false, range: { from: "2026-12-01", to: "2026-12-25" }, soldBy: OTHER, page: 2 }],
   markReviewed: [FILE, "Looks right"],
 };
 

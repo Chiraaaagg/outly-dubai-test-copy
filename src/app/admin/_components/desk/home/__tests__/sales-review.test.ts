@@ -29,7 +29,7 @@ const sale = (over: Partial<DeskSaleRow> = {}): DeskSaleRow => ({
   reviewed: null,
   ...over,
 });
-const render = (rows: DeskSaleRow[], reviewed = false) => renderToStaticMarkup(h(SalesReview, { sales: { ok: true, data: rows }, reviewed }));
+const render = (rows: DeskSaleRow[], reviewed = false) => renderToStaticMarkup(h(SalesReview, { sales: { ok: true, data: rows }, tab: reviewed ? "reviewed" : "open", filters: null }));
 
 describe("SalesReview", () => {
   it("shows the sale in Dubai time with a named review button and a link to the booking", () => {
@@ -70,9 +70,17 @@ describe("SalesReview", () => {
   it("has an empty state for each list and an error state with a retry", () => {
     expect(render([])).toContain("Nothing to review.");
     expect(render([], true)).toContain("No reviewed sales yet.");
-    const html = renderToStaticMarkup(h(SalesReview, { sales: { ok: false, code: "error", message: "Something went wrong" }, reviewed: false }));
+    const html = renderToStaticMarkup(h(SalesReview, { sales: { ok: false, code: "error", message: "Something went wrong" }, tab: "open", filters: "the filters" }));
     expect(html).toContain("The sales did not load");
     expect(html).toContain("Something went wrong.");
     expect(html).toContain("Try again");
+    expect(html).toContain("the filters");
+  });
+
+  it("the third tab shows its own content and no list of sales", () => {
+    const html = renderToStaticMarkup(h(SalesReview, { sales: null, tab: "agents", filters: null, children: "the agents" }));
+    expect(html).toMatch(/<a[^>]*aria-current="page"[^>]*>By agent<\/a>/);
+    expect(html).toContain("the agents");
+    expect(html).not.toMatch(/<table|Nothing to review/);
   });
 });

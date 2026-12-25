@@ -5,6 +5,7 @@ import { activities } from "../src/lib/data/activities";
 import { combos } from "../src/lib/data/combos";
 import { categories } from "../src/lib/data/categories";
 import { activitySchema, projectActivity } from "../src/server/schemas/activity.schema";
+import { AFTER_TICKET_LINE_DEFAULT, AFTER_TICKET_LINE_KEY } from "../src/lib/ticket-lines";
 import { PERMISSIONS, ROLE_CODES, ROLE_NAMES, ROLE_PERMISSIONS } from "../src/server/lib/permissions";
 import { uuidv7 } from "../src/server/lib/ids";
 import { assertDisposableDbLive, confirmProductionTarget, parseTargetArgs } from "../scripts/lib/target-guard";
@@ -27,7 +28,8 @@ import { assertDisposableDbLive, confirmProductionTarget, parseTargetArgs } from
  *     fixtures in src/lib/data (§10.2.4). Full activity content is written
  *     only when a product has no version history yet — admin edits are
  *     never overwritten by a re-seed.
- *  4. Settings (SLA, routing, follow-up, pricing tolerance) from env defaults.
+ *  4. Settings (SLA, routing, follow-up, pricing tolerance) from env defaults,
+ *     and the line after the ticket.
  *  5. Feature flags.
  */
 
@@ -265,6 +267,7 @@ async function seedSettings() {
       autoLostAfterHours: ladder.length > 3 ? ladder[ladder.length - 1] : 168,
     },
     pricing: { tolerancePercent: int(e.PRICE_TOLERANCE_PERCENT, 5) },
+    [AFTER_TICKET_LINE_KEY]: { line: AFTER_TICKET_LINE_DEFAULT },
   };
   for (const [key, value] of Object.entries(defaults)) {
     const existing = await prisma.setting.findUnique({ where: { key } });
