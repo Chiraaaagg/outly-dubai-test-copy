@@ -387,7 +387,7 @@ interface Read {
   status: DeskStatus;
 }
 
-function readStatus(actor: DeskActor, l: LoadedFile, limits: DeskLimits | null, now: Date): Read {
+function readStatus(actor: DeskActor, l: LoadedFile, limits: DeskLimits | null, now: Date, changeMark = ""): Read {
   const at = now.getTime();
   const stage = stageOf(l.facts, at);
   const ctx: DeskLabelContext = {
@@ -416,10 +416,14 @@ function readStatus(actor: DeskActor, l: LoadedFile, limits: DeskLimits | null, 
       l.facts.ticket,
       ctx.links,
       ctx.stop,
+      changeMark,
     ]),
   ).slice(0, 20);
   return { stage, ctx, status: { fileId: l.file.inquiryId, phase: stage.phase, label, token, waiting: isWaiting(stage, o) } };
 }
+
+/** A change request or its answer moves nothing else on the file, so an open screen learns of it here. */
+const changeMarkOf = async (l: LoadedFile): Promise<string> => (l.order ? ((await changeRequestService.ofOrders([l.order.id])).get(l.order.id)?.mark ?? "") : "");
 
 function lastChange(l: LoadedFile): number {
   const { order, link, check, requestedAt, approval } = l.facts;
@@ -806,7 +810,7 @@ export const deskStatusService: DeskStatusService = {
       holders(files),
       productIds.length ? prisma.product.findMany({ where: { id: { in: productIds } }, select: { id: true, title: true } }) : [],
     ]);
-    const [name, changes] = await Promise.all([staffNames([...held.values()].flatMap((h) => [h.id, h.from])), changeRequestService.openOrders(loaded.flatMap((l) => (l.order ? [l.order.id] : [])))]);
+    const [name, changes] = await Promise.all([staffNames([...held.values()].flatMap((h) => [h.id, h.from])), changeRequestService.ofOrders(loaded.flatMap((l) => (l.order ? [l.order.id] : [])))]);
     const titles = new Map(products.map((p) => [p.id, p.title]));
 
     const rows = loaded.map((l) => {
@@ -815,7 +819,7 @@ export const deskStatusService: DeskStatusService = {
       const line = firstLine.get(id);
       const owner = held.get(id)!;
       // The open request is what a person acts on next, also after the booking was cancelled for it.
-      const asked = l.order && (BOOKED.has(stage.phase) || CANCELLED.has(stage.phase)) ? changes.get(l.order.id) : undefined;
+      const asked = l.order && (BOOKED.has(stage.phase) || CANCELLED.has(stage.phase)) ? changes.get(l.order.id)?.answerBy : null;
       const row: DeskListRow = {
         id,
         clientName: leadNames.get(id) ?? "",
@@ -824,7 +828,7 @@ export const deskStatusService: DeskStatusService = {
         handedOverBy: owner.from ? name(owner.from) : null,
         activity: (line && titles.get(line.productId)) ?? "No activity yet",
         when: whenOf(line),
-        label: asked ? { text: "Change asked", tone: "warning", next: `A manager answers by ${dubaiDayTime(asked.answerBy)}`, rank: 0 } : status.label,
+        label: asked ? { text: "Change asked", tone: "warning", next: Date.parse(asked) < now.getTime() ? `Late: an answer was due by ${dubaiDayTime(asked)}` : `A manager answers by ${dubaiDayTime(asked)}`, rank: 0 } : status.label,
         waiting: status.waiting,
         createdAt: l.file.createdAt.toISOString(),
       };
@@ -849,7 +853,7 @@ export const deskStatusService: DeskStatusService = {
       currentHolder(prisma, file),
     ]);
     const l = must(loaded[0], "Desk status: the booking file was not loaded");
-    const r = readStatus(actor, l, limits, now);
+    const r = readStatus(actor, l, limits, now, await changeMarkOf(l));
     const { stage } = r;
     const email = inquiry.leadEmail?.trim().toLowerCase() || null;
     const paid = !BEFORE_PAYMENT.has(stage.phase);
@@ -932,7 +936,7 @@ export const deskStatusService: DeskStatusService = {
       history: client.history,
       sameActivity: client.same,
       // One activity per order in release 1.
-      change: changes[0] && (BOOKED.has(stage.phase) || changes[0].open) ? changes[0] : null,
+      change: changes[0] && (BOOKED.has(stage.phase) || changes[0].open || changes[0].last) ? changes[0] : null,
       log,
       websiteHotel: inquiry.hotel?.trim() || null,
       sellStop: r.ctx.stop,
@@ -946,7 +950,8 @@ export const deskStatusService: DeskStatusService = {
     const file = await loadDeskFile(prisma, actor, fileId, "see");
     const now = new Date();
     const [loaded, limits] = await Promise.all([loadDeskFacts([file], now), readDeskLimits()]);
-    return readStatus(actor, must(loaded[0], "Desk status: the booking file was not loaded"), limits, now).status;
+    const l = must(loaded[0], "Desk status: the booking file was not loaded");
+    return readStatus(actor, l, limits, now, await changeMarkOf(l)).status;
   },
 
   async sellStop(actor) {

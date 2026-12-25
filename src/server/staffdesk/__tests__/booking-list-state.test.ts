@@ -1,4 +1,3 @@
-import type { SupplierBookingState } from "@prisma/client";
 import { describe, expect, it } from "vitest";
 import type { BookingStateFilter } from "../after-sale-contracts";
 import { groupOf, needsPerson, pickupTimeMissing, pickupTimeMissingWhere, stateOf, stateWhere, type StateFacts } from "../booking-list-state";
@@ -17,7 +16,7 @@ const DOCS: Booking["documents"] = [{ kind: "voucher_pdf", status: "valid", vali
 /** With the columns the select filters on, so the test can filter on them too. */
 const CONFIRMED_EVENT = { id: "e", kind: "state_change", toState: "confirmed" } as unknown as Booking["events"][number];
 const OPEN_CHANGE = { id: "c", status: "open" };
-const booking = (state: SupplierBookingState, confirmedBefore = state === "confirmed", more: Partial<Booking> = {}): Booking => ({
+const booking = (state: Booking["state"], confirmedBefore = state === "confirmed", more: Partial<Booking> = {}): Booking => ({
   state,
   attentionRequiredAt: null,
   pickupTimeMinutes: null,
@@ -85,7 +84,7 @@ const FILTERS: BookingStateFilter[] = ["booked", "waiting", "failed", "done", "c
 const ORDER = ["pending_payment", "payment_failed", "paid", "supplier_pending", "confirmed", "partially_confirmed", "cancelled", "refunded", "completed"] as const;
 const ITEM = ["pending", "confirmed", "rejected", "cancelled", "completed"] as const;
 const SAGA = [null, "session_created", "authorized", "reserve_pending", "reserved", "captured", "capture_unknown", "confirm_pending", "fulfilled", "release_pending", "released", "refund_pending", "refunded", "failed", "attention"];
-const STATES: SupplierBookingState[] = [
+const STATES: Booking["state"][] = [
   "queued", "reserving", "reserved", "confirming", "awaiting_external", "confirmed", "outcome_unknown", "not_created", "rejected", "expired",
   "cancelling", "cancelled", "cancel_refused", "manual_review", "awaiting_payment", "not_found_unresolved", "cancel_unverified",
 ];

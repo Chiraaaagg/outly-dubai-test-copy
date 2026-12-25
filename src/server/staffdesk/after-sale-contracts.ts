@@ -134,8 +134,8 @@ export interface ChangeRequestService {
   countOpen(actor: Actor): Promise<number>;
   /** One slot per item of the order, in item order. The caller must be able to open the booking; checked again here. */
   forOrder(actor: Actor, orderId: string): Promise<ChangeSlot[]>;
-  /** Of these orders, those with an open request, and until when it is answered. No access check: for lists that already hold only orders the reader may see. */
-  openOrders(orderIds: readonly string[]): Promise<Map<string, { answerBy: string }>>;
+  /** Of these orders, those with requests: a mark that changes with every request and answer, and until when the open one is answered. No access check: only for orders the reader may see. */
+  ofOrders(orderIds: readonly string[]): Promise<Map<string, { mark: string; answerBy: string | null }>>;
 }
 
 /* ------------------------------------------------------------ all bookings */

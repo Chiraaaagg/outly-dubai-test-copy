@@ -23,6 +23,7 @@ export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot,
   const [tried, setTried] = useState(false);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const [dateProblem, setDateProblem] = useState<string | undefined>();
   const form = useRef<HTMLFormElement>(null);
   // Refs, not state: the second press of a double press comes before the next render.
   const lock = useRef(false);
@@ -33,6 +34,7 @@ export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot,
   const save = async () => {
     setTried(true);
     setProblem(null);
+    setDateProblem(undefined);
     if (!kind) return form.current?.querySelector<HTMLElement>("[role=radio]")?.focus();
     if (short) return form.current?.querySelector("textarea")?.focus();
     if (lock.current) return;
@@ -42,15 +44,20 @@ export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot,
     const result = await reach(() => openChangeRequest({ orderItemId: slot.orderItemId, kind, wantedDate: kind === "date" && wantedDate ? wantedDate : undefined, details: details.trim() }));
     lock.current = false;
     setSaving(false);
-    if (result.ok) return onSaved(result.data);
-    setProblem(failText(result, "The request was not recorded."));
+    if (result.ok && result.data.mine) return onSaved(result.data);
+    // One request at a time: a colleague was first, and what was typed here is not in theirs.
+    setProblem(result.ok ? `${result.data.askedBy} already recorded a change for this booking, so yours was not recorded. Copy your text into a note for the team.` : failText(result, "The request was not recorded."));
+    if (!result.ok) setDateProblem(result.fields?.wantedDate);
     giveBackFocus();
   };
 
   return (
     <Sheet
       open
-      onClose={onClose}
+      // Closed while it records, nobody would learn that it failed.
+      onClose={() => {
+        if (!lock.current) onClose();
+      }}
       variant="dialog"
       className={PHONE_FULL}
       title="Client asks for a change"
@@ -63,7 +70,7 @@ export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot,
             </p>
           ) : null}
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="ghost" disabled={saving} onClick={onClose}>
               Back
             </Button>
             <Button type="submit" form={formId} loading={saving} loadingLabel="Recording">
@@ -102,7 +109,7 @@ export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot,
             </p>
           ) : null}
         </div>
-        {kind === "date" ? <Field label="New date" type="date" min={dateKey()} value={wantedDate} onValueChange={setWantedDate} /> : null}
+        {kind === "date" ? <Field label="New date" type="date" min={dateKey()} value={wantedDate} onValueChange={setWantedDate} error={dateProblem} /> : null}
         <Field
           as="textarea"
           label="What the client asked for"

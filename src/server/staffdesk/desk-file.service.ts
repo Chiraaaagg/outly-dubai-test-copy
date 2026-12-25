@@ -350,6 +350,8 @@ export const deskFileService: DeskFileService = {
     const sameKey = { createdBy_idempotencyKey: { createdBy: actor.id, idempotencyKey } };
     const existing = await prisma.deskFile.findUnique({ where: sameKey, select: { inquiryId: true } });
     if (existing) return { fileId: existing.inquiryId };
+    // The file shows how often a number booked, so a new number is a lookup too.
+    await limitLookups(actor);
 
     const fileId = uuidv7();
     const now = new Date();
@@ -470,6 +472,7 @@ export const deskFileService: DeskFileService = {
 
   async updateClient(actor, fileId, input) {
     const client = clientOf(input);
+    await limitLookups(actor);
     await prisma.$transaction(async (tx) => {
       await lockDeskFile(tx, fileId);
       const file = await loadDeskFile(tx, actor, fileId, "act");

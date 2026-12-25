@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useActionState, type FormEvent } from "react";
+import { startTransition, useActionState, useEffect, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/primitives";
 import { AFTER_TICKET_LINE_MAX } from "@/lib/ticket-lines";
@@ -10,23 +10,31 @@ import { FormField, INPUT_CLASS, Panel } from "../../_components/ui";
 /** The section "Messages" (doc 34 §3.6): the selling line of the WhatsApp ticket message. */
 export function MessagesForm({ line }: { line: string }) {
   const [state, action, pending] = useActionState<UpdateSettingResult | null, FormData>(updateSettingAction, null);
-  const error = state && !state.ok ? state.fields?.line : undefined;
+  // What was said about the last save is over once the line changes.
+  const [typing, setTyping] = useState(false);
+  const said = typing ? null : state;
+  const error = said && !said.ok ? said.fields?.line : undefined;
+  // The button was switched off while it saved, and lost the focus.
+  useEffect(() => {
+    if (state && document.activeElement === document.body) document.getElementById(state.ok || !state.fields?.line ? "messages-save" : "after-ticket")?.focus();
+  }, [state]);
   // Not `<form action>`: React would reset the typed line after a refusal.
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
+    setTyping(false);
     startTransition(() => action(fd));
   };
   return (
     <Panel title="Messages" sub="What we add to messages to clients.">
       <form onSubmit={submit} className="space-y-4">
         <input type="hidden" name="key" value="messages" />
-        {state && !state.ok && !error && (
-          <Alert tone="danger" title={state.message}>
-            {state.recovery}
+        {said && !said.ok && !error && (
+          <Alert tone="danger" title={said.message}>
+            {said.recovery}
           </Alert>
         )}
-        {state?.ok && (
+        {said?.ok && (
           <Alert tone="success" title="Saved">
             Live within a minute.
           </Alert>
@@ -38,13 +46,14 @@ export function MessagesForm({ line }: { line: string }) {
             rows={2}
             maxLength={AFTER_TICKET_LINE_MAX}
             defaultValue={line}
+            onChange={() => setTyping(true)}
             aria-invalid={error ? true : undefined}
             aria-describedby={error ? "after-ticket-error" : "after-ticket-hint"}
             className={`${INPUT_CLASS} py-2.5`}
           />
         </FormField>
         <div className="flex justify-end">
-          <Button type="submit" variant="secondary" loading={pending} loadingLabel="Saving…">
+          <Button id="messages-save" type="submit" variant="secondary" loading={pending} loadingLabel="Saving…">
             Save messages
           </Button>
         </div>

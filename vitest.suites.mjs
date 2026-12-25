@@ -40,6 +40,7 @@ export const DB_SUITES = [
   "src/server/staffdesk/__tests__/desk-history.db.test.ts",
   "src/server/staffdesk/__tests__/desk-sales.db.test.ts",
   "src/server/staffdesk/__tests__/change-request.db.test.ts",
+  "src/server/staffdesk/__tests__/booking-list.db.test.ts",
   "src/server/__tests__/after-sale-migration.db.test.ts",
   // Migration safety (doc 27 §3): scratch databases next to the guarded one.
   "src/server/__tests__/migration-safety.test.ts",

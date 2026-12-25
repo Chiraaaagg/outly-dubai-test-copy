@@ -23,14 +23,15 @@ const refuse = (message: string) => new AppError({ status: 422, code: "VALIDATIO
  * a CSV (doc 34 section 3.5). It sits beside the console pages because only src/app/admin may use
  * the Desk's code; it is a route all the same, so a refusal is JSON with its status, never a page.
  *
- * 92 days at most; a search over every date is bounded by the 5,000 rows alone. Above either, a
- * refusal and no file, never a part of one. An export is a bulk read of client names: its audit
+ * 92 days and 5,000 rows at most, and always with dates, as the button on the page asks. Otherwise
+ * a refusal and no file, never a part of one. An export is a bulk read of client names: its audit
  * row is written before the file leaves, and says that there was a search, never what was typed.
  */
 export const GET = handle(async (req: NextRequest) => {
   const { actor } = await requireAdmin(req, "desk.approve");
   const { filters, span } = readBookingQuery(req.nextUrl.searchParams);
   if (!filters) throw refuse(span.problem ?? `Type at least ${SEARCH_MIN} characters.`);
+  if (filters.from === null) throw refuse("Narrow the dates to download.");
   await enforceRateLimit({ key: `bookings.export:${actor.id}`, limit: EXPORTS_PER_HOUR, windowSeconds: 3600 });
 
   const { rows, total } = await bookingListService.exportRows(actor, filters);

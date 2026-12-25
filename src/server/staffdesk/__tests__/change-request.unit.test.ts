@@ -22,9 +22,14 @@ const files = sourcesIn("src");
 const naming = (what: RegExp) => files.filter((f) => what.test(readFileSync(path.join(root, f), "utf8"))).sort();
 
 describe("no money or operator path reads a change request", () => {
-  it("outside the Desk only the data deletion flow touches the table", () => {
+  it("outside the Desk only the data deletion flow touches the table, and the mark that tells an open booking page to read again", () => {
     // A screen cannot read it: it may show the count that the booking list hands it.
-    expect(naming(TABLE).filter((f) => !f.startsWith("src/server/staffdesk/") && !f.startsWith("src/app/admin/_components/"))).toEqual(["src/server/repositories/privacy.repo.ts"]);
+    expect(naming(TABLE).filter((f) => !f.startsWith("src/server/staffdesk/") && !f.startsWith("src/app/admin/_components/"))).toEqual([
+      "src/server/repositories/privacy.repo.ts",
+      "src/server/services/ops-queue.service.ts",
+    ]);
+    const ops = readFileSync(path.join(root, "src/server/services/ops-queue.service.ts"), "utf8");
+    expect(ops.split("\n").filter((line) => TABLE.test(line))).toEqual([expect.stringMatching(/UNION ALL SELECT concat_ws\(' ', id, status\) FROM booking_change_requests/)]);
   });
 
   it("on the Desk only its own service and the reading lists of bookings do", () => {

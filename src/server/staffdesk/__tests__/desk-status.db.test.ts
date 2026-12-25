@@ -106,10 +106,15 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
     const s = await sale("change-open", { ticket: false, bookingState: "confirmed", orderStatus: "confirmed" });
     await setSaga(s, "fulfilled");
     const inList = async () => (await desk.list(boss())).find((r) => r.id === s.fileId)?.label.text;
-    expect((await desk.view(me(), s.fileId)).change).toMatchObject({ open: null, last: null, canAsk: true });
+    const before = await desk.view(me(), s.fileId);
+    expect(before.change).toMatchObject({ open: null, last: null, canAsk: true });
     const asked = await changeRequestService.open(me(), { orderItemId: s.itemId, kind: "guests", details: "One guest more, please" });
     try {
-      expect((await desk.view(me(), s.fileId)).change).toMatchObject({ open: { id: asked.id, mine: true } });
+      const told = await desk.view(me(), s.fileId);
+      expect(told.change).toMatchObject({ open: { id: asked.id, mine: true } });
+      // An open screen asks for the status only, and has to hear of the request there.
+      expect(told.status.token).not.toBe(before.status.token);
+      expect((await desk.status(me(), s.fileId)).token).toBe(told.status.token);
       expect(await inList()).toBe("Change asked");
 
       await prisma.supplierBooking.update({ where: { id: s.bookingId! }, data: { state: "cancelled", cancelledAt: new Date(), closedAt: new Date() } });
@@ -119,8 +124,11 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
       expect(after.change).toMatchObject({ open: { id: asked.id }, canAnswer: true, cancelledSince: true, answerHref: null });
       expect(await inList()).toBe("Change asked");
 
-      await changeRequestService.close(boss(), { id: asked.id, outcome: "rebooked" });
-      expect((await desk.view(boss(), s.fileId)).change).toBeNull();
+      await changeRequestService.close(boss(), { id: asked.id, outcome: "rebooked", newReference: "OUT-ZZ-9" });
+      // The agent tells the client, so the answer stays on the cancelled file.
+      const told2 = await desk.view(me(), s.fileId);
+      expect(told2.change).toMatchObject({ open: null, canAsk: false, last: { id: asked.id, closed: { outcome: "rebooked", newReference: "OUT-ZZ-9" } } });
+      expect(told2.status.token).not.toBe(after.status.token);
       expect(await inList()).not.toBe("Change asked");
     } finally {
       await prisma.bookingChangeRequest.deleteMany({ where: { orderId: s.id } });

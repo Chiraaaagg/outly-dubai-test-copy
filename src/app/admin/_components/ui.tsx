@@ -286,7 +286,7 @@ export function Pagination({
   return (
     <nav aria-label="Pagination" className={cn("mt-4 flex flex-wrap items-center justify-between gap-3 text-sm text-ink-600", className)}>
       <p className="tnum">
-        {from}–{to} of {total.toLocaleString("en-IN")}
+        {from} to {to} of {total.toLocaleString("en-IN")}
       </p>
       <div className="flex items-center gap-2">
         {page > 1 ? (

@@ -58,15 +58,15 @@ describe("GET /admin/bookings/export", () => {
     expect(h.audit).not.toHaveBeenCalled();
   });
 
-  it("says that there was a search, never what was typed, and names a file without dates", async () => {
-    const res = await get("q=Secret+Client&by=%2B971500000177");
-    expect(res.headers.get("content-disposition")).toBe('attachment; filename="OUTLYY-bookings-any-date.csv"');
-    expect(h.audit.mock.calls[0]![3]).toMatchObject({ after: { filters: { from: null, to: null, soldBy: null, searched: true } } });
+  it("says that there was a search, never what was typed", async () => {
+    const res = await get(`${RANGE}&q=Secret+Client&by=%2B971500000177`);
+    expect(res.status).toBe(200);
+    expect(h.audit.mock.calls[0]![3]).toMatchObject({ after: { filters: { soldBy: null, searched: true } } });
     expect(JSON.stringify(h.audit.mock.calls[0]!.slice(1))).not.toMatch(/Secret|971500/);
   });
 
-  it("refuses more than 92 days, a search that is too short, and more than 5,000 rows, with no file and no audit row", async () => {
-    for (const query of ["from=2026-01-01&to=2026-12-25", "from=2026-12-25&to=2026-12-01", "q=a"]) expect((await get(query)).status).toBe(422);
+  it("refuses every date, more than 92 days, a search that is too short, and more than 5,000 rows, with no file and no audit row", async () => {
+    for (const query of ["day=any", "q=Client", "from=2026-01-01&to=2026-12-25", "from=2026-12-25&to=2026-12-01", "q=a"]) expect((await get(query)).status).toBe(422);
     expect(h.exportRows).not.toHaveBeenCalled();
     h.exportRows.mockResolvedValue({ rows: Array(5_000).fill(row), total: 5_001 });
     const res = await get(RANGE);

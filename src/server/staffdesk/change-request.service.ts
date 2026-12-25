@@ -7,6 +7,7 @@ import { audit } from "../lib/audit";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
 import { Errors, isAppError } from "../lib/errors";
 import { uuidv7 } from "../lib/ids";
+import { cleanText } from "../domain/spam";
 import { bookingStands, WAS_CONFIRMED } from "../services/booking-stands";
 import {
   CHANGE_DETAILS_MAX,
@@ -35,7 +36,8 @@ import { serviceDay } from "./desk-labels";
  *
  * Who may do what:
  *  - see: whoever may open the booking, on the Bookings page (`orders.view_all`) or as a Desk file (desk-access.ts);
- *  - record: on a Desk order whoever may act on the file, on any other order `orders.view_all`;
+ *  - read its words: the same people, but on the Bookings page not without `customers.view_pii`, as they often name the client;
+ *  - record: on a Desk order whoever may act on the file, on any other order `orders.view_all` and `orders.amend`;
  *  - close: someone who may see it and holds `desk.approve`, or both rights a staff cancellation needs.
  */
 
@@ -44,8 +46,11 @@ const isKind = (k: string): k is ChangeKind => Object.hasOwn(CHANGE_KINDS, k);
 const isOutcome = (o: string): o is ChangeOutcome => Object.hasOwn(CHANGE_OUTCOMES, o);
 
 const seesAll = (actor: Actor): boolean => hasPermission(actor, "orders.view_all");
+/** On an order that is no Desk sale. Reading orders alone, as Read-only and Finance do, writes nothing. */
+const mayAmend = (actor: Actor): boolean => seesAll(actor) && hasPermission(actor, "orders.amend");
 const mayAnswer = (actor: Actor): boolean => hasPermission(actor, "desk.approve") || (hasPermission(actor, "orders.cancel") && hasPermission(actor, "refunds.initiate"));
-const bookingPage = (reference: string, itemId: string): string => `/admin/bookings/${encodeURIComponent(reference)}#item-${itemId}`;
+/** The answer form is at the top of the page, not at the activity (change-panel.tsx). */
+const bookingPage = (reference: string, itemId: string): string => `/admin/bookings/${encodeURIComponent(reference)}#change-${itemId}`;
 
 /* ------------------------------------------------------------------- reads */
 
@@ -108,6 +113,13 @@ function viewOf(actor: Actor, r: RequestRow): ChangeRequestView {
   };
 }
 
+/** The request for someone who may not see client details: that there is one, its kind, times and outcome. */
+const withoutWords = (v: ChangeRequestView): ChangeRequestView => ({
+  ...v,
+  details: "Hidden for your role",
+  closed: v.closed && { ...v.closed, reason: v.closed.reason && "Hidden for your role", newReference: null },
+});
+
 /** The Desk file of an order sold on the Desk, else null. */
 const deskFileOf = (order: { sourceInquiryId: string | null; items: { fulfilmentOrigin: string }[] }): string | null =>
   order.items.some((i) => i.fulfilmentOrigin === "staff_desk") ? order.sourceInquiryId : null;
@@ -137,7 +149,7 @@ async function mustSee(db: DeskDb, actor: Actor, fileId: string | null): Promise
 /** Whether `open` would take a request from this person for this order. */
 async function mayRecord(actor: Actor, fileId: string | null): Promise<boolean> {
   if (!actor.id) return false;
-  if (!fileId) return seesAll(actor);
+  if (!fileId) return mayAmend(actor);
   if (!hasPermission(actor, "desk.use")) return false;
   return deskFileFor(prisma, actor, fileId, "act").then(
     () => true,
@@ -166,7 +178,8 @@ export const changeRequestService: ChangeRequestService = {
     if (!isFileId(input.orderItemId)) throw Errors.notFound("Booking");
     if (!isKind(input.kind)) throw Errors.validation({ kind: "Choose what should change." });
     const kind = input.kind;
-    const details = input.details.trim();
+    // One character over a limit is kept, so a long text is refused and never cut.
+    const details = cleanText(input.details, CHANGE_DETAILS_MAX + 1) ?? "";
     if (details.length < CHANGE_DETAILS_MIN) throw Errors.validation({ details: `Write at least ${CHANGE_DETAILS_MIN} characters.` });
     if (details.length > CHANGE_DETAILS_MAX) throw Errors.validation({ details: `Write at most ${CHANGE_DETAILS_MAX} characters.` });
     const now = new Date();
@@ -180,7 +193,10 @@ export const changeRequestService: ChangeRequestService = {
       if (fileId) {
         await lockDeskFile(tx, fileId);
         await deskFileFor(tx, actor, fileId, "act");
-      } else requirePermission(actor, "orders.view_all");
+      } else {
+        requirePermission(actor, "orders.view_all");
+        requirePermission(actor, "orders.amend");
+      }
 
       const already = await openOf(tx, input.orderItemId);
       if (already) return viewOf(actor, already);
@@ -223,9 +239,9 @@ export const changeRequestService: ChangeRequestService = {
     const outcome = input.outcome;
     if (!isOutcome(outcome) || (outcome === "changed" && !OPERATOR_CHANGES_OFFERED)) throw Errors.validation({ outcome: "Choose the outcome." });
     // Only what belongs to the outcome is stored.
-    const reason = (outcome === "refused" || outcome === "changed" ? input.reason?.trim() : "") || null;
-    const newReference = (outcome === "rebooked" ? input.newReference?.trim() : "") || null;
-    const evidenceRef = (outcome === "changed" ? input.evidenceRef?.trim() : "") || null;
+    const reason = (outcome === "refused" || outcome === "changed" ? cleanText(input.reason, CHANGE_REASON_MAX + 1) : null) ?? null;
+    const newReference = (outcome === "rebooked" ? cleanText(input.newReference, CHANGE_REFERENCE_MAX + 1) : null) ?? null;
+    const evidenceRef = (outcome === "changed" ? cleanText(input.evidenceRef, CHANGE_EVIDENCE_MAX + 1) : null) ?? null;
     if (outcome === "refused" && !reason) throw Errors.validation({ reason: "Write the reason." });
     if (reason && reason.length > CHANGE_REASON_MAX) throw Errors.validation({ reason: `Write at most ${CHANGE_REASON_MAX} characters.` });
     if (newReference && newReference.length > CHANGE_REFERENCE_MAX) throw Errors.validation({ newReference: `Write at most ${CHANGE_REFERENCE_MAX} characters.` });
@@ -308,8 +324,10 @@ export const changeRequestService: ChangeRequestService = {
     ]);
     const today = dubaiToday(new Date());
     const canAnswer = mayAnswer(actor);
+    // Whoever got here without `orders.view_all` has opened the Desk file, and sees the client there.
+    const readsWords = !seesAll(actor) || hasPermission(actor, "customers.view_pii") || (fileId !== null && hasPermission(actor, "desk.approve"));
     return order.items.map((item): ChangeSlot => {
-      const own = requests.filter((r) => r.orderItemId === item.id).map((r) => viewOf(actor, r));
+      const own = requests.filter((r) => r.orderItemId === item.id).map((r) => (readsWords ? viewOf(actor, r) : withoutWords(viewOf(actor, r))));
       const open = own.find((r) => !r.closed) ?? null;
       const day = isoDay(item.serviceDate);
       return {
@@ -326,11 +344,16 @@ export const changeRequestService: ChangeRequestService = {
     });
   },
 
-  async openOrders(orderIds) {
-    if (!orderIds.length) return new Map();
-    const rows = await prisma.bookingChangeRequest.findMany({ where: { orderId: { in: [...orderIds] }, status: "open" }, orderBy: { dueAt: "desc" }, select: { orderId: true, dueAt: true } });
-    // Written from the latest to the earliest, so the earliest time of an order stays.
-    return new Map(rows.map((r) => [r.orderId, { answerBy: r.dueAt.toISOString() }]));
+  async ofOrders(orderIds) {
+    const found = new Map<string, { mark: string; answerBy: string | null }>();
+    if (!orderIds.length) return found;
+    const rows = await prisma.bookingChangeRequest.findMany({ where: { orderId: { in: [...orderIds] } }, orderBy: [{ dueAt: "asc" }, { id: "asc" }], select: { id: true, orderId: true, status: true, dueAt: true } });
+    for (const r of rows) {
+      const own = found.get(r.orderId);
+      // The earliest time of the open ones comes first.
+      found.set(r.orderId, { mark: `${own?.mark ?? ""}${r.id}:${r.status};`, answerBy: own?.answerBy ?? (r.status === "open" ? r.dueAt.toISOString() : null) });
+    }
+    return found;
   },
 };
 

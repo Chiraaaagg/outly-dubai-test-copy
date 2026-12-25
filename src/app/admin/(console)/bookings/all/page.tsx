@@ -50,7 +50,8 @@ export default async function AllBookingsPage({ searchParams }: { searchParams: 
   const empty = found && found.total === 0 ? emptyWords(q, span, seesAll) : null;
   const most = found ? found.pageSize * BOOKINGS_MAX_PAGES : 0;
   const first = found ? (found.page - 1) * found.pageSize + 1 : 0;
-  const csv = found && hasPermission(actor, "desk.approve") ? <DownloadCsv href={bookingsHref({ ...q, page: 1 }, BOOKINGS_EXPORT_PATH)} blocked={csvBlocked(found.total, span.from !== null)} /> : null;
+  const csvHref = bookingsHref({ ...q, page: 1 }, BOOKINGS_EXPORT_PATH);
+  const csv = found && hasPermission(actor, "desk.approve") ? <DownloadCsv key={csvHref} href={csvHref} blocked={csvBlocked(found.total, span.from !== null)} /> : null;
 
   return (
     <>

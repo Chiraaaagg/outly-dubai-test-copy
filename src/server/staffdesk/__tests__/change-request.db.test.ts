@@ -97,18 +97,18 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     expect(opened).toMatchObject({ orderItemId: s.itemId, kind: "name", details: WORDS, wantedDate: null, askedBy: "Fixture agent", mine: true, closed: null });
     expect(Date.parse(opened.answerBy)).toBe(workingHoursAfter(Date.parse(opened.askedAt)));
     expect((await rowsOf(s))[0]).toMatchObject({ inquiryId: s.fileId, status: "open", requestedBy: agent.id });
-    expect(await service.openOrders([s.id, uuidv7()])).toEqual(new Map([[s.id, { answerBy: opened.answerBy }]]));
+    expect(await service.ofOrders([s.id, uuidv7()])).toEqual(new Map([[s.id, { mark: `${opened.id}:open;`, answerBy: opened.answerBy }]]));
 
     // The agent may not close it. The manager can, on the Desk file: the Bookings page is closed to them.
     await expect(service.close(seller(), { id: opened.id, outcome: "withdrawn" })).rejects.toMatchObject({ status: 403 });
     expect((await service.forOrder(boss(), s.id))[0]).toMatchObject({ open: { id: opened.id, mine: false }, canAsk: false, canAnswer: true, answerHref: null });
-    expect((await service.forOrder(ops(), s.id))[0]).toMatchObject({ canAsk: false, canAnswer: true, answerHref: `/admin/bookings/${s.reference}#item-${s.itemId}` });
+    expect((await service.forOrder(ops(), s.id))[0]).toMatchObject({ canAsk: false, canAnswer: true, answerHref: `/admin/bookings/${s.reference}#change-${s.itemId}` });
 
     const closed = await service.close(boss(), { id: opened.id, outcome: "refused", reason: ` ${REASON} `, newReference: "zz-dropped", evidenceRef: "zz-dropped" });
     expect(closed.closed).toMatchObject({ outcome: "refused", by: "Fixture manager", mine: true, reason: REASON, newReference: null });
     expect((await rowsOf(s))[0]).toMatchObject({ status: "refused", evidenceRef: null, resolvedBy: manager.id });
     expect((await service.forOrder(seller(), s.id))[0]).toMatchObject({ open: null, last: { id: opened.id, closed: { reason: REASON, mine: false } }, canAsk: true });
-    expect(await service.openOrders([s.id])).toEqual(new Map());
+    expect(await service.ofOrders([s.id])).toEqual(new Map([[s.id, { mark: expect.stringMatching(new RegExp(`^${opened.id}:(?!open)`)), answerBy: null }]]));
     expect(await state()).toEqual(before);
 
     const trail = await audits(s.fileId);
@@ -123,7 +123,15 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     const o = await online("web");
     await expect(ask(seller(), o)).rejects.toMatchObject({ status: 403 });
     await expect(service.forOrder(seller(), o.id)).rejects.toMatchObject({ status: 403 });
-    const opened = await ask(as(lead, "readonly"), o);
+    // Reading orders is not a right to write on them.
+    for (const role of ["readonly", "finance"] as const) {
+      await expect(ask(as(lead, role), o)).rejects.toMatchObject({ status: 403 });
+      expect((await service.forOrder(as(lead, role), o.id))[0]).toMatchObject({ canAsk: false });
+    }
+    const opened = await ask(as(lead, "agent"), o);
+    expect((await service.forOrder(ops(), o.id))[0]!.open!.details).toBe(opened.details);
+    // The words often name the client, whom Read-only does not see on this page either.
+    expect((await service.forOrder(as(lead, "readonly"), o.id))[0]!.open).toMatchObject({ kind: opened.kind, details: "Hidden for your role" });
     expect((await rowsOf(o))[0]).toMatchObject({ inquiryId: null });
     // Changing an order, or sending refunds, is not enough. A Desk manager cannot open a website order.
     for (const actor of [as(lead, "agent"), as(lead, "finance"), boss()]) await expect(service.close(actor, { id: opened.id, outcome: "withdrawn" })).rejects.toMatchObject({ status: 403 });
@@ -156,6 +164,17 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     expect(both[0]).toEqual(both[1]);
     await expect(service.close(ops(), { id, outcome: "refused", reason: REASON })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("Fixture manager already closed this request") });
     expect((await rowsOf(s))[0]).toMatchObject({ status: "withdrawn", outcomeNote: null, resolvedBy: manager.id });
+    expect(await audits(s.fileId)).toHaveLength(2);
+  });
+
+  it("two managers with different answers at the same moment: one is stored, the other is told", async () => {
+    const s = await sold("race");
+    const { id } = await ask(seller(), s);
+    const both = await Promise.allSettled([service.close(boss(), { id, outcome: "withdrawn" }), service.close(ops(), { id, outcome: "refused", reason: REASON })]);
+    expect(both.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(both.find((r) => r.status === "rejected")).toMatchObject({ reason: { status: 409 } });
+    const row = (await rowsOf(s))[0]!;
+    expect(row).toMatchObject(both[0]!.status === "fulfilled" ? { status: "withdrawn", outcomeNote: null } : { status: "refused", outcomeNote: REASON });
     expect(await audits(s.fileId)).toHaveLength(2);
   });
 
@@ -234,7 +253,7 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     };
     const seen = await all(viewer);
     expect(seen).toHaveLength(before + 2);
-    expect(seen[0]).toMatchObject({ reference: web.reference, href: `/admin/bookings/${web.reference}#item-${web.itemId}`, travelDate: "2030-01-15", cancelledSince: false, request: { askedBy: "Fixture lead" } });
+    expect(seen[0]).toMatchObject({ reference: web.reference, href: `/admin/bookings/${web.reference}#change-${web.itemId}`, travelDate: "2030-01-15", cancelledSince: false, request: { askedBy: "Fixture lead" } });
     const row = seen.find((r) => r.reference === desk.reference)!;
     expect(row.clientName).toContain("queue");
     const { leadPhone } = await prisma.order.findUniqueOrThrow({ where: { id: desk.id }, select: { leadPhone: true } });
@@ -264,7 +283,7 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     await prisma.bookingChangeRequest.createMany({
       data: [
         { ...base, id: openId, orderId: past.id, orderItemId: past.itemId },
-        { ...base, id: closedId, orderId: past.id, orderItemId: past.itemId, status: "refused", resolvedBy: lead.id, resolvedAt: new Date(), outcomeNote: REASON, evidenceRef: "zz-ref" },
+        { ...base, id: closedId, orderId: past.id, orderItemId: past.itemId, status: "refused", resolvedBy: lead.id, resolvedAt: new Date(), outcomeNote: REASON, evidenceRef: "zz-ref", newOrderReference: "ZZ Name" },
         { ...base, id: keptId, orderId: future.id, orderItemId: future.itemId },
       ],
     });
@@ -274,7 +293,7 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     const row = (id: string) => prisma.bookingChangeRequest.findUniqueOrThrow({ where: { id } });
     // Still open: only a person closes it.
     expect(await row(openId)).toMatchObject({ status: "open", kind: "name", details: `[deleted-${done.token}]`, outcomeNote: null });
-    expect(await row(closedId)).toMatchObject({ status: "refused", details: `[deleted-${done.token}]`, outcomeNote: null, evidenceRef: null, resolvedBy: lead.id });
+    expect(await row(closedId)).toMatchObject({ status: "refused", details: `[deleted-${done.token}]`, outcomeNote: null, evidenceRef: null, newOrderReference: null, resolvedBy: lead.id });
     expect(await row(keptId)).toMatchObject({ details: WORDS });
   });
 });

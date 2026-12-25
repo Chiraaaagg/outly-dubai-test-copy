@@ -61,8 +61,8 @@ describe("on the booked file", () => {
   });
 
   it("a manager answers on the booking page, or here when that page is closed to them", () => {
-    const there = block({ open: request(), canAnswer: true, answerHref: "/admin/bookings/OUT-TEST-1#item-i1" });
-    expect(html(there)).toContain('href="/admin/bookings/OUT-TEST-1#item-i1"');
+    const there = block({ open: request(), canAnswer: true, answerHref: "/admin/bookings/OUT-TEST-1#change-i1" });
+    expect(html(there)).toContain('href="/admin/bookings/OUT-TEST-1#change-i1"');
     expect(words(there)).not.toContain("Close request");
     const here = words(block({ open: request(), canAnswer: true }));
     expect(here).toContain("Wants to go one day later");

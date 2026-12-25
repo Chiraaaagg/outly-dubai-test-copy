@@ -58,14 +58,15 @@ function ReviewForm({ sale, saving, onMark }: { sale: DeskSaleRow; saving: boole
 }
 
 /** The frame of all three tabs. `sales` is null when nothing was read; "By agent" brings its own content as `children`. */
-export function SalesReview({ sales, tab, filters, pager, children }: { sales: ActionResult<DeskSaleRow[]> | null; tab: SalesTab; filters: ReactNode; pager?: ReactNode; children?: ReactNode }) {
+export function SalesReview({ sales, tab, address = "", filters, pager, children }: { sales: ActionResult<DeskSaleRow[]> | null; tab: SalesTab; address?: string; filters: ReactNode; pager?: ReactNode; children?: ReactNode }) {
   const reviewed = tab === "reviewed";
   const router = useRouter();
   // Marked here just now, with its note: the row stays in place, so nothing jumps under the pointer.
   const [marked, setMarked] = useState<ReadonlyMap<string, string>>(new Map());
   const [busy, setBusy] = useState<string | null>(null);
   const [spoken, setSpoken] = useState("");
-  const [failure, setFailure] = useState<string | null>(null);
+  // Of the address it happened on: another tab or filter does not show it.
+  const [failure, setFailure] = useState<{ address: string; text: string } | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   useKeepFocus(panel);
 
@@ -76,7 +77,7 @@ export function SalesReview({ sales, tab, filters, pager, children }: { sales: A
     const r = await reach(() => markReviewed(s.orderId, note || undefined));
     setBusy(null);
     if (!r.ok) {
-      setFailure(refusalText(r));
+      setFailure({ address, text: refusalText(r) });
       return giveBackFocus();
     }
     setMarked((m) => new Map(m).set(s.orderId, note));
@@ -192,7 +193,7 @@ export function SalesReview({ sales, tab, filters, pager, children }: { sales: A
         {spoken}
       </p>
       <p role="alert" className="text-sm font-semibold text-danger not-empty:mb-3">
-        {failure}
+        {failure?.address === address ? failure.text : null}
       </p>
       <div ref={panel} tabIndex={-1} className="outline-none">
         {children}
@@ -201,7 +202,16 @@ export function SalesReview({ sales, tab, filters, pager, children }: { sales: A
         ) : (
           <ErrorState title="The sales did not load" body={refusalText(sales)} onRetry={() => router.refresh()} />
         )}
-        {pager}
+        {pager && rows.some((s) => marked.has(s.orderId)) ? (
+          // Marked sales left the list behind this page, so "Next" would pass over as many that nobody looked at.
+          <div className="mt-4 flex justify-end">
+            <Button variant="outline" onClick={() => router.refresh()}>
+              Show more to review
+            </Button>
+          </div>
+        ) : (
+          pager
+        )}
       </div>
     </>
   );

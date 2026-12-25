@@ -40,6 +40,7 @@ export default async function DeskSalesPage({ searchParams }: { searchParams: Pr
   return (
     <SalesReview
       tab={q.tab}
+      address={salesHref(q)}
       sales={sales?.ok ? { ok: true, data: sales.data.rows } : sales}
       filters={<SalesFilters q={q} problem={problem} sellers={sellers.ok ? sellers.data : []} today={today} />}
       pager={found && found.total > found.pageSize ? <Pagination page={found.page} pageSize={found.pageSize} total={found.total} hrefFor={(page) => salesHref({ ...q, page })} /> : null}

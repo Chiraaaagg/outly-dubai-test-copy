@@ -93,6 +93,26 @@ describe.skipIf(!dbEnabled)("Notes for the team", () => {
     expect(await notesOf(id)).toHaveLength(NOTES_SHOWN + 1);
   });
 
+  it("the same words again within minutes are the same note; other words, or a colleague's, are not", async () => {
+    const id = await newFile();
+    const both = await Promise.all([notes.add(agent.actor, id, "Zz call at 18:00"), notes.add(agent.actor, id, "Zz call at 18:00 ")]);
+    expect(both[0]).toEqual(both[1]);
+    await notes.add(manager.actor, id, "Zz call at 18:00");
+    await notes.add(agent.actor, id, "Zz called");
+    expect(await notes.list(agent.actor, id)).toHaveLength(3);
+    expect(await noteAudits(id)).toHaveLength(3);
+  });
+
+  it("shows nothing once the client's data was deleted", async () => {
+    const id = await newFile();
+    await notes.add(agent.actor, id, "Zz paid by a relative");
+    const { leadPhone } = await prisma.inquiry.findUniqueOrThrow({ where: { id }, select: { leadPhone: true } });
+    await prisma.inquiry.update({ where: { id }, data: { leadPhone: "[deleted-0123456789ab]" } });
+    expect(await notesOf(id)).toEqual([]);
+    await prisma.inquiry.update({ where: { id }, data: { leadPhone } });
+    expect(await notesOf(id)).toHaveLength(1);
+  });
+
   it("refuses an empty or a too long note and writes nothing", async () => {
     const id = await newFile();
     await expect(notes.add(agent.actor, id, " \n ")).rejects.toMatchObject({ code: "VALIDATION_FAILED" });

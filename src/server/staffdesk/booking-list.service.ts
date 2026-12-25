@@ -26,6 +26,7 @@ import { ITEM_STATE_SELECT, ORDER_STATE_SELECT, needsPerson, pickupTimeMissing, 
 import { SEARCH_MIN, isDayView } from "./booking-list-query";
 import type { DeskActor } from "./contracts";
 import { isFileId } from "./desk-access";
+import { NOT_ERASED } from "./desk-notes.service";
 import { visibleTo } from "./desk-status.service";
 
 /**
@@ -232,7 +233,7 @@ async function newestNotes(items: ItemRow[]): Promise<Map<string, string>> {
   const ids = [...new Set(items.filter((i) => i.fulfilmentOrigin === ORIGIN.desk).flatMap((i) => i.order.sourceInquiryId ?? []))];
   if (!ids.length) return new Map();
   const rows = await prisma.inquiryEvent.findMany({
-    where: { inquiryId: { in: ids }, kind: "note", actorType: { in: ["agent", "admin"] }, note: { not: null } },
+    where: { inquiryId: { in: ids }, kind: "note", actorType: { in: ["agent", "admin"] }, note: { not: null }, inquiry: { is: NOT_ERASED } },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     distinct: ["inquiryId"],
     select: { inquiryId: true, note: true },

@@ -503,9 +503,9 @@ export async function eraseSubjectRows(tx: Tx, plan: ErasurePlan): Promise<Erasu
   // an open one stays open: only a person closes it. A deferred order keeps the text, a manager still has to answer it.
   const changeRequests = await tx.bookingChangeRequest.updateMany({
     where: { OR: [{ orderId: { in: erasedOrderIds } }, { inquiryId: { in: records.inquiryIds }, orderId: { notIn: [...deferred] } }] },
-    data: { details: marker, outcomeNote: null, evidenceRef: null },
+    data: { details: marker, outcomeNote: null, evidenceRef: null, newOrderReference: null },
   });
-  if (changeRequests.count) note("booking_change_requests", "details", "outcomeNote", "evidenceRef");
+  if (changeRequests.count) note("booking_change_requests", "details", "outcomeNote", "evidenceRef", "newOrderReference");
   // Click identifiers are never needed to fulfil or refund: cleared on every order of the subject. Source, medium and campaign stay (aggregate reporting).
   const attribution = records.orderIds.length
     ? await tx.orderAttribution.updateMany({ where: { orderId: { in: records.orderIds } }, data: { fbclid: null, fbc: null, fbp: null, gclid: null } })

@@ -67,7 +67,8 @@ const dateOr = (v: string) => (/^20\d{2}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(
 function queryOf(params: RawParams): BookingQuery {
   const page = Number(one(params, "page"));
   return {
-    q: one(params, "q").trim().slice(0, SEARCH_MAX),
+    // Control characters have no place in a search, and the database refuses a NUL.
+    q: one(params, "q").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, SEARCH_MAX),
     day: pick(one(params, "day"), ["today", "tomorrow", "any", ""] as const, "") || null,
     from: dateOr(one(params, "from")),
     to: dateOr(one(params, "to")),

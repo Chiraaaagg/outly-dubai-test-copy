@@ -32,23 +32,25 @@ export function ChangePanel({ slot, serverNow }: { slot: ChangeSlot; serverNow: 
   const open = slot.open && slot.open.id !== answered?.id ? slot.open : null;
   if (!open && !answered?.closed) return null;
   return (
-    <Panel title="Change request" sub={slot.what}>
-      {open ? (
-        <div className="space-y-4">
-          <RequestDetails request={open} cancelledSince={slot.cancelledSince} serverNow={serverNow} />
-          {slot.canAnswer ? <AnswerForm key={open.id} request={open} onBookingPage onClosed={setAnswered} /> : <p className="text-sm text-ink-700">A manager or operations closes this.</p>}
-        </div>
-      ) : answered?.closed ? (
-        <div ref={box} tabIndex={-1} className="rounded-[var(--radius-control)] outline-none">
-          <Alert tone="success" title={`Request closed: ${CHANGE_OUTCOMES[answered.closed.outcome]}`}>
-            {answered.closed.reason || answered.closed.newReference ? <p className="break-words whitespace-pre-line">{answered.closed.reason ?? `New booking: ${answered.closed.newReference}`}</p> : null}
-            <p>
-              Closed by you at {whenAt(answered.closed.at)}.{answered.mine ? "" : ` ${answered.askedBy} sees the answer on the booking.`}
-            </p>
-          </Alert>
-        </div>
-      ) : null}
-    </Panel>
+    <div id={`change-${slot.orderItemId}`} className="scroll-mt-20">
+      <Panel title="Change request" sub={slot.what}>
+        {open ? (
+          <div className="space-y-4">
+            <RequestDetails request={open} cancelledSince={slot.cancelledSince} serverNow={serverNow} />
+            {slot.canAnswer ? <AnswerForm key={open.id} request={open} onBookingPage onClosed={setAnswered} /> : <p className="text-sm text-ink-700">A manager or operations closes this.</p>}
+          </div>
+        ) : answered?.closed ? (
+          <div ref={box} tabIndex={-1} className="rounded-[var(--radius-control)] outline-none">
+            <Alert tone="success" title={`Request closed: ${CHANGE_OUTCOMES[answered.closed.outcome]}`}>
+              {answered.closed.reason || answered.closed.newReference ? <p className="break-words whitespace-pre-line">{answered.closed.reason ?? `New booking: ${answered.closed.newReference}`}</p> : null}
+              <p>
+                Closed by you at {whenAt(answered.closed.at)}.{answered.mine ? "" : ` ${answered.askedBy} sees the answer on the booking.`}
+              </p>
+            </Alert>
+          </div>
+        ) : null}
+      </Panel>
+    </div>
   );
 }
 

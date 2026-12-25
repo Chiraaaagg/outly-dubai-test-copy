@@ -15,6 +15,8 @@ import { BOOKINGS_PATH, SEARCH_MIN, STATE_WORDS, bookingsHref, type BookingQuery
  */
 export function BookingFilterForm({ q, span, tooShort, sellers, csv }: { q: BookingQuery; span: BookingSpan; tooShort: boolean; sellers: { id: string; name: string }[] | null; csv: ReactNode }) {
   const set = [q.from, q.to, q.state !== "all", sellers && q.source !== "all", sellers && q.by !== "all", q.noPickup].filter(Boolean).length;
+  // From an old link: the list is filtered, so the field must not say "All".
+  const unknownSeller = q.by !== "all" && !sellers?.some((s) => s.id === q.by);
   const more = useMoreFilters(set, "f-more-from f-more-to f-more-fields f-more-pickup f-more-rest");
   const preset = (day: NonNullable<BookingQuery["day"]>, label: string) => ({ href: bookingsHref({ ...q, day, from: "", to: "", page: 1 }), label, on: span.preset === day });
   // `key`: a field follows the address when a link changes it.
@@ -82,7 +84,7 @@ export function BookingFilterForm({ q, span, tooShort, sellers, csv }: { q: Book
         <div id="f-more-fields" className={`grid gap-4 sm:grid-cols-2 lg:grid-cols-3 ${more.folded}`}>
           {select("state", "State", q.state, (Object.keys(STATE_WORDS) as BookingStateFilter[]).map((k) => [k, STATE_WORDS[k]]))}
           {sellers ? select("source", "Source", q.source, [["all", "All"], ...Object.entries(BOOKING_SOURCES)]) : null}
-          {sellers ? select("by", "Sold by", q.by, [["all", "All"], ...sellers.map((s): [string, string] => [s.id, s.name])]) : null}
+          {sellers ? select("by", "Sold by", q.by, [["all", "All"], ...sellers.map((s): [string, string] => [s.id, s.name]), ...(unknownSeller ? [[q.by, "Unknown"] as [string, string]] : [])]) : null}
         </div>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
           <span id="f-more-pickup" className={`${more.folded} flex min-h-11 items-center max-sm:w-full [&_label]:flex [&_label]:min-h-11 [&_label]:items-center [&_label]:text-sm [&>span]:items-center`}>

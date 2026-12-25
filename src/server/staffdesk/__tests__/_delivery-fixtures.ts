@@ -101,6 +101,11 @@ export async function markChecked(prisma: Prisma, fileId: string, email: string)
 export async function cleanupDeskSales(prisma: Prisma, fx: CustomerFixtures | undefined, sales: DeskSale[]): Promise<void> {
   const files = sales.map((s) => s.fileId);
   await prisma.generatedDocument.deleteMany({ where: { orderId: { in: sales.map((s) => s.id) } } });
+  // Append-only: triggers off for this transaction (as in group-c-documents.db.test.ts).
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe("SET LOCAL session_replication_role = replica");
+    await tx.supplierBookingEvent.deleteMany({ where: { supplierBookingId: { in: sales.flatMap((s) => s.bookingId ?? []) } } });
+  });
   await cleanupCustomerRows(prisma, fx);
   await prisma.notification.deleteMany({ where: { inquiryId: { in: files } } });
   await prisma.deskFileHandler.deleteMany({ where: { inquiryId: { in: files } } });

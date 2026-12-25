@@ -1,9 +1,9 @@
 import Link from "next/link";
-import { DataTable, Pagination, StatusPill, type DataColumn } from "@/app/admin/_components/ui";
+import { DataTable, Pagination, type DataColumn } from "@/app/admin/_components/ui";
 import type { ChangeQueueRow, ChangeRequestService } from "@/server/staffdesk/after-sale-contracts";
 import { fmtDayTime, fmtKey } from "../desk/format";
 import { truncate } from "../inquiry/format";
-import { SlaCountdown } from "../inquiry/sla-countdown";
+import { AnswerLeft } from "./answer-left";
 import { wantedText } from "./change-text";
 
 /** The tab "Change requests" of the Bookings page (doc 34 section 3.3): a table, and cards on phones. */
@@ -80,7 +80,7 @@ function AnswerBy({ row: { request: r }, serverNow }: { row: ChangeQueueRow; ser
   return (
     <span className="flex flex-col items-start gap-1">
       <span className="whitespace-nowrap font-semibold tnum">{fmtDayTime(r.answerBy)}</span>
-      {Date.parse(r.answerBy) < serverNow ? <StatusPill tone="danger">Late</StatusPill> : <SlaCountdown status="new" slaDueAt={r.answerBy} createdAt={r.askedAt} serverNow={serverNow} />}
+      <AnswerLeft answerBy={r.answerBy} serverNow={serverNow} />
     </span>
   );
 }

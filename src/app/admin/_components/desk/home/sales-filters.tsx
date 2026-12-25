@@ -11,8 +11,9 @@ export function SalesFilters({ q, problem, sellers, today }: { q: SalesQuery; pr
   const presets = salesPresets(today);
   const agents = q.tab === "agents";
   // Dates that a preset stands for are shown by the preset, so they do not count.
-  const preset = presets.some((p) => q.from === p.from && q.to === p.to);
-  const set = [!preset && q.from, !preset && q.to, q.by !== "all"].filter(Boolean).length;
+  // On a Monday "Today" is "This week" as well: one of them is marked.
+  const current = presets.find((p) => q.from === p.from && q.to === p.to);
+  const set = [!current && q.from, !current && q.to, q.by !== "all"].filter(Boolean).length;
   const more = useMoreFilters(set, `s-more-from s-more-to${agents ? "" : " s-more-by"} s-more-clear`);
   const date = (name: "from" | "to", label: string) => (
     <div id={`s-more-${name}`} className={more.folded}>
@@ -29,7 +30,7 @@ export function SalesFilters({ q, problem, sellers, today }: { q: SalesQuery; pr
           <p className="text-sm font-semibold text-ink-800" aria-hidden="true">
             Paid
           </p>
-          <PresetLinks label="Paid" items={presets.map((p) => ({ label: p.label, href: salesHref({ ...q, from: p.from, to: p.to, page: 1 }), on: q.from === p.from && q.to === p.to }))} />
+          <PresetLinks label="Paid" items={presets.map((p) => ({ label: p.label, href: salesHref({ ...q, from: p.from, to: p.to, page: 1 }), on: p === current }))} />
         </div>
         {more.button}
         {date("from", "From")}

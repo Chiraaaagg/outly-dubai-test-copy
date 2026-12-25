@@ -13,7 +13,7 @@ import { CONSOLE_TZ_LABEL, fmtDateTime, fmtMinutes, relative } from "./format";
  * SLA the server will enforce.
  */
 
-function useClock(serverNow: number, intervalMs: number) {
+export function useClock(serverNow: number, intervalMs: number) {
   const [now, setNow] = useState(serverNow);
   useEffect(() => {
     const offset = serverNow - Date.now();

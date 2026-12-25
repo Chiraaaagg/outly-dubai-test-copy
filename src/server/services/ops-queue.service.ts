@@ -1002,6 +1002,7 @@ async function loadPageStamp(reference: string, now: Date): Promise<string> {
     UNION ALL SELECT concat_ws(' ', r.id, r.updated_at) FROM refunds r JOIN order_items i ON i.id = r.order_item_id WHERE i.order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, updated_at) FROM customer_remedies WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, updated_at) FROM cancellation_requests WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, status) FROM booking_change_requests WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, updated_at) FROM supplier_documents WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, status, attempt, attention_required_at) FROM notifications WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT id::text FROM privileged_approvals
