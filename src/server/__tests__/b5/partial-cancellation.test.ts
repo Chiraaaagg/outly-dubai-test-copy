@@ -547,8 +547,12 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
           expect(await service().advance((await row(id)) as never)).toBe("refused");
           expect(await row(id)).toMatchObject({ status: "refused", reasonCode: "cancel_refused", closedAt: expect.any(Date) });
           expect(await question(o)).toMatchObject(ASKED);
-          // Another run changes nothing.
-          await service().advanceOpen(EVERY);
+          // The staff page still says that TravelDesk refused it, once the booking is known to have been confirmed.
+          const { uuidv7 } = await import("@/server/lib/ids");
+          await prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: o.bookingId!, kind: "state_change", fromState: "awaiting_payment", toState: "confirmed" } });
+          expect(await offer(o)).toMatchObject({ allowed: false, canAskManager: false, message: expect.stringMatching(/^TravelDesk refused to cancel it\..*a manager now decides about the refund\.$/) });
+          // Two runs at once, and another one, change nothing.
+          await Promise.all([service().advanceOpen(EVERY), service().advanceOpen(EVERY)]);
           expect(await question(o)).toHaveLength(1);
           expect(await refunds(o)).toEqual([]);
         });

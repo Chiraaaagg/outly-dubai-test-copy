@@ -641,6 +641,8 @@ export function cancellationReason(c: { status: string; reasonCode: string | nul
   // Refused, so the code above took the place of why. The provider may show money that already went back.
   if (percent && c.status === "refund_failed") return `The ${percent}% refund was not made here. Check the payment provider first. A cancellation with a full refund was sent before it, so also check if the client is owed the other ${100 - percent}%`;
   if (percent) return `Refund of ${percent}% only. A cancellation with a full refund was sent first. Check if the client is owed the other ${100 - percent}%`;
+  // Found cancelled after the question was asked: what the client gets back is still for a manager to say.
+  if (c.reasonCode === ASKED_IN_TIME_REASON && bookingState === "cancelled") return "The client asked in time for a full refund, and TravelDesk now shows the booking cancelled. Decide what the client gets back, then tell the client";
   const waiting = ["requested", "cancelling", "cancel_unverified"].includes(c.status) && bookingState !== "cancelled";
   if (!waiting && WAITING_REASONS.includes(c.reasonCode)) return null;
   return CANCELLATION_REASON_LABEL[c.reasonCode] ?? c.reasonCode;
@@ -818,19 +820,23 @@ type StaffCancellationOffer =
 
 /** Instead of "Send to a manager": TravelDesk has answered, and whoever reads this is the manager. */
 const CANCEL_REFUSED_TEXT = "TravelDesk refused to cancel it. The booking and its ticket stand.";
+/** The same, while a manager is asked about a client who asked in time (`askAboutRefund`). */
+const CANCEL_REFUSED_IN_TIME_TEXT = `${CANCEL_REFUSED_TEXT} The client asked in time, so a manager now decides about the refund.`;
 
 /**
  * The cancel offer of each Desk item that has no open request, for staff who
  * hold both permissions the cancel needs. The client's own open request about
  * the booking does not hide it: the staff cancel handles that request, with
- * the step it fixed (`clientAskedAt`). Items sold any other way get none:
+ * the step it fixed (`clientAskedAt`). Nor does the question to a manager
+ * (`questionItemIds`) hide that TravelDesk refused. Items sold any other way get none:
  * staff cannot cancel those here. `staffRequest` decides again on the press.
  */
-async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds: ReadonlySet<string>, refusedIds: ReadonlySet<string>, now: Date): Promise<Map<string, StaffCancellationOffer>> {
+async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds: ReadonlySet<string>, refusedIds: ReadonlySet<string>, questionItemIds: ReadonlySet<string>, now: Date): Promise<Map<string, StaffCancellationOffer>> {
   const out = new Map<string, StaffCancellationOffer>();
   if (!hasPermission(actor, "orders.cancel") || !hasPermission(actor, "refunds.initiate")) return out;
   for (const [itemId, facts] of await loadCancellationFacts(orderId)) {
     const open = openItemIds.has(itemId);
+    if (questionItemIds.has(itemId) && facts.booking && refusedIds.has(facts.booking.id)) out.set(itemId, { allowed: false, message: CANCEL_REFUSED_IN_TIME_TEXT, canAskManager: false });
     if (!isDeskItem(facts) || (open && !facts.clientAskedAt)) continue;
     const offer = evaluateCancellation(facts, now, "staff");
     // Not confirmed (or cancelled already): there is nothing to offer. Nor to ask a manager, when the client asked already.
@@ -948,7 +954,8 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   const manual = await manualCancellations(order.id, requests, bookings, now);
   const openItemIds = new Set(cancellations.filter((c) => c.closedAt === null).map((c) => c.orderItemId));
   const refusedIds = new Set(standing.filter((b) => b.state === "cancel_refused").map((b) => b.id));
-  const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, refusedIds, now) : new Map<string, StaffCancellationOffer>();
+  const questionItemIds = new Set(requests.filter((c) => c.closedAt === null && c.reasonCode === ASKED_IN_TIME_REASON).map((c) => c.orderItemId));
+  const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, refusedIds, questionItemIds, now) : new Map<string, StaffCancellationOffer>();
 
   const { leadPhone, sourceInquiryId, ...orderRest } = order as typeof order & { leadName?: string; leadEmail?: string | null };
   const contact = v.pii ? { name: (order as { leadName?: string }).leadName ?? null, phone: leadPhone, email: (order as { leadEmail?: string | null }).leadEmail ?? null, masked: false } : maskedContact(leadPhone);
