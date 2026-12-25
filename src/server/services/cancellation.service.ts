@@ -1579,8 +1579,11 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * (`askedInTime`). Staff are told `CANCEL_DEADLINE_MARGIN_MS` before that
    * time ends, and once more when it has ended, also when the first flag was
    * never cleared. Each is raised once: a staff clear keeps the reason code
-   * (R-B5-17). Only where staff can still cancel for the full refund. It
-   * cancels nothing and tells the client nothing.
+   * (R-B5-17). Also raised when the system itself can no longer cancel
+   * (`tickets_issued`, `payment_not_refundable`): then a manager must act by
+   * hand, and time matters more. It cancels nothing and tells the client
+   * nothing: `updated_at` stays, because the client's page shows it and the
+   * refunds queue sorts by it.
    *
    * The latest deadlines come first, so old requests nobody can act on never
    * keep a new one waiting.
@@ -1594,6 +1597,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       FROM "cancellation_requests" cr JOIN "order_items" i ON i."id" = cr."order_item_id" AND i."fulfilment_origin" = 'staff_desk'
       WHERE cr."kind" = 'exception' AND cr."status" = 'exception_open' AND cr."requested_via" IN ('customer', 'guest')
         AND cr."eligibility"->>'freeCancellationUntilUtc' <= ${new Date(now.getTime() + CANCEL_DEADLINE_MARGIN_MS).toISOString()}
+        AND to_char(cr."created_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') < cr."eligibility"->>'freeCancellationUntilUtc'
         AND cr."eligibility"->>'serviceStartUtc' > ${at}
         AND cr."reason_code" IS DISTINCT FROM ${CLIENT_ASK_DEADLINE_PASSED_REASON}
         AND (cr."reason_code" IS DISTINCT FROM ${CLIENT_ASK_NEAR_DEADLINE_REASON} OR cr."eligibility"->>'freeCancellationUntilUtc' <= ${at})
@@ -1608,13 +1612,15 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         // The request may be about an earlier booking of the item; then the staff cancel is not for it.
         if (!facts?.clientAskedAt) continue;
         const offer = evaluateCancellation(facts, now, "staff");
-        const reason = offer.kind === "eligible" ? CLIENT_ASK_NEAR_DEADLINE_REASON : offer.kind === "partial" && offer.percent === 100 ? CLIENT_ASK_DEADLINE_PASSED_REASON : null;
-        if (!reason) continue;
-        const raised = await prisma.cancellationRequest.updateMany({
-          where: { id: r.id, status: "exception_open", OR: [{ reasonCode: null }, { reasonCode: { notIn: [reason, CLIENT_ASK_DEADLINE_PASSED_REASON] } }] },
-          data: { attentionRequiredAt: now, reasonCode: reason },
-        });
-        if (raised.count) emitEvent("cancellation.stuck", { requestId: r.id, reason }, "warn");
+        const byHand = offer.kind === "not_eligible" && ["tickets_issued", "payment_not_refundable"].includes(offer.reason) && facts.booking?.bookingKind !== "ticket_only";
+        if (offer.kind !== "eligible" && !(offer.kind === "partial" && offer.percent === 100) && !byHand) continue;
+        const reason = now.getTime() < Date.parse(facts.policy?.freeCancellationUntilUtc ?? "") ? CLIENT_ASK_NEAR_DEADLINE_REASON : CLIENT_ASK_DEADLINE_PASSED_REASON;
+        // Raw, because Prisma would move `updated_at`.
+        const raised = await prisma.$executeRaw`
+          UPDATE "cancellation_requests" SET "attention_required_at" = ${now}, "reason_code" = ${reason}
+          WHERE "id" = ${r.id}::uuid AND "status" = 'exception_open'
+            AND ("reason_code" IS NULL OR "reason_code" NOT IN (${reason}, ${CLIENT_ASK_DEADLINE_PASSED_REASON}))`;
+        if (raised) emitEvent("cancellation.stuck", { requestId: r.id, reason }, "warn");
       } catch (error) {
         emitEvent("cancellation.advance_failed", { requestId: r.id, reason: errorCode(error) }, "error");
       }

@@ -599,11 +599,16 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
           it("not earlier than 2 hours before, then once, and once more after it, although nobody cleared the first", async () => {
             const { o, exception } = await askedFree("warn");
             const before = await flags(exception);
+            const asked = (await row(exception)).updatedAt;
+            const stamp = () => queue.pageStamp(as("ops"), o.reference);
+            const page = await stamp();
             await run(-2.1);
             expect(await flags(exception)).toEqual({ ...before, flaggedAt: null });
             await run(-2);
             const near = { flaggedAt: "2030-01-11T04:00:00.000Z", reasonCode: NEAR, status: "exception_open" };
             expect(await flags(exception)).toEqual(near);
+            const flagged = await stamp();
+            expect(flagged).not.toBe(page);
             const listed = (await queue.orderDetail(as("ops"), o.reference))!.cancellations.find((c) => c.id === exception)!;
             expect(listed.reason).toMatch(/^The client asked to cancel\. Cancel it before free cancellation ends/);
             await run(-0.1);
@@ -611,8 +616,11 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
             await run(0);
             const passed = { flaggedAt: FREE_UNTIL, reasonCode: PASSED, status: "exception_open" };
             expect(await flags(exception)).toEqual(passed);
+            expect(await stamp()).not.toBe(flagged);
             await run(5);
             expect(await flags(exception)).toEqual(passed);
+            // The client's "Last update" and the age in the refunds queue stay as they were.
+            expect((await row(exception)).updatedAt).toEqual(asked);
             // It is a flag and nothing more: no cancel, no refund, and the staff cancel works and takes the flag away.
             expect(await jobs(o)).toBe(0);
             expect(await refunds(o)).toEqual([]);
@@ -633,12 +641,31 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
             expect(await flags(exception)).toMatchObject({ flaggedAt: null, reasonCode: PASSED });
           });
 
+          it("also when the system can no longer cancel it, because a manager must act by hand", async () => {
+            const { uuidv7 } = await import("@/server/lib/ids");
+            const { o, exception } = await askedFree("warn-tickets");
+            const id = uuidv7();
+            const hex = id.replaceAll("-", "");
+            await prisma.supplierDocument.create({
+              data: { id, supplierBookingId: o.bookingId!, orderId: o.id, orderItemId: o.itemId, kind: "tickets_pdf", version: 1, status: "valid", source: "pdf_download", storageKey: `test/${hex}`, contentType: "application/pdf", byteSize: 10, sha256: hex + hex, customerVisible: true },
+            });
+            await run(-1);
+            expect(await flags(exception)).toMatchObject({ reasonCode: NEAR, flaggedAt: "2030-01-11T05:00:00.000Z" });
+            await cleared(exception);
+            await run(1);
+            expect(await flags(exception)).toMatchObject({ reasonCode: PASSED, flaggedAt: "2030-01-11T07:00:00.000Z" });
+            expect(await staffAsk(o, 100)).toMatchObject({ ok: false });
+          });
+
           it("two runs at once raise it once, and nobody else's request gets one", async () => {
             const { exception } = await askedFree("warn-twice");
             // Asked after the free time, sold on the website, sent by staff, about an older booking, not to be cancelled, already started.
             const none: string[] = [];
             const lateAsk = await desk("warn-late-ask");
             none.push(await asksOurTeam(lateAsk));
+            const after = await askedFree("warn-asked-after");
+            await prisma.cancellationRequest.update({ where: { id: after.exception }, data: { createdAt: new Date(FREE_UNTIL) } });
+            none.push(after.exception);
             const website = await stepped("warn-website", { freeCancellationUntilUtc: FREE_UNTIL });
             const staff = await desk("warn-staff", { freeCancellationUntilUtc: FREE_UNTIL });
             const { uuidv7 } = await import("@/server/lib/ids");
@@ -654,8 +681,10 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
             await prisma.supplierBooking.update({ where: { id: refusedBooking.o.bookingId! }, data: { state: "cancel_refused", closedAt: new Date() } });
             none.push(older.exception, refusedBooking.exception);
 
-            const at = await Promise.all([run(-1), run(-1)]);
-            expect(at).toHaveLength(2);
+            const warn = vi.spyOn((await import("@/server/lib/logger")).log, "warn");
+            await Promise.all([run(-1), run(-1)]);
+            expect(warn.mock.calls.filter(([name, fields]) => name === "cancellation.stuck" && (fields as { requestId?: string }).requestId === exception)).toHaveLength(1);
+            warn.mockRestore();
             await run(1);
             expect(await flags(exception)).toMatchObject({ reasonCode: PASSED });
             for (const id of none) expect((await flags(id)).flaggedAt).toBeNull();

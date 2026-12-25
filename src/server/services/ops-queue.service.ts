@@ -612,8 +612,8 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   [MANUAL_REFUSED_REASON]: "TravelDesk refused to cancel",
   [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Check with TravelDesk to start the refund",
   [ASKED_IN_TIME_REASON]: "The client asked in time for a full refund, but the booking was not cancelled. Decide what the client gets back, then tell the client",
-  [CLIENT_ASK_NEAR_DEADLINE_REASON]: "The client asked to cancel. Cancel it before free cancellation ends, or OUTLYY may have to pay the difference",
-  [CLIENT_ASK_DEADLINE_PASSED_REASON]: "The client asked in time, and free cancellation is over now. Cancel it now: the client still gets the full refund, and OUTLYY may have to pay the difference",
+  [CLIENT_ASK_NEAR_DEADLINE_REASON]: "The client asked to cancel. Cancel it before free cancellation ends, or OUTLYY may have to pay the difference. If you cannot cancel it here, a manager must ask TravelDesk by hand",
+  [CLIENT_ASK_DEADLINE_PASSED_REASON]: "The client asked in time, and free cancellation is over now. Cancel it now for the full refund: OUTLYY may have to pay the difference. If you cannot cancel it here, a manager decides what the client gets back",
   [REPLACED_REASON]: "Replaced: TravelDesk made the full cancellation, so the request for the full refund goes on instead",
   [SHORT_REFUND_REASON]: "Refund is lower than the full one. A cancellation with a full refund was sent first. Check if the client is owed the rest",
   [CANCELLED_AFTER_REFUSAL_REASON]: "TravelDesk now shows this booking cancelled. Check what the client is owed, then tell the client",
@@ -645,6 +645,9 @@ export function cancellationReason(c: { status: string; reasonCode: string | nul
   if (percent) return `Refund of ${percent}% only. A cancellation with a full refund was sent first. Check if the client is owed the other ${100 - percent}%`;
   // Found cancelled after the question was asked: what the client gets back is still for a manager to say.
   if (c.reasonCode === ASKED_IN_TIME_REASON && bookingState === "cancelled") return "The client asked in time for a full refund, and TravelDesk now shows the booking cancelled. Decide what the client gets back, then tell the client";
+  // The booking changed after the flag, so there may be nothing left to cancel.
+  if ([CLIENT_ASK_NEAR_DEADLINE_REASON, CLIENT_ASK_DEADLINE_PASSED_REASON].includes(c.reasonCode) && bookingState !== "confirmed")
+    return "The client asked in time to cancel, and the booking has changed since. Decide what the client gets back, then tell the client";
   const waiting = ["requested", "cancelling", "cancel_unverified"].includes(c.status) && bookingState !== "cancelled";
   if (!waiting && WAITING_REASONS.includes(c.reasonCode)) return null;
   return CANCELLATION_REASON_LABEL[c.reasonCode] ?? c.reasonCode;
@@ -1013,7 +1016,7 @@ async function loadPageStamp(reference: string, now: Date): Promise<string> {
     UNION ALL SELECT concat_ws(' ', id, status, captured_minor, refunded_minor) FROM payments WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', r.id, r.updated_at) FROM refunds r JOIN order_items i ON i.id = r.order_item_id WHERE i.order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, updated_at) FROM customer_remedies WHERE order_id = (SELECT id FROM o)
-    UNION ALL SELECT concat_ws(' ', id, updated_at) FROM cancellation_requests WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, updated_at, attention_required_at) FROM cancellation_requests WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, status) FROM booking_change_requests WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, updated_at) FROM supplier_documents WHERE order_id = (SELECT id FROM o)
     UNION ALL SELECT concat_ws(' ', id, status, attempt, attention_required_at) FROM notifications WHERE order_id = (SELECT id FROM o)
