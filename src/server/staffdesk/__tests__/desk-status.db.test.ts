@@ -121,6 +121,8 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
       await setSaga(s, "refunded");
       const after = await desk.view(boss(), s.fileId);
       expect(after.status.phase).toBe("not_booked_refunded");
+      // It was sold on this file, and the server refuses every change to it: no button may offer one.
+      expect(after.can).toMatchObject({ edit: false, moveToManual: false });
       expect(after.change).toMatchObject({ open: { id: asked.id }, canAnswer: true, cancelledSince: true, answerHref: null });
       expect(await inList()).toBe("Change asked");
 

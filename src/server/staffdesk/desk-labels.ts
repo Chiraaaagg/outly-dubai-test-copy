@@ -64,6 +64,8 @@ export interface DeskOrderFacts {
   /** The provider says the full amount is charged. A card approval alone is false. */
   captured: boolean;
   refundStarted: boolean;
+  /** The newest refund arrived and none is on its way. A cancellation leaves the order's own status as it was sold. */
+  refundDone: boolean;
   /** Why the money went back (`customer_remedies.reason`). */
   remedy: string | null;
   items: DeskItemFacts[];
@@ -260,7 +262,7 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
   if (saga === "fulfilled") {
     if (o.items.some((i) => i.booking === "cancelling")) return stage("not_booked_refunding", "cancelling");
     if (o.items.length > 0 && failed.length === o.items.length) {
-      if (o.status === "refunded") return stage("not_booked_refunded", "cancelled");
+      if (o.status === "refunded" || o.refundDone) return stage("not_booked_refunded", "cancelled");
       return o.refundStarted ? stage("not_booked_refunding", "cancelled") : stage("attention", "cancelled_no_refund");
     }
     return stage("attention");

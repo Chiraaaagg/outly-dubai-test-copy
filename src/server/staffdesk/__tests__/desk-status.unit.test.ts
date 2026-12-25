@@ -94,3 +94,22 @@ describe("the time of the confirmation", () => {
     expect(facts("confirmed", null).items[0].confirmedAt).toBe(ago(40).toISOString());
   });
 });
+
+describe("the refund of a cancelled booking", () => {
+  const done = (...refunds: string[]) =>
+    orderFactsOf({
+      id: "o1",
+      status: "confirmed",
+      placedAt: new Date(0),
+      quote: null,
+      paymentSaga: { state: "fulfilled", payment: { quoteId: "q1", amountMinor: 100n, capturedMinor: 100n, refundedMinor: 50n, authorizedAt: null, capturedAt: null, refunds: refunds.map((status) => ({ status, amountMinor: 50n })) } },
+      items: [],
+      staffAuthorisations: [],
+      remedies: [],
+    } as unknown as Parameters<typeof orderFactsOf>[0]).refundDone;
+
+  it("has arrived when the newest one succeeded and none is on its way", () => {
+    expect([done("succeeded"), done("failed", "succeeded")]).toEqual([true, true]);
+    expect([done(), done("requested"), done("accepted"), done("unknown"), done("failed"), done("succeeded", "failed"), done("unknown", "succeeded")]).toEqual(Array(7).fill(false));
+  });
+});

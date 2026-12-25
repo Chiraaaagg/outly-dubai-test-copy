@@ -41,6 +41,7 @@ const order = (over: Partial<DeskOrderFacts> = {}): DeskOrderFacts => ({
   sagaFlagged: false,
   captured: false,
   refundStarted: false,
+  refundDone: false,
   remedy: null,
   items: [item()],
   changedAt: at(-5),
@@ -232,6 +233,8 @@ describe("not booked", () => {
     expect(f({})).toBe("Cancelled, no refund yet");
     expect(f({ refundStarted: true })).toBe("Cancelled, refund started");
     expect(f({ refundStarted: true, status: "refunded" })).toBe("Cancelled, refunded");
+    // The order keeps the status it was sold with; the refund itself says that it arrived.
+    expect(f({ refundStarted: true, refundDone: true })).toBe("Cancelled, refunded");
     expect(f({ items: [item({ booking: "cancelling" })] })).toBe("Cancelling with TravelDesk");
   });
 });

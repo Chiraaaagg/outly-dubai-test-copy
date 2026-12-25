@@ -137,7 +137,7 @@ export const DESK_ORDER_SELECT = {
       deadlineAt: true,
       attentionRequiredAt: true,
       payment: {
-        select: { quoteId: true, amountMinor: true, capturedMinor: true, refundedMinor: true, authorizedAt: true, capturedAt: true, paymentLinkUrl: true, refunds: { select: { status: true, amountMinor: true } } },
+        select: { quoteId: true, amountMinor: true, capturedMinor: true, refundedMinor: true, authorizedAt: true, capturedAt: true, paymentLinkUrl: true, refunds: { orderBy: { createdAt: "asc" }, select: { status: true, amountMinor: true } } },
       },
     },
   },
@@ -203,6 +203,8 @@ function cancelOf(i: DeskOrderRow["items"][number]): DeskCancelFacts | null {
   return { kind: "waiting", manual: lock !== null, late: lock === null && r.attentionRequiredAt !== null, percent: lock?.percent ?? null, refundMinor: refund ? Number(refund) : null, at };
 }
 
+const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "unknown"]);
+
 export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
   const saga = o.paymentSaga;
   const payment = saga?.payment ?? null;
@@ -227,6 +229,7 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
     sagaFlagged: Boolean(saga?.attentionRequiredAt),
     captured: payment !== null && payment.capturedMinor > 0n && payment.capturedMinor >= payment.amountMinor,
     refundStarted: payment !== null && (payment.refundedMinor > 0n || payment.refunds.some((r) => r.status !== "failed")),
+    refundDone: payment !== null && payment.refunds.at(-1)?.status === "succeeded" && !payment.refunds.some((r) => REFUND_MOVING.has(r.status)),
     remedy: o.remedies[0]?.reason ?? null,
     items,
     changedAt: (changed ?? o.placedAt).toISOString(),
@@ -412,7 +415,7 @@ function readStatus(actor: DeskActor, l: LoadedFile, limits: DeskLimits | null, 
       l.facts.requestedAt,
       l.facts.approval,
       l.facts.link,
-      o && [o.id, o.status, o.saga, o.captured, o.refundStarted, o.pageReady, o.cancelRequested, o.items],
+      o && [o.id, o.status, o.saga, o.captured, o.refundStarted, o.refundDone, o.pageReady, o.cancelRequested, o.items],
       l.facts.ticket,
       ctx.links,
       ctx.stop,
@@ -682,7 +685,9 @@ function abilities(actor: DeskActor, l: LoadedFile, r: Read, holderId: string, n
   const sells = r.ctx.stop === null;
   const liveLink = linkOpen(l.facts.link, now.getTime());
   const unsettled = isUnsettled(l.facts.order);
-  const edit = !liveLink && !unsettled && EDITABLE.has(phase);
+  // A cancelled booking was sold on this file: the next one gets its own, as every change here is refused.
+  const wasSold = l.facts.order !== null && phase === "not_booked_refunded" && paidOrderRefusal(l.facts.order.status) === "already_sold";
+  const edit = !liveLink && !unsettled && !wasSold && EDITABLE.has(phase);
   // A checked price that needs no other person: below the limit, approved, or a manager's own sale.
   const cleared = phase === "approved" || (phase === "priced" && (!r.ctx.needsApproval || manager));
   const pageOpen = unsettled && l.facts.order?.saga === "session_created" && !l.facts.order.cancelRequested;

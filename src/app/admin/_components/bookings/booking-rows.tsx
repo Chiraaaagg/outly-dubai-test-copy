@@ -102,18 +102,18 @@ const COLUMNS: DataColumn<BookingRow>[] = [
   {
     key: "booking",
     header: "Booking",
-    className: "whitespace-nowrap",
+    className: "min-w-28",
     cell: (b) => (
       <>
         {b.href ? (
-          <Link href={b.href} className="flex min-h-6 w-fit items-center font-semibold tnum text-ink-900 underline decoration-ink-300 underline-offset-4 hover:decoration-ink-900 pointer-coarse:min-h-11">
+          <Link href={b.href} className="flex min-h-6 w-fit items-center font-semibold whitespace-nowrap tnum text-ink-900 underline decoration-ink-300 underline-offset-4 hover:decoration-ink-900 pointer-coarse:min-h-11">
             {b.reference}
           </Link>
         ) : (
-          <span className="block font-semibold tnum">{b.reference}</span>
+          <span className="block font-semibold whitespace-nowrap tnum">{b.reference}</span>
         )}
         <StatusPill>{BOOKING_SOURCES[b.source]}</StatusPill>
-        {b.soldBy ? <p className="mt-1 text-xs text-ink-600">Sold by {b.soldBy}</p> : null}
+        {b.soldBy ? <p className="mt-1 text-xs break-words text-ink-600">Sold by {b.soldBy}</p> : null}
       </>
     ),
   },
