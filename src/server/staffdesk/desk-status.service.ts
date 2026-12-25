@@ -61,6 +61,7 @@ import {
   type DeskCost,
   type DeskDraft,
   type DeskFileView,
+  type DeskLabel,
   type DeskLimits,
   type DeskLineDraft,
   type DeskListRow,
@@ -825,6 +826,12 @@ async function timedIncidents(now: Date, limit: number): Promise<OpsIncident[]> 
   return [...unsettled, ...unopened.slice(0, limit)];
 }
 
+/** A row with an open change request. When the client also asked to cancel, that has a time of its own, so both are said. */
+function changeAsked(answerBy: string, now: number, cancel: DeskLabel | null): DeskLabel {
+  const answer = Date.parse(answerBy) < now ? `Late: an answer was due by ${dubaiDayTime(answerBy)}` : `A manager answers by ${dubaiDayTime(answerBy)}`;
+  return { text: "Change asked", tone: "warning", next: cancel ? `${answer}. ${cancel.text}. ${cancel.next}` : answer, rank: 0 };
+}
+
 /* ----------------------------------------------------------------- service */
 
 export const deskStatusService: DeskStatusService = {
@@ -865,7 +872,7 @@ export const deskStatusService: DeskStatusService = {
         handedOverBy: owner.from ? name(owner.from) : null,
         activity: (line && titles.get(line.productId)) ?? "No activity yet",
         when: whenOf(line),
-        label: asked ? { text: "Change asked", tone: "warning", next: Date.parse(asked) < now.getTime() ? `Late: an answer was due by ${dubaiDayTime(asked)}` : `A manager answers by ${dubaiDayTime(asked)}`, rank: 0 } : status.label,
+        label: asked ? changeAsked(asked, now.getTime(), stage.twist === "client_asked" ? status.label : null) : status.label,
         waiting: status.waiting,
         createdAt: l.file.createdAt.toISOString(),
       };

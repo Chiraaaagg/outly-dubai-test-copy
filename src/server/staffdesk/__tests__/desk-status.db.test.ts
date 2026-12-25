@@ -137,6 +137,51 @@ describe.skipIf(!dbEnabled)("Desk status", () => {
     }
   });
 
+  it("the client asked to cancel in the free time: an open screen hears when that time ends, and a change request does not hide it", async () => {
+    const { changeRequestService } = await import("../change-request.service");
+    const HOUR = 3_600_000;
+    const asked = new Date();
+    const until = asked.getTime() + 3 * HOUR;
+    const [ready, pending] = await Promise.all([sale("free-ready"), sale("free-pending", { ticket: false })]);
+    for (const s of [ready, pending]) {
+      await prisma.cancellationRequest.create({
+        data: {
+          id: uuidv7(),
+          orderId: s.id,
+          orderItemId: s.itemId,
+          supplierBookingId: s.bookingId,
+          kind: "exception",
+          status: "exception_open",
+          requestedVia: "guest",
+          createdAt: asked,
+          eligibility: { freeCancellationUntilUtc: new Date(until).toISOString(), serviceStartUtc: new Date(until + 24 * HOUR).toISOString(), nonRefundableAfterConfirm: false },
+        },
+      });
+    }
+    const change = await changeRequestService.open(me(), { orderItemId: ready.itemId, kind: "guests", details: "One guest more, please" });
+    try {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const at = async (s: DeskSale, time: number) => {
+        vi.setSystemTime(time);
+        return desk.status(me(), s.fileId);
+      };
+      for (const [s, phase] of [[ready, "ticket_ready"], [pending, "confirmed"]] as const) {
+        const before = await at(s, until - HOUR);
+        expect(before).toMatchObject({ phase, waiting: true, label: { text: "Client asked to cancel", next: expect.stringMatching(/^Free cancellation ends /) } });
+        expect((await at(s, until - 1)).token).toBe(before.token);
+        const after = await at(s, until);
+        expect(after).toMatchObject({ phase, waiting: true, label: { next: expect.stringMatching(/^Free cancellation has ended/) } });
+        expect(after.token).not.toBe(before.token);
+      }
+      vi.setSystemTime(until - HOUR);
+      const row = (await desk.list(boss())).find((r) => r.id === ready.fileId)!;
+      expect(row.label).toMatchObject({ text: "Change asked", rank: 0, next: expect.stringMatching(/^(A manager answers|Late: an answer was due) by .+\. Client asked to cancel\. Free cancellation ends /) });
+    } finally {
+      vi.useRealTimers();
+      await prisma.bookingChangeRequest.deleteMany({ where: { id: change.id } });
+    }
+  });
+
   it("a refused cancellation: the booking stands, and nobody is sent to the booking page for it", async () => {
     const s = await sale("cancel-refused", { ticket: false, bookingState: "confirmed", orderStatus: "confirmed" });
     await setSaga(s, "fulfilled");
