@@ -96,14 +96,14 @@ describe("the time of the confirmation", () => {
 });
 
 describe("the refund of a cancelled booking", () => {
-  const facts = (refundedMinor: bigint, refunds: string[], open: string | null = null) =>
+  const facts = (refundedMinor: bigint, refunds: string[], requests: { kind: string; status: string }[] = [], flagged = false) =>
     orderFactsOf({
       id: "o1",
       status: "confirmed",
       placedAt: new Date(0),
       quote: null,
       paymentSaga: { state: "fulfilled", payment: { quoteId: "q1", amountMinor: 100n, capturedMinor: 100n, refundedMinor, authorizedAt: null, capturedAt: null, refunds: refunds.map((status) => ({ status, amountMinor: 50n })) } },
-      items: [{ cancellationRequests: open ? [{ kind: open, status: "refund_failed", requestedVia: "staff", eligibility: null, attentionRequiredAt: null, createdAt: new Date(0) }] : [], supplierBookings: [] }],
+      items: [{ cancellationRequests: requests.map((r) => ({ ...r, requestedVia: "staff", eligibility: null, attentionRequiredAt: null, createdAt: new Date(0) })), supplierBookings: [{ state: "cancelled", attentionRequiredAt: flagged ? new Date(0) : null, events: [], documents: [] }] }],
       staffAuthorisations: [],
       remedies: [],
     } as unknown as Parameters<typeof orderFactsOf>[0]).refundDone;
@@ -120,7 +120,17 @@ describe("the refund of a cancelled booking", () => {
   });
 
   it("has not arrived while the cancellation is open: some of the money is not all that is owed", () => {
-    expect([facts(50n, ["failed"], "supported"), facts(100n, [], "supported"), facts(50n, ["succeeded"], "supported")]).toEqual([false, false, false]);
-    expect(facts(50n, ["succeeded"], "exception")).toBe(true);
+    const open = { kind: "supported", status: "refund_failed" };
+    expect([facts(50n, ["failed"], [open]), facts(100n, [], [open]), facts(50n, ["succeeded"], [open])]).toEqual([false, false, false]);
+    // A question of the client says nothing about the money.
+    expect(facts(50n, ["succeeded"], [{ kind: "exception", status: "exception_open" }])).toBe(true);
+  });
+
+  it("has arrived once the cancellation closed as refunded, whoever sent the money", () => {
+    const closed = { kind: "supported", status: "refunded" };
+    // Half was owed and sent at the provider; closed on evidence, as the payment cannot be read here; asked about since.
+    expect([facts(50n, [], [closed]), facts(0n, ["failed"], [closed]), facts(50n, [], [{ kind: "exception", status: "exception_open" }, closed])]).toEqual([true, true, true]);
+    // The booking still waits for a person, who decides about the rest.
+    expect(facts(50n, ["succeeded"], [closed], true)).toBe(false);
   });
 });

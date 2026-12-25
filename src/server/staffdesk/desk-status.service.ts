@@ -150,9 +150,10 @@ export const DESK_ORDER_SELECT = {
       discountAllocMinor: true,
       taxAllocMinor: true,
       cancellationRequests: {
-        where: { closedAt: null },
+        // At most one is open, and it is newer than the one that ended with the money back.
+        where: { OR: [{ closedAt: null }, { status: "refunded" }] },
         orderBy: { createdAt: "desc" },
-        take: 1,
+        take: 2,
         select: { kind: true, status: true, requestedVia: true, eligibility: true, attentionRequiredAt: true, createdAt: true },
       },
       supplierBookings: {
@@ -206,11 +207,14 @@ function cancelOf(i: DeskOrderRow["items"][number]): DeskCancelFacts | null {
 const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "unknown"]);
 
 /**
- * The newest refund arrived and none is on its way, or our team sent the money at the provider after ours failed. Only for
- * an order with no open cancellation: that stays open until the client has the whole amount owed, so some money back is
- * not enough.
+ * The client has all the money owed. A cancellation closes as `refunded` only then, whoever sent the money and even when we
+ * cannot read the payment, so it decides. A booking still flagged for a person may be owed more. Without a cancellation
+ * the refunds decide: the newest one arrived, or the money was sent at the provider after ours failed.
  */
-function refundArrived(p: { capturedMinor: bigint; refundedMinor: bigint; refunds: { status: string }[] }): boolean {
+function refundArrived(p: { capturedMinor: bigint; refundedMinor: bigint; refunds: { status: string }[] }, items: DeskOrderRow["items"]): boolean {
+  if (items.some((i) => i.supplierBookings[0]?.attentionRequiredAt)) return false;
+  const requests = items.flatMap((i) => i.cancellationRequests.filter((r) => r.kind === "supported"));
+  if (requests.length > 0) return requests.every((r) => r.status === "refunded");
   if (p.refunds.some((r) => REFUND_MOVING.has(r.status))) return false;
   const last = p.refunds.at(-1);
   if (!last) return p.capturedMinor > 0n && p.refundedMinor >= p.capturedMinor;
@@ -241,7 +245,7 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
     sagaFlagged: Boolean(saga?.attentionRequiredAt),
     captured: payment !== null && payment.capturedMinor > 0n && payment.capturedMinor >= payment.amountMinor,
     refundStarted: payment !== null && (payment.refundedMinor > 0n || payment.refunds.some((r) => r.status !== "failed")),
-    refundDone: payment !== null && !o.items.some((i) => i.cancellationRequests[0]?.kind === "supported") && refundArrived(payment),
+    refundDone: payment !== null && refundArrived(payment, o.items),
     remedy: o.remedies[0]?.reason ?? null,
     items,
     changedAt: (changed ?? o.placedAt).toISOString(),
