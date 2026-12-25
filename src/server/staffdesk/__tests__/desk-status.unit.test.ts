@@ -96,14 +96,14 @@ describe("the time of the confirmation", () => {
 });
 
 describe("the refund of a cancelled booking", () => {
-  const facts = (refundedMinor: bigint, refunds: string[], requests: { kind: string; status: string }[] = [], flagged = false) =>
+  const facts = (refundedMinor: bigint, refunds: string[], requests: { kind: string; status: string }[] = [], flag: string | null | undefined = undefined) =>
     orderFactsOf({
       id: "o1",
       status: "confirmed",
       placedAt: new Date(0),
       quote: null,
       paymentSaga: { state: "fulfilled", payment: { quoteId: "q1", amountMinor: 100n, capturedMinor: 100n, refundedMinor, authorizedAt: null, capturedAt: null, refunds: refunds.map((status) => ({ status, amountMinor: 50n })) } },
-      items: [{ cancellationRequests: requests.map((r) => ({ ...r, requestedVia: "staff", eligibility: null, attentionRequiredAt: null, createdAt: new Date(0) })), supplierBookings: [{ state: "cancelled", attentionRequiredAt: flagged ? new Date(0) : null, events: [], documents: [] }] }],
+      items: [{ cancellationRequests: requests.map((r) => ({ ...r, requestedVia: "staff", eligibility: null, attentionRequiredAt: null, createdAt: new Date(0) })), supplierBookings: [{ state: "cancelled", attentionRequiredAt: flag === undefined ? null : new Date(0), errorCode: flag ?? null, events: [], documents: [] }] }],
       staffAuthorisations: [],
       remedies: [],
     } as unknown as Parameters<typeof orderFactsOf>[0]).refundDone;
@@ -130,7 +130,9 @@ describe("the refund of a cancelled booking", () => {
     const closed = { kind: "supported", status: "refunded" };
     // Half was owed and sent at the provider; closed on evidence, as the payment cannot be read here; asked about since.
     expect([facts(50n, [], [closed]), facts(0n, ["failed"], [closed]), facts(50n, [], [{ kind: "exception", status: "exception_open" }, closed])]).toEqual([true, true, true]);
-    // The booking still waits for a person, who decides about the rest.
-    expect(facts(50n, ["succeeded"], [closed], true)).toBe(false);
+    // A person still decides about the rest.
+    for (const code of ["refund_short_of_full_cancel", "cancelled_after_refusal"]) expect(facts(50n, ["succeeded"], [closed], code), code).toBe(false);
+    // A flag left from a cancel that was unclear at first says nothing about the money.
+    expect(facts(100n, ["succeeded"], [closed], null)).toBe(true);
   });
 });

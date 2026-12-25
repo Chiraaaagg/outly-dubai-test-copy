@@ -11,7 +11,7 @@ import { env } from "../lib/env";
 import type { TemplateContext } from "../notifications/templates";
 import { PAYMENT_CANCELLED } from "../payments/staff-authorisation";
 import { bookingStands } from "../services/booking-stands";
-import { readManualLock, requestRefundMinor } from "../services/manual-cancellation";
+import { CANCELLED_AFTER_REFUSAL_REASON, readManualLock, requestRefundMinor, SHORT_REFUND_REASON } from "../services/manual-cancellation";
 import { deskEmailCodes } from "../services/contact-verification.service";
 import { notificationService } from "../services/notification.service";
 import { DESK_ALERT_AFTER_MS } from "../services/ops-alert.kinds";
@@ -162,6 +162,7 @@ export const DESK_ORDER_SELECT = {
         select: {
           state: true,
           attentionRequiredAt: true,
+          errorCode: true,
           confirmedAt: true,
           // The first move into `confirmed`, for its time.
           events: { where: { kind: "state_change", toState: "confirmed" }, orderBy: { at: "asc" }, take: 1, select: { at: true } },
@@ -208,11 +209,12 @@ const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "un
 
 /**
  * The client has all the money owed. A cancellation closes as `refunded` only then, whoever sent the money and even when we
- * cannot read the payment, so it decides. A booking still flagged for a person may be owed more. Without a cancellation
- * the refunds decide: the newest one arrived, or the money was sent at the provider after ours failed.
+ * cannot read the payment, so it decides, unless a person still has to say what more is owed. Without a cancellation the
+ * refunds decide: the newest one arrived, or the money was sent at the provider after ours failed.
  */
 function refundArrived(p: { capturedMinor: bigint; refundedMinor: bigint; refunds: { status: string }[] }, items: DeskOrderRow["items"]): boolean {
-  if (items.some((i) => i.supplierBookings[0]?.attentionRequiredAt)) return false;
+  // The flag alone is not enough: one set while the cancel was unclear stays on the cancelled booking.
+  if (items.some(({ supplierBookings: [b] }) => b?.attentionRequiredAt && (b.errorCode === SHORT_REFUND_REASON || b.errorCode === CANCELLED_AFTER_REFUSAL_REASON))) return false;
   const requests = items.flatMap((i) => i.cancellationRequests.filter((r) => r.kind === "supported"));
   if (requests.length > 0) return requests.every((r) => r.status === "refunded");
   if (p.refunds.some((r) => REFUND_MOVING.has(r.status))) return false;
