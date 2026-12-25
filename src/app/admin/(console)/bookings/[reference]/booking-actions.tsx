@@ -3,6 +3,7 @@
 import { startTransition, useActionState, useEffect, useRef, useState, type ComponentProps, type FormEvent } from "react";
 import { fmtDayTime, fmtMinor } from "@/app/admin/_components/desk/format";
 import { reach } from "@/app/admin/_components/desk/home/reach";
+import { focusIfLost } from "@/components/commerce/order-status/focus-if-lost";
 import { Button } from "@/components/ui/button";
 import {
   AlertDialog,
@@ -78,11 +79,6 @@ function SubmitButton({ pending, pendingLabel, children, ...rest }: Pick<Compone
       {pending ? pendingLabel : children}
     </Button>
   );
-}
-
-/** Moves a focus that went away with its button to the answer. A later refresh never takes it from somewhere else on the page. */
-function takeLostFocus(answer: HTMLElement | null): void {
-  if (!document.activeElement || document.activeElement === document.body) answer?.focus();
 }
 
 function Problem({ result }: { result: { ok: false; message: string; fields?: Record<string, string> } }) {
@@ -327,7 +323,7 @@ export function CloseManualRequestForm({ targetId, reference, evidenceMax, open 
   const formGone = !open && result !== null;
 
   useEffect(() => {
-    if (formGone) takeLostFocus(answer.current);
+    if (formGone) focusIfLost(answer.current);
   }, [formGone]);
 
   if (!open)
@@ -398,13 +394,21 @@ function phaseOf(r: OpenRequest): string {
  * `request`: the item's open request now. The answer of a cancel stands only
  * while that request is where the answer left it: "ask TravelDesk" must not
  * stay once they refused or cancelled, and a refused one can be asked again.
+ *
+ * The page refreshes by itself. For someone who saw the cancel on its way, the
+ * status line stays and says how it went on: it needs our team, or TravelDesk
+ * refused. Its place in the page holds the focus.
  */
 export function StaffCancelForm({ orderId, orderItemId, reference, booking, offer, request }: { orderId: string; orderItemId: string; reference: string; booking: string; offer: StaffCancellation; request: OpenRequest | null }) {
   const [result, action, pending] = useActionState<CancelDeskBookingResult | null, FormData>((prev, fd) => reach(() => cancelDeskBookingAction(prev, fd)), null);
   const [open, setOpen] = useState(false);
   const answer = useRef<HTMLParagraphElement>(null);
   const asked = result?.ok ? result.data.request : null;
-  const done = asked !== null && request?.id === asked.id && phaseOf(request) === phaseOf(asked);
+  const phase = request && phaseOf(request);
+  const done = asked !== null && request?.id === asked.id && phase === phaseOf(asked);
+  const [sent, setSent] = useState(false);
+  if (phase === "sending" && !sent) setSent(true);
+  const following = sent || asked !== null;
 
   useEffect(() => {
     if (!done) return;
@@ -413,7 +417,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
     answer.current?.focus();
   }, [done]);
 
-  if (!offer && !done) return null;
+  if (!offer && !following) return null;
 
   const hidden = (kind: "cancel" | "exception") => (
     <>
@@ -424,6 +428,9 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
     </>
   );
   const partial = offer?.allowed === true && offer.percent < 100;
+  // Nothing left to do here, for example after a refusal: the status line says it, so it is not said twice.
+  const over = following && !done && offer?.allowed === false && !offer.canAskManager ? offer.message : null;
+  const message = done && result?.ok ? result.data.message : phase === "by_hand" && following ? "This cancellation now needs our team. The next step is below." : (over ?? "");
   const refund = offer?.allowed ? fmtMinor(Number(offer.refundMinor), offer.currency as Currency) : null;
 
   return (
@@ -472,7 +479,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
         </AlertDialog>
       )}
 
-      {offer && !offer.allowed && !done && (
+      {offer && !offer.allowed && !done && !over && (
         <>
           <p className="text-sm text-ink-700">{offer.message}</p>
           {offer.canAskManager && (
@@ -489,7 +496,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
       )}
 
       <p ref={answer} tabIndex={-1} role="status" className="text-sm font-semibold text-ink-900 outline-none">
-        {done && result?.ok ? result.data.message : ""}
+        {message}
       </p>
     </div>
   );
@@ -514,6 +521,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   const [checked, check, checking] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => checkManualCancelAction(prev, fd)), null);
   const [refused, refuse, refusing] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => refuseManualCancelAction(prev, fd)), null);
   const [open, setOpen] = useState(false);
+  const panel = useRef<HTMLDivElement>(null);
   const answer = useRef<HTMLParagraphElement>(null);
   const refusal = refused?.ok && refused.data.requestId === latestId ? refused.data : null;
   const found = checked?.ok && checked.data.requestId === latestId ? checked.data : null;
@@ -530,8 +538,17 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   }, [closed]);
 
   useEffect(() => {
-    if (buttonsGone) takeLostFocus(answer.current);
+    if (buttonsGone) focusIfLost(answer.current);
   }, [buttonsGone]);
+
+  // A refresh that brings this request, or changes what is left to do, can take the focused button away. Never on the first load.
+  const step = request && `${request.requestId} ${request.late} ${request.supplierCancelled}`;
+  const seen = useRef(step);
+  useEffect(() => {
+    if (seen.current === step) return;
+    seen.current = step;
+    if (step) focusIfLost(panel.current);
+  }, [step]);
 
   if (!request && !closed && !ended) return null;
 
@@ -550,7 +567,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   const message = refusal?.message ?? (ended || waiting ? found?.message : null) ?? "";
 
   return (
-    <div className="space-y-2">
+    <div ref={panel} tabIndex={-1} className="space-y-2 outline-none">
       {request && (
         <>
           <p className="text-sm font-semibold text-ink-900">

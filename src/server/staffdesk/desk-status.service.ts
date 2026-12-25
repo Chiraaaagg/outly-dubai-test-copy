@@ -917,7 +917,7 @@ export const deskStatusService: DeskStatusService = {
       log,
       websiteHotel: inquiry.hotel?.trim() || null,
       sellStop: r.ctx.stop,
-      bookingHref: (stage.phase === "attention" || stage.phase === "cancel_waiting" || stage.twist === "cancel_refused") && l.order && r.ctx.manager && hasPermission(actor, BOOKING_PAGE_PERMISSION) ? `/admin/bookings/${encodeURIComponent(l.order.reference)}` : null,
+      bookingHref: (stage.phase === "attention" || stage.phase === "cancel_waiting") && l.order && r.ctx.manager && hasPermission(actor, BOOKING_PAGE_PERMISSION) ? `/admin/bookings/${encodeURIComponent(l.order.reference)}` : null,
       can: abilities(actor, l, r, holderId, now),
       pollAfterMs: pollAfterMs(lastChange(l), now.getTime()),
     };

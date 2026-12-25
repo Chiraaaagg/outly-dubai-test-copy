@@ -613,7 +613,7 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Check with TravelDesk to start the refund",
   [REPLACED_REASON]: "Replaced: TravelDesk made the full cancellation, so the request for the full refund goes on instead",
   [SHORT_REFUND_REASON]: "Refund is lower than the full one. A cancellation with a full refund was sent first. Check if the client is owed the rest",
-  [CANCELLED_AFTER_REFUSAL_REASON]: "TravelDesk now shows this booking cancelled. Check what the client is owed",
+  [CANCELLED_AFTER_REFUSAL_REASON]: "TravelDesk now shows this booking cancelled. Check what the client is owed, then tell the client",
   [REFUND_OUTSIDE_REASON]: "Money was already refunded at the payment provider",
   cancel_near_deadline: "Cancellation deadline is close",
   cancel_near_start: "Activity starts soon",

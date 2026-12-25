@@ -1297,7 +1297,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       const adapter = { listWindow: async () => ({ snapshots, complete: false }), funds: async () => null, account: async () => ({ accountId: null }) } as never;
       return engine.reconcile({ adapter, environment: "test", supplierCode: CODE, readLimits: readLimits(1_000) });
     }
-    const REASON = "TravelDesk now shows this booking cancelled. Check what the client is owed";
+    const REASON = "TravelDesk now shows this booking cancelled. Check what the client is owed, then tell the client";
 
     it("cancelled at TravelDesk later: the ticket is hidden everywhere, staff are told, and no money moves by itself", async () => {
       const b = await refusedByPolicy("policy-later", "confirmed");

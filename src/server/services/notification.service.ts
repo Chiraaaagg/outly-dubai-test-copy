@@ -498,16 +498,16 @@ type Prepared = { ok: true; rendered: Rendered; grantId?: string; attachments?: 
  * Why an item's ticket email may not go out now: its cancellation is being checked, its booking is cancelled, or it never
  * had one (a hold TravelDesk refused to take back). Null: it may, also after TravelDesk refused to cancel a confirmed one.
  * A cancel that was sent and has no answer yet is being checked too. An unknown answer about a booking that had been
- * confirmed is one about its cancel: nothing else is sent for it after that.
+ * confirmed is one about its cancel: nothing else is sent for it after that. So is one a person has to look at.
  */
 async function ticketEmailBlocked(ref: TicketMessageRef): Promise<"checking" | "cancelled" | "not_booked" | null> {
   const bookings = await prisma.supplierBooking.findMany({
-    where: { orderId: ref.orderId, orderItemId: ref.orderItemId, state: { in: ["confirmed", "cancelled", "cancel_refused", "cancelling", "cancel_unverified", "outcome_unknown", "not_found_unresolved"] } },
+    where: { orderId: ref.orderId, orderItemId: ref.orderItemId, state: { in: ["confirmed", "cancelled", "cancel_refused", "cancelling", "cancel_unverified", "outcome_unknown", "not_found_unresolved", "manual_review"] } },
     select: { state: true, events: WAS_CONFIRMED, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } },
   });
   const live = bookings.filter(bookingStands);
   if (!live.length) {
-    const unanswered = (b: (typeof bookings)[number]) => ["cancelling", "cancel_unverified"].includes(b.state) || (["outcome_unknown", "not_found_unresolved"].includes(b.state) && b.events.length > 0);
+    const unanswered = (b: (typeof bookings)[number]) => ["cancelling", "cancel_unverified"].includes(b.state) || (["outcome_unknown", "not_found_unresolved", "manual_review"].includes(b.state) && b.events.length > 0);
     if (bookings.some(unanswered)) return "checking";
     if (bookings.some((b) => b.state === "cancelled")) return "cancelled";
     return bookings.some((b) => b.state === "cancel_refused") ? "not_booked" : null;

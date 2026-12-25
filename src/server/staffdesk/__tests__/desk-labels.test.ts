@@ -301,7 +301,7 @@ describe("an open cancellation (doc 32)", () => {
   it("TravelDesk refused it: the booking and its ticket stand, and the label says why", () => {
     for (const cancel of [null, waiting()]) {
       for (const [i, phase, next] of [
-        [ready(-20), "ticket_ready", "Tell the client. The ticket stays good: print it or send it in the chat"],
+        [ready(-20), "ticket_ready", "Tell the client they can still use the ticket. Print it or send it in the chat"],
         [booked(), "confirmed", "Tell the client. The ticket is not here yet"],
       ] as const) {
         const f = sale({ ...i, booking: "cancel_refused", cancel });

@@ -380,7 +380,7 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       if (s.twist === "partial") return say(`${partly(s)} booked, ticket pending`, "warning", "The rest is being refunded. Tell the client", 1);
       return s.twist === "overdue" ? say("Booked, ticket pending", "warning", "Over 5 minutes. Call operations", 1) : say("Booked, ticket pending", "info", "Wait for the ticket", 3);
     case "ticket_ready":
-      if (s.twist === "cancel_refused") return cancelRefused("Tell the client. The ticket stays good: print it or send it in the chat");
+      if (s.twist === "cancel_refused") return cancelRefused("Tell the client they can still use the ticket. Print it or send it in the chat");
       return s.twist === "client_asked" ? CLIENT_ASKED : ticketLabel(s, c);
     case "cancel_waiting":
       // A full cancellation that was sent and did not show: TravelDesk may have made it, so the ticket is not offered.

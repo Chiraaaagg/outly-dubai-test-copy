@@ -16,6 +16,13 @@ vi.mock("@/app/admin/_actions/bookings", () => ({
   requestResolutionAction: vi.fn(),
 }));
 
+/** The last answer of the form's action, as `useActionState` keeps it. Null: nothing was pressed. */
+const last = vi.hoisted(() => ({ result: null as unknown }));
+vi.mock("react", async (original) => {
+  const react = await original<typeof import("react")>();
+  return { ...react, useActionState: (action: never, first: never) => (last.result ? [last.result, () => {}, false] : react.useActionState(action, first)) };
+});
+
 const { CloseManualRequestForm, ManualCancelPanel, StaffCancelForm } = await import("../booking-actions");
 type Offer = Parameters<typeof StaffCancelForm>[0]["offer"];
 const render = (offer: Offer) => renderToStaticMarkup(h(StaffCancelForm, { orderId: "order-1", orderItemId: "item-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", offer, request: null }));
@@ -59,6 +66,41 @@ describe("StaffCancelForm", () => {
     const html = render({ allowed: false, message: "Tickets cannot be cancelled.", canAskManager: false });
     expect(html).toContain("Tickets cannot be cancelled.");
     expect(html).not.toMatch(/<form|<button/);
+  });
+});
+
+describe("StaffCancelForm after the page refreshed itself", () => {
+  type OpenRequest = Parameters<typeof StaffCancelForm>[0]["request"];
+  const refused = { allowed: false, message: "TravelDesk refused to cancel it. The booking and its ticket stand.", canAskManager: false } as const;
+  const sending = { id: "req-1", status: "requested", manual: false };
+  const show = (offer: Offer, request: OpenRequest) => renderToStaticMarkup(h(StaffCancelForm, { orderId: "order-1", orderItemId: "item-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", offer, request }));
+  const line = (html: string) => /<p tabindex="-1" role="status"[^>]*>([^<]*)<\/p>/.exec(html)?.[1];
+  const pressed = (offer: Offer, request: OpenRequest) => {
+    last.result = { ok: true, data: { message: "Cancelling with TravelDesk", request: sending } };
+    try {
+      return show(offer, request);
+    } finally {
+      last.result = null;
+    }
+  };
+
+  it("the status line stays when the ending buttons arrive, and says so", () => {
+    expect(line(pressed(null, sending))).toBe("Cancelling with TravelDesk");
+    expect(line(pressed(null, { ...sending, manual: true }))).toBe("This cancellation now needs our team. The next step is below.");
+  });
+
+  it("after an ordinary refusal the status line says it, once", () => {
+    const html = pressed(refused, null);
+    expect(line(html)).toBe(refused.message);
+    expect(html.split(refused.message)).toHaveLength(2);
+    // Opened later: plain text, and nothing to announce.
+    expect(show(refused, null)).toContain(refused.message);
+    expect(line(show(refused, null))).toBe("");
+  });
+
+  it("someone who only watches a cancel on its way has the line ready; an open hand cancellation adds nothing", () => {
+    expect(line(show(null, sending))).toBe("");
+    expect(show(null, { ...sending, manual: true })).toBe("");
   });
 });
 
@@ -141,6 +183,10 @@ describe("answers and typed fields", () => {
 });
 
 describe("keyboard focus", () => {
+  it("a refresh that takes the focused button away moves the focus to the cancellation, never on the first load", () => {
+    expect(src).toContain("if (seen.current === step) return;");
+    expect(src).toContain("if (step) focusIfLost(panel.current);");
+  });
 
   it("a pressed submit button is never switched off while its form runs: aria-disabled and a click guard", () => {
     expect(src.match(/type="submit"/g)).toHaveLength(1);
