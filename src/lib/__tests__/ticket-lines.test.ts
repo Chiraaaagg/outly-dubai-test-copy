@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { AFTER_TICKET_LINE_DEFAULT, AFTER_TICKET_LINE_MAX, CHANGE_LINE_CHAT, CHANGE_LINE_EMAIL, isPlainLine } from "../ticket-lines";
+import { AFTER_TICKET_LINE_DEFAULT, AFTER_TICKET_LINE_MAX, CHANGE_LINE_CHAT, CHANGE_LINE_EMAIL, CHANGE_LINE_EMAIL_ONLY, isPlainLine } from "../ticket-lines";
 
 /** The closing lines of the ticket messages (doc 34 §3.6). */
 
 describe("ticket lines", () => {
   it("our own lines pass our own rule, and the default fits the field", () => {
-    for (const line of [CHANGE_LINE_CHAT, CHANGE_LINE_EMAIL, AFTER_TICKET_LINE_DEFAULT]) {
+    for (const line of [CHANGE_LINE_CHAT, CHANGE_LINE_EMAIL, CHANGE_LINE_EMAIL_ONLY, AFTER_TICKET_LINE_DEFAULT]) {
       expect(isPlainLine(line), line).toBe(true);
       expect(line).not.toMatch(/[–—]/);
     }

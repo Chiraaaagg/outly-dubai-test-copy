@@ -2,8 +2,10 @@
 
 /** Fixed, in the WhatsApp message staff send with the ticket. */
 export const CHANGE_LINE_CHAT = "Need to change anything? Message us here.";
-/** The same in the ticket email. */
+/** The same in the ticket email, which links the last words to our WhatsApp chat. */
 export const CHANGE_LINE_EMAIL = "Need to change anything? Reply to this email or message us on WhatsApp.";
+/** Used while no company WhatsApp number is set. */
+export const CHANGE_LINE_EMAIL_ONLY = "Need to change anything? Reply to this email.";
 
 /** Settings row with the selling line. WhatsApp only: the ticket email promises no marketing. */
 export const AFTER_TICKET_LINE_KEY = "messages.after_ticket_line";

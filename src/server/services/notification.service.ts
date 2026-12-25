@@ -14,6 +14,7 @@ import { analyticsService } from "./analytics.service";
 import { capabilityService } from "./capability.service";
 import { documentService } from "./document.service";
 import { ticketFactsForOrder } from "./ticket-facts.service";
+import { siteConfig } from "@/lib/site-config";
 import { ticketTypeLine } from "@/lib/ticket-validity";
 import type { AgentPublic, InquiryDetail } from "./inquiry.types";
 import { dedupKeyOf, type CapabilityIssuedFor, type TicketMessageRef } from "../documents/contracts";
@@ -583,6 +584,7 @@ async function prepareTicketMessage(row: Notification, ref: TicketMessageRef, no
     link: ticketLink(e.NEXT_PUBLIC_SITE_URL, token),
     expiresLabel: dateLabel(expiresAt),
     supportEmail: e.NEXT_PUBLIC_SUPPORT_EMAIL ?? e.EMAIL_REPLY_TO,
+    whatsappNumber: siteConfig.whatsappNumber,
   });
   return { ok: true, rendered, grantId };
 }

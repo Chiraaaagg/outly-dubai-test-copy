@@ -2,7 +2,7 @@ import "server-only";
 import type { PaxCount } from "@/lib/types";
 import { ACK_AVAILABILITY, FOLLOWUP_SENTENCES, WHATSAPP_TEMPLATES, renderWhatsAppBody } from "./whatsapp-templates";
 import { siteConfig } from "@/lib/site-config";
-import { CHANGE_LINE_EMAIL } from "@/lib/ticket-lines";
+import { CHANGE_LINE_EMAIL, CHANGE_LINE_EMAIL_ONLY } from "@/lib/ticket-lines";
 import { TICKET_NON_REFUNDABLE_STATEMENT } from "@/lib/utils";
 
 /**
@@ -603,6 +603,8 @@ export interface TicketsReadyContext {
   /** When the link stops working (e.g. "15 Feb 2030"). */
   expiresLabel?: string;
   supportEmail?: string;
+  /** The company number, digits only (`siteConfig.whatsappNumber`). Without it the email does not name WhatsApp. */
+  whatsappNumber?: string;
 }
 
 /** The capability link. The token goes in the fragment only, never the path or query. */
@@ -618,6 +620,8 @@ export function renderTicketsReady(ctx: TicketsReadyContext): Rendered {
   const lines = ctx.items.length ? ctx.items.map(itemLine).join("\n") : "";
   const validity = ctx.expiresLabel ? `The link works until ${ctx.expiresLabel}.` : "";
   const openDated = ctx.items.some((i) => i.ticket);
+  // Opens our chat with the booking reference typed in. Never the ticket link or its token.
+  const chat = ctx.whatsappNumber ? `https://wa.me/${ctx.whatsappNumber}?text=${encodeURIComponent(`Ref ${ctx.orderReference}`)}` : null;
   const text = [
     `${greeting} your tickets for booking ${ctx.orderReference} are ready.`,
     lines,
@@ -625,7 +629,7 @@ export function renderTicketsReady(ctx: TicketsReadyContext): Rendered {
     `Open your tickets: ${ctx.link}`,
     `This link is personal to your booking. Please do not forward it. ${validity}`.trim(),
     `If you did not make this booking, reply to this email and we will look into it.`,
-    CHANGE_LINE_EMAIL,
+    chat ? `${CHANGE_LINE_EMAIL.slice(0, -1)}: ${chat}` : CHANGE_LINE_EMAIL_ONLY,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -637,7 +641,7 @@ export function renderTicketsReady(ctx: TicketsReadyContext): Rendered {
     p(`<a href="${safeHref(ctx.link)}" style="display:inline-block;background:#1c1917;color:#fff;padding:10px 16px;border-radius:999px;text-decoration:none">Open your tickets</a>`) +
     p(escapeHtml(`This link is personal to your booking. Please do not forward it. ${validity}`.trim())) +
     p(`If you did not make this booking, reply to this email and we will look into it.`) +
-    p(CHANGE_LINE_EMAIL);
+    p(chat ? CHANGE_LINE_EMAIL.replace("message us on WhatsApp", (words) => `<a href="${safeHref(chat)}">${words}</a>`) : CHANGE_LINE_EMAIL_ONLY);
   return { subject: clampSubject(`Your tickets for ${ctx.orderReference} are ready`), text, html: emailShell("Your tickets are ready", html, shellCtx) };
 }
 

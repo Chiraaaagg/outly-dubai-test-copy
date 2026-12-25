@@ -114,6 +114,8 @@ describe.skipIf(!dbEnabled)("notification outbox (TKT-6)", () => {
     forbidNetwork();
     process.env.NOTIFICATION_RECIPIENT_ALLOWLIST = "@outlyy.test";
     delete process.env.RESEND_API_KEY;
+    // Read when the module loads, so before the first import of the service. A fictional number.
+    process.env.NEXT_PUBLIC_WHATSAPP_NUMBER = "12025550123";
     resetEnvCache();
     prisma = await db();
     product = await publishedProduct();
@@ -170,6 +172,8 @@ describe.skipIf(!dbEnabled)("notification outbox (TKT-6)", () => {
     const token = tokenOf(call);
     expect(call.msg.html).toContain(`/t#${token}`);
     expect(call.msg.text).not.toMatch(/Guid=|downloadcode|supabase|storage/i);
+    const { reference } = await prisma.order.findUniqueOrThrow({ where: { id: o.id }, select: { reference: true } });
+    expect(call.msg.html).toContain(`<a href="https://wa.me/12025550123?text=Ref%20${reference}">message us on WhatsApp</a>`);
 
     const grant = await prisma.guestCapabilityGrant.findFirstOrThrow({ where: { notificationId: row.id } });
     expect(grant).toMatchObject({ orderId: o.id, purpose: "download_tickets", issuedFor: "ticket_notification", tokenHash: sha(token) });
