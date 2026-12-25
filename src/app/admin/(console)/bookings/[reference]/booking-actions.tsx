@@ -389,7 +389,8 @@ function phaseOf(r: OpenRequest): string {
  * Inside a refund step (doc 32) the refund is less than the full amount and
  * TravelDesk operations cancel it by hand. The form sends the percent it
  * shows, and the service refuses when another one is due by then. A client
- * who asked our team in an earlier step keeps that step's percent.
+ * who asked our team in an earlier step keeps that step's percent. One who
+ * asked while it was free keeps the full refund, also made by hand.
  *
  * `request`: the item's open request now. The answer of a cancel stands only
  * while that request is where the answer left it: "ask TravelDesk" must not
@@ -427,7 +428,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
       <input type="hidden" name="kind" value={kind} />
     </>
   );
-  const partial = offer?.allowed === true && offer.percent < 100;
+  const byHand = offer?.allowed === true && offer.byHand;
   // Nothing left to do here, for example after a refusal: the status line says it, so it is not said twice.
   const over = following && !done && offer?.allowed === false && !offer.canAskManager ? offer.message : null;
   const message = done && result?.ok ? result.data.message : phase === "by_hand" && following ? "This cancellation now needs our team. The next step is below." : (over ?? "");
@@ -447,10 +448,10 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
                 }
               />
               <p className="text-sm text-ink-700">
-                {partial ? `${offer.percent}% refund` : "Free cancellation"}
+                {byHand ? (offer.percent === 100 ? "Full refund" : `${offer.percent}% refund`) : "Free cancellation"}
                 {offer.fixedByClient ? ", fixed when the client asked our team" : ` until ${fmtDayTime(offer.untilUtc)}`}. Refund {refund}.
               </p>
-              {partial && <p className="basis-full text-2xs text-ink-500">First press Cancel booking to fix this refund. Then ask TravelDesk operations to cancel it by hand.</p>}
+              {byHand && <p className="basis-full text-2xs text-ink-500">First press Cancel booking to fix this refund. Then ask TravelDesk operations to cancel it by hand.</p>}
             </div>
           )}
           <AlertDialogContent finalFocus={done ? answer : undefined}>
@@ -458,8 +459,8 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
               <AlertDialogTitle>Cancel this booking?</AlertDialogTitle>
               <AlertDialogDescription>
                 {booking}, order {reference}.{" "}
-                {partial
-                  ? `Ask TravelDesk operations to cancel it by hand. ${refund} is refunded to the client only after TravelDesk shows it cancelled.`
+                {byHand
+                  ? `Ask TravelDesk operations to cancel it by hand. ${refund} is refunded to the client only after TravelDesk shows it cancelled.${offer.percent === 100 ? " The client asked in time, so they get the full refund even if TravelDesk returns less to us." : ""}`
                   : `The booking is cancelled with TravelDesk and ${refund} is refunded to the client.`}{" "}
                 This cannot be undone.
               </AlertDialogDescription>
@@ -516,6 +517,10 @@ type ManualCancellation = OrderOpsDetail["items"][number]["manualCancellation"];
  *
  * `request.late`: TravelDesk is known to have cancelled it already. Nobody has
  * to ask them, and they did not refuse; only the check is left.
+ *
+ * `request.askedInTime`: the client asked while it was free and we were late.
+ * TravelDesk returning less is no reason to stop. If they do not cancel it at
+ * all, a manager decides about the refund.
  */
 export function ManualCancelPanel({ orderId, reference, booking, request, latestId, mayAct }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; mayAct: boolean }) {
   const [checked, check, checking] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => checkManualCancelAction(prev, fd)), null);
@@ -586,6 +591,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                         : `Tell a manager or our operations team. They ask TravelDesk to cancel ${what}, and check it here.`
                     } The client is refunded only after TravelDesk shows it cancelled.`}
               </p>
+              {request.askedInTime && <p className="text-sm text-ink-700">The client asked in time. TravelDesk may return less to us, or nothing. They should still cancel it: the client gets the full refund.</p>}
               {mayAct && (
                 <div className="flex flex-wrap items-center gap-2">
                   <form action={check}>
@@ -607,7 +613,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                         <AlertDialogHeader>
                           <AlertDialogTitle>Did TravelDesk refuse to cancel?</AlertDialogTitle>
                           <AlertDialogDescription>
-                            {booking}, order {reference}. We check with TravelDesk first. If it is still booked there, the booking stays confirmed, nothing is refunded and the client sees that it could not be cancelled. This cannot be undone.
+                            {booking}, order {reference}. We check with TravelDesk first. If it is still booked there, {request.askedInTime ? "the booking stays confirmed and nothing is refunded by itself. The client asked in time, so a manager then decides about the refund." : "the booking stays confirmed, nothing is refunded and the client sees that it could not be cancelled."} This cannot be undone.
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <form action={refuse} className="grid gap-3">

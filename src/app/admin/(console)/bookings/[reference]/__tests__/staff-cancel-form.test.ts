@@ -33,7 +33,7 @@ describe("StaffCancelForm", () => {
   });
 
   it("offers the cancel with its refund and deadline, and sends nothing before the dialog", () => {
-    const html = render({ allowed: true, percent: 100, refundMinor: "123450", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: false });
+    const html = render({ allowed: true, percent: 100, byHand: false, refundMinor: "123450", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: false });
     expect(html).toContain("Cancel booking");
     expect(html).toContain("Free cancellation until Fri 25 Dec, 15:00. Refund AED 1,234.50.");
     expect(html).not.toContain("<form");
@@ -42,16 +42,23 @@ describe("StaffCancelForm", () => {
   });
 
   it("in a refund step it says how much, until when, and what to do first", () => {
-    const html = render({ allowed: true, percent: 75, refundMinor: "17175", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: false });
+    const html = render({ allowed: true, percent: 75, byHand: true, refundMinor: "17175", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: false });
     expect(html).toContain("75% refund until Fri 25 Dec, 15:00. Refund AED 171.75.");
     expect(html).toContain("ask TravelDesk operations to cancel it by hand");
     expect(html).not.toContain("Free cancellation");
   });
 
   it("a step the client asked in earlier shows no deadline, only why it still counts", () => {
-    const html = render({ allowed: true, percent: 75, refundMinor: "17175", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: true });
+    const html = render({ allowed: true, percent: 75, byHand: true, refundMinor: "17175", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: true });
     expect(html).toContain("75% refund, fixed when the client asked our team. Refund AED 171.75.");
     expect(html).not.toContain("until");
+  });
+
+  it("a client who asked while it was free: the full refund, made by hand", () => {
+    const html = render({ allowed: true, percent: 100, byHand: true, refundMinor: "22900", currency: "AED", untilUtc: "2026-12-25T11:00:00.000Z", fixedByClient: true });
+    expect(html).toContain("Full refund, fixed when the client asked our team. Refund AED 229.");
+    expect(html).toContain("ask TravelDesk operations to cancel it by hand");
+    expect(html).not.toMatch(/Free cancellation|until/);
   });
 
   it("outside the policy it asks a manager, and says that this cancels nothing", () => {
@@ -106,7 +113,7 @@ describe("StaffCancelForm after the page refreshed itself", () => {
 
 describe("ManualCancelPanel", () => {
   type Request = Parameters<typeof ManualCancelPanel>[0]["request"];
-  const open = { requestId: "req-1", percent: 75, refundMinor: "17175", currency: "AED", stepUntilUtc: "2026-12-25T11:00:00.000Z", supplierRef: "900123", supplierCancelled: false, late: false };
+  const open = { requestId: "req-1", percent: 75, refundMinor: "17175", currency: "AED", stepUntilUtc: "2026-12-25T11:00:00.000Z", supplierRef: "900123", supplierCancelled: false, late: false, askedInTime: false };
   const panel = (request: Request, mayAct = true) => renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId: request?.requestId ?? null, mayAct }));
 
   it("draws nothing without an open request", () => {
@@ -142,6 +149,16 @@ describe("ManualCancelPanel", () => {
     expect(html).not.toMatch(/First ask|TravelDesk refused|[\u2013\u2014]/);
     expect(panel(late, false)).toContain("TravelDesk has already cancelled booking 900123. Tell a manager or our operations team.");
     expect(panel(late, false)).not.toMatch(/<form|<button/);
+  });
+
+  it("a client who asked in time: staff ask TravelDesk to cancel it even if less comes back to us", () => {
+    const inTime = { ...open, percent: 100, refundMinor: "22900", stepUntilUtc: null, askedInTime: true };
+    const html = panel(inTime);
+    expect(html).toContain("The client was promised a 100% refund, AED 229.");
+    expect(html).toContain("First ask TravelDesk operations to cancel booking 900123 by hand.");
+    expect(html).toContain("They should still cancel it: the client gets the full refund.");
+    expect(html).not.toMatch(/already cancelled|[\u2013\u2014]/);
+    expect(panel(open)).not.toContain("asked in time");
   });
 
   it("an answer is shown only while it is about the item's newest request", () => {

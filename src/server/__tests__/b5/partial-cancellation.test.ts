@@ -5,7 +5,7 @@ import { cleanupCustomerRows, forbiddenKeys, instantOrder, setupCustomerFixtures
 import { SYSTEM_ACTOR, type Actor } from "@/server/lib/actor";
 import { resetEnvCache } from "@/server/lib/env";
 import { ROLE_PERMISSIONS, type RoleCode } from "@/server/lib/permissions";
-import { manualLockSnapshot } from "@/server/services/manual-cancellation";
+import { cancelMayHaveLanded, manualLockSnapshot } from "@/server/services/manual-cancellation";
 import type { HandCancelDeps } from "@/server/services/supplier-booking.service";
 import type { ReadOutcome, SupplierSnapshot } from "@/server/suppliers/booking-port";
 import { readLimits } from "@/server/suppliers/read-budget";
@@ -393,7 +393,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       it("asked at 75%, handled at 50%: 75% is offered, accepted, locked and refunded, and the client's request is closed with it", async () => {
         const o = await desk("desk-asked");
         const exception = await asksOurTeam(o);
-        expect(await offer(o)).toEqual({ allowed: true, percent: 75, refundMinor: "33750", currency: "AED", untilUtc: UNTIL_75, fixedByClient: true });
+        expect(await offer(o)).toEqual({ allowed: true, percent: 75, byHand: true, refundMinor: "33750", currency: "AED", untilUtc: UNTIL_75, fixedByClient: true });
         // A refused press leaves the client's request open.
         expect(await staffAsk(o, 50)).toMatchObject({ ok: false, refusal: "step_passed" });
         expect(await row(exception)).toMatchObject({ status: "exception_open", closedAt: null });
@@ -470,12 +470,73 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         }
       });
 
-      it("asked in the free window: never the full refund again, only the step open now", async () => {
-        const o = await desk("desk-asked-free", { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z" });
-        await asksOurTeam(o);
-        expect(await offer(o)).toMatchObject({ allowed: true, percent: 50, untilUtc: UNTIL_50, fixedByClient: false });
-        expect(await staffAsk(o, 100)).toMatchObject({ ok: false, refusal: "step_passed" });
-        expect(await staffAsk(o, 75)).toMatchObject({ ok: false, refusal: "step_passed" });
+      describe("asked while it was free, and our team acts late: the full refund, by hand", () => {
+        const FREE_UNTIL = "2030-01-11T06:00:00.000Z";
+        const askedFree = async (label: string) => {
+          const o = await desk(label, { freeCancellationUntilUtc: FREE_UNTIL });
+          return { o, exception: await asksOurTeam(o) };
+        };
+        const late = async (label: string) => {
+          const { o, exception } = await askedFree(label);
+          const r = await staffAsk(o, 100);
+          expect(r).toMatchObject({ ok: true, created: true, manual: true, refundMinor: "45000", status: "requested" });
+          return { o, exception, id: (r as { requestId: string }).requestId };
+        };
+        const jobs = (o: InstantOrder) => prisma.supplierJob.count({ where: { supplierBookingId: o.bookingId!, kind: "cancel" } });
+
+        it("offered, locked and refunded in full; no cancel is sent and the ticket is not held back", async () => {
+          const { o, exception } = await askedFree("desk-asked-free");
+          expect(await offer(o)).toEqual({ allowed: true, percent: 100, byHand: true, refundMinor: "45000", currency: "AED", untilUtc: FREE_UNTIL, fixedByClient: true });
+          // The lower step of the day is not accepted by mistake.
+          expect(await staffAsk(o, 50)).toMatchObject({ ok: false, refusal: "step_passed" });
+          const r = await staffAsk(o, 100);
+          const id = (r as { requestId: string }).requestId;
+          expect((await row(id)).eligibility).toMatchObject({ mode: "manual", lockedPercent: 100, askedInTime: true, clientAskedAt: expect.any(String) });
+          expect(await row(exception)).toMatchObject({ status: "exception_closed", reasonCode: "handled_by_staff_cancel" });
+          const audit = await prisma.auditLog.findFirstOrThrow({ where: { entityId: id, action: "order.cancel_requested" } });
+          expect(audit).toMatchObject({ after: { codes: { basis: "client_asked_in_time" }, counts: { refundPercent: 100 } } });
+
+          await service({ now: IN_50 }).advanceOpen(EVERY);
+          expect(await jobs(o)).toBe(0);
+          expect(await row(id)).toMatchObject({ status: "requested", refundId: null });
+          const shown = (await queue.orderDetail(as("ops"), o.reference))!.items[0].manualCancellation;
+          expect(shown).toMatchObject({ requestId: id, percent: 100, refundMinor: "45000", late: false, askedInTime: true });
+          expect(cancelMayHaveLanded((await row(id)).eligibility)).toBe(false);
+
+          await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides);
+          await service({ now: IN_50 }).advanceOpen(EVERY);
+          expect(await refunds(o)).toMatchObject([{ amountMinor: 45_000n }]);
+          expect(await jobs(o)).toBe(0);
+        });
+
+        it("TravelDesk does not cancel it: nothing is refunded, and a manager gets the question", async () => {
+          const { o, id } = await late("desk-late-refused");
+          expect(await refuse(o, id)).toEqual({ ...REFUSED, managerDecides: true });
+          expect(await row(id)).toMatchObject({ status: "refused", reasonCode: "supplier_refused_manual", closedAt: expect.any(Date) });
+          const open = (await rows(o)).filter((r) => r.closedAt === null);
+          expect(open).toMatchObject([{ kind: "exception", status: "exception_open", requestedVia: "staff", reasonCode: "asked_in_time_not_cancelled", supplierBookingId: o.bookingId, attentionRequiredAt: expect.any(Date) }]);
+          // It fixes no amount, and is neither a manual request nor the client's own ask.
+          expect(open[0].eligibility).not.toHaveProperty("lockedPercent");
+          expect(open[0].eligibility).not.toHaveProperty("mode");
+          expect(open[0].eligibility).not.toHaveProperty("askedInTime");
+          expect(await audits(open[0].id, "order.cancel_exception_requested")).toBe(1);
+          expect(await offer(o)).toBeNull();
+          await service({ now: IN_50 }).advanceOpen(EVERY);
+          expect(await refunds(o)).toHaveLength(0);
+          expect((await booking(o)).state).toBe("confirmed");
+          // Pressed again: the same answer, and no second question.
+          expect(await refuse(o, id)).toEqual({ ok: true, outcome: "refused", created: false });
+          expect(await rows(o)).toHaveLength(3);
+        });
+
+        it("inside the free window it is an ordinary full cancel, and a declined ask gives nothing later", async () => {
+          const { o } = await askedFree("desk-free-still");
+          expect(await offer(o, () => new Date("2030-01-10T00:00:00.000Z"))).toMatchObject({ allowed: true, percent: 100, byHand: false, fixedByClient: false });
+          const d = await askedFree("desk-free-declined");
+          await close(d.exception);
+          expect(await offer(d.o)).toMatchObject({ allowed: true, percent: 50, fixedByClient: false });
+          expect(await staffAsk(d.o, 100)).toMatchObject({ ok: false, refusal: "step_passed" });
+        });
       });
 
       it("a request staff sent to a manager is not the client asking, and still has to be closed first", async () => {
@@ -1157,6 +1218,12 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       // Asked by hand at 75%: nothing was sent, so the booking stands until TravelDesk operations cancel it.
       const partial = await asked("ticket-75");
       expect(await (await ticketed(partial.o))()).toEqual(OFFERED);
+
+      // The same for a Desk client who asked in time, although that request is at 100%.
+      const late = await desk("ticket-in-time", { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z" });
+      await service().request({ orderId: late.id, orderItemId: late.itemId, kind: "exception", via: "customer" });
+      expect(await service({ now: IN_50 }).staffRequest(as("ops"), { orderId: late.id, orderItemId: late.itemId, kind: "cancel", expectedPercent: 100 })).toMatchObject({ ok: true, manual: true, refundMinor: "45000" });
+      expect(await (await ticketed(late))()).toEqual(OFFERED);
     });
 
     it("five ended requests whose read always fails do not keep a later one waiting", async () => {

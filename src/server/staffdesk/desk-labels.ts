@@ -21,8 +21,10 @@ import type { DeskLabel, DeskPhase, DeskRefusalCode, DeskSellStop, DeskTone, Pay
 export interface DeskCancelFacts {
   /** `waiting`: TravelDesk has to answer. `asked`: the client asked our team, nothing is cancelled yet. */
   kind: "waiting" | "asked";
-  /** Our team has TravelDesk cancel it by hand, for a part of the money (doc 32). */
+  /** Our team has TravelDesk cancel it by hand (doc 32). */
   manual: boolean;
+  /** A cancel was sent before that, so TravelDesk may have made it already: the ticket is not offered. */
+  checking: boolean;
   /** Without an answer for too long. */
   late: boolean;
   /** What a manual one pays back. Null for the others, and when it cannot be told. */
@@ -225,7 +227,7 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
 
   // The unknown here is the answer to our own cancellation, so it is told as one. Nothing can be booked or paid meanwhile.
   const cancelling = saga === "fulfilled" || saga === "confirm_pending" ? cancelWaiting(o) : null;
-  if (cancelling && o.captured) return stage("cancel_waiting", cancelling.manual ? (cancelling.percent === 100 ? "checking" : "by_hand") : cancelling.late ? "overdue" : null, cancelling.at);
+  if (cancelling && o.captured) return stage("cancel_waiting", cancelling.manual ? (cancelling.checking ? "checking" : "by_hand") : cancelling.late ? "overdue" : null, cancelling.at);
 
   // TravelDesk refused to cancel a booking it had confirmed: the booking and its ticket stand, and the file says why.
   // A read that shows it cancelled wins over the refusal. Any other refusal is about a hold, and that stays unclear.
@@ -514,6 +516,7 @@ const HISTORY: Record<string, string> = {
   "desk.supplier_refused_cancel": "TravelDesk refused the cancellation",
   "desk.cancel_handed_to_staff": "TravelDesk did not cancel it online. Our team asks them to cancel it by hand",
   "desk.cancelled_after_end": "TravelDesk cancelled it after the request was ended. A manager has to start the refund",
+  "desk.refund_question": "The client asked in time, but the booking was not cancelled. A manager decides about the refund",
   "desk.refund_opened": "Refund started",
   "desk.lead_won": "Lead marked as won",
   "desk.delivery_chosen": "Changed how the ticket is given",

@@ -45,8 +45,14 @@ describe("the open cancellation of an item (doc 32)", () => {
 
   it("manual: the promised percent, and the amount of what the client paid for it", () => {
     const facts = cancelOf({ eligibility: manual, attentionRequiredAt: at });
-    expect(facts.items[0].cancel).toEqual({ kind: "waiting", manual: true, late: false, percent: 75, refundMinor: 25_200, at: at.toISOString() });
+    expect(facts.items[0].cancel).toEqual({ kind: "waiting", manual: true, checking: false, late: false, percent: 75, refundMinor: 25_200, at: at.toISOString() });
     expect(facts.changedAt).toBe(at.toISOString());
+  });
+
+  it("by hand at 100%: being checked when a cancel was sent before, waiting when the client asked in time", () => {
+    const full = { ...manual, lockedPercent: 100 };
+    expect(cancelOf({ eligibility: full }).items[0].cancel).toMatchObject({ checking: true, percent: 100, refundMinor: 33_600 });
+    expect(cancelOf({ eligibility: { ...full, askedInTime: true } }).items[0].cancel).toMatchObject({ checking: false, percent: 100, refundMinor: 33_600 });
   });
 
   it("manual with a damaged snapshot: no number", () => {

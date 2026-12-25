@@ -11,7 +11,7 @@ import { env } from "../lib/env";
 import type { TemplateContext } from "../notifications/templates";
 import { PAYMENT_CANCELLED } from "../payments/staff-authorisation";
 import { bookingStands } from "../services/booking-stands";
-import { CANCELLED_AFTER_REFUSAL_REASON, readManualLock, requestRefundMinor, SHORT_REFUND_REASON } from "../services/manual-cancellation";
+import { cancelMayHaveLanded, CANCELLED_AFTER_REFUSAL_REASON, readManualLock, requestRefundMinor, SHORT_REFUND_REASON } from "../services/manual-cancellation";
 import { deskEmailCodes } from "../services/contact-verification.service";
 import { notificationService } from "../services/notification.service";
 import { DESK_ALERT_AFTER_MS } from "../services/ops-alert.kinds";
@@ -197,12 +197,12 @@ function cancelOf(i: DeskOrderRow["items"][number]): DeskCancelFacts | null {
   const r = i.cancellationRequests[0];
   if (!r) return null;
   const at = r.createdAt.toISOString();
-  if (r.kind === "exception") return r.requestedVia === "staff" ? null : { kind: "asked", manual: false, late: false, percent: null, refundMinor: null, at };
+  if (r.kind === "exception") return r.requestedVia === "staff" ? null : { kind: "asked", manual: false, checking: false, late: false, percent: null, refundMinor: null, at };
   if (!CANCEL_WAITING.includes(r.status)) return null;
   const lock = readManualLock(r.eligibility);
   const refund = lock && requestRefundMinor(r.eligibility, itemPayableMinor(i));
   // A manual request is flagged for our team from the start, so its flag says nothing about time.
-  return { kind: "waiting", manual: lock !== null, late: lock === null && r.attentionRequiredAt !== null, percent: lock?.percent ?? null, refundMinor: refund ? Number(refund) : null, at };
+  return { kind: "waiting", manual: lock !== null, checking: cancelMayHaveLanded(r.eligibility), late: lock === null && r.attentionRequiredAt !== null, percent: lock?.percent ?? null, refundMinor: refund ? Number(refund) : null, at };
 }
 
 const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "unknown"]);

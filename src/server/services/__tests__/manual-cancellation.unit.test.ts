@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cancelMayHaveLanded, handedOverSnapshot, lateReadDue, manualLockSnapshot, readManualLock, requestRefundMinor, withoutLateReads } from "../manual-cancellation";
+import { askedInTime, askedInTimeSnapshot, cancelMayHaveLanded, handedOverSnapshot, lateCancelFound, lateReadDue, manualLockSnapshot, readManualLock, requestRefundMinor, withoutLateReads } from "../manual-cancellation";
 
 /** The lock of a cancellation TravelDesk operations make by hand (doc 32): it fails closed. */
 
@@ -35,6 +35,19 @@ describe("cancelMayHaveLanded", () => {
   it("only a request handed to our team at 100%: a step asked by hand never had a cancel sent", () => {
     expect(cancelMayHaveLanded({ ...full, ...manualLockSnapshot(100, null) })).toBe(true);
     for (const v of [null, {}, full, manualLockSnapshot(75, UNTIL), { mode: "manual" }]) expect(cancelMayHaveLanded(v)).toBe(false);
+  });
+
+  it("not for a client who asked in time: no cancel was sent, so the ticket stays and nobody says it is cancelled", () => {
+    const inTime = { ...full, ...manualLockSnapshot(100, UNTIL), ...askedInTimeSnapshot() };
+    expect(askedInTime(inTime)).toBe(true);
+    expect(cancelMayHaveLanded(inTime)).toBe(false);
+    expect(lateCancelFound({ reasonCode: "manual_supplier_cancel", eligibility: inTime })).toBe(false);
+    // Anything but the exact mark at 100%, or a cancel that was sent, hides the ticket.
+    for (const v of [{ ...inTime, askedInTime: "true" }, { ...inTime, askedInTime: null }, { ...inTime, ...handedOverSnapshot(new Date(UNTIL)) }]) {
+      expect(askedInTime(v)).toBe(false);
+      expect(cancelMayHaveLanded(v)).toBe(true);
+    }
+    for (const v of [null, {}, full, { ...full, askedInTime: true }, { ...inTime, lockedPercent: 75 }, { ...inTime, mode: "auto" }]) expect(askedInTime(v)).toBe(false);
   });
 });
 

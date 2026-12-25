@@ -8,7 +8,8 @@ import { partialRefundMinor } from "@/lib/refund-steps";
  * step is never sent through it. Such a request carries three keys in its
  * eligibility snapshot, written once when it was made. A full cancellation gets
  * them later, at 100%, when the API could not make it (`handToStaff` in
- * cancellation.service.ts). Kept apart from the two services that read them
+ * cancellation.service.ts). A Desk client who asked in time while our team
+ * acted too late gets them at 100% at once (`askedInTime`). Kept apart from the two services that read them
  * (cancellation and the booking engine), so both ask the same question.
  *
  * Any one of the keys makes the request a manual one. So a damaged snapshot
@@ -42,13 +43,16 @@ export const REFUND_MISMATCH_REASON = "refund_provider_mismatch" satisfies Refun
 /** The provider holds two refunds with our reference, or one with another amount. Only a person can tell what happened. */
 export const REFUND_REFERENCE_REASON = "refund_reference_mismatch";
 
+/** The client asked in time and is owed the full refund, but the booking was not cancelled. A manager decides what they get back. */
+export const ASKED_IN_TIME_REASON = "asked_in_time_not_cancelled";
+
 /** Our team had ended a request, and TravelDesk shows the booking cancelled after all: a new one is open for them. */
 export const CANCELLED_AFTER_END_REASON = "cancelled_after_end";
 
 /**
  * Whether TravelDesk is known to have cancelled the booking before our team asked again: only the check, which starts the
  * refund, is left to do. A later alert can replace the reason code. The new request of a late cancel is then still known by
- * its snapshot: 100% by hand, and never handed over (`withoutLateReads`).
+ * its snapshot: 100% by hand, never handed over (`withoutLateReads`), and not a client who asked in time (`askedInTime`).
  */
 export function lateCancelFound(r: { reasonCode: string | null; eligibility: unknown }): boolean {
   if (r.reasonCode === CANCELLED_AFTER_END_REASON) return true;
@@ -78,13 +82,31 @@ export function readManualLock(eligibility: unknown): ManualLock | null {
   };
 }
 
+/** The extra snapshot key of a request at 100% for a Desk client who asked in time. */
+export const askedInTimeSnapshot = () => ({ askedInTime: true });
+
+/**
+ * A Desk client asked our team while cancelling was still free, and our team
+ * acted after that (owner's rule, 25 December 2026: full refund, OUTLYY pays
+ * the difference). It is locked at 100% like a request whose cancel was sent
+ * before, but no cancel was sent: the booking and its ticket stand until
+ * TravelDesk cancels by hand. Anything but the exact key reads as not one of
+ * these, so a damaged snapshot hides the ticket and never offers it.
+ */
+export function askedInTime(eligibility: unknown): boolean {
+  if (readManualLock(eligibility)?.percent !== 100) return false;
+  const e = eligibility as { askedInTime?: unknown };
+  return e.askedInTime === true && !("handedOverAtUtc" in e);
+}
+
 /**
  * Whether an open request says that TravelDesk may have cancelled the booking
  * already, although it still reads `confirmed` here. A refund step is always
  * below 100%, so a manual request at 100% is one whose API cancel was sent
- * before (`handToStaff`, `openAfterEnd`). Its ticket is not offered meanwhile.
+ * before (`handToStaff`, `openAfterEnd`), unless the client asked in time
+ * (`askedInTime`). Its ticket is not offered meanwhile.
  */
-export const cancelMayHaveLanded = (eligibility: unknown): boolean => readManualLock(eligibility)?.percent === 100;
+export const cancelMayHaveLanded = (eligibility: unknown): boolean => readManualLock(eligibility)?.percent === 100 && !askedInTime(eligibility);
 
 /** `readManualLock(...) === null` in SQL, for `cancellation_requests cr`: a JSON null still counts as a key. */
 export const NOT_MANUAL_SQL = Prisma.sql`(cr.eligibility->'mode') IS NULL AND (cr.eligibility->'lockedPercent') IS NULL AND (cr.eligibility->'lockedStepUntilUtc') IS NULL`;

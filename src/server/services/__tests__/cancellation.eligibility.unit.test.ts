@@ -166,7 +166,7 @@ describe("evaluateCancellation: partial refund steps (doc 32)", () => {
     expect(evaluateCancellation(desk, IN_75, "staff")).toMatchObject({ kind: "partial", percent: 75, refundMinor: "187500" });
   });
 
-  it("a Desk client's own ask fixes the step for staff: partial steps only, never the full refund", () => {
+  it("a Desk client's own ask fixes the refund for staff: the step it was asked in, or all of it when it was still free", () => {
     const IN_50 = at("2030-01-13T06:00:00.000Z");
     const AFTER = at("2030-01-14T12:00:00.000Z");
     const desk = (clientAskedAt: string, over: Partial<CancellationFacts> = {}) => facts({ policy, rail: "assisted", fulfilmentOrigin: "staff_desk", clientAskedAt, ...over });
@@ -174,10 +174,13 @@ describe("evaluateCancellation: partial refund steps (doc 32)", () => {
       ["2030-01-11T12:00:00.000Z", IN_50, { kind: "partial", percent: 75, untilUtc: "2030-01-12T06:00:00.000Z" }],
       ["2030-01-11T12:00:00.000Z", AFTER, { kind: "partial", percent: 75 }],
       ["2030-01-13T00:00:00.000Z", AFTER, { kind: "partial", percent: 50 }],
-      // Asked in the free window, on its last millisecond, or after the last step: what is open now counts.
-      ["2030-01-10T00:00:00.000Z", IN_50, { kind: "partial", percent: 50 }],
-      ["2030-01-11T05:59:59.999Z", IN_50, { kind: "partial", percent: 50 }],
-      ["2030-01-10T00:00:00.000Z", AFTER, { kind: "not_eligible", reason: "past_deadline" }],
+      // Asked in the free window, up to its last millisecond: the full refund by hand, also after the last step.
+      ["2030-01-10T00:00:00.000Z", IN_50, { kind: "partial", percent: 100, refundMinor: "250000", untilUtc: "2030-01-11T06:00:00.000Z" }],
+      ["2030-01-11T05:59:59.999Z", IN_50, { kind: "partial", percent: 100 }],
+      ["2030-01-10T00:00:00.000Z", AFTER, { kind: "partial", percent: 100 }],
+      // On the deadline itself it is too late for that: the step open then counts.
+      ["2030-01-11T06:00:00.000Z", IN_50, { kind: "partial", percent: 75 }],
+      // Asked after the last step: nothing.
       ["2030-01-14T06:00:00.000Z", AFTER, { kind: "not_eligible", reason: "past_deadline" }],
     ];
     for (const [askedAt, now, expected] of cases) expect(evaluateCancellation(desk(askedAt), now, "staff"), `${askedAt} ${now.toISOString()}`).toMatchObject(expected as object);
@@ -187,5 +190,23 @@ describe("evaluateCancellation: partial refund steps (doc 32)", () => {
     expect(evaluateCancellation(desk("2030-01-11T12:00:00.000Z"), at("2030-01-15T06:00:00.000Z"), "staff")).toMatchObject({ reason: "activity_started" });
     expect(evaluateCancellation(desk("2030-01-11T12:00:00.000Z"), IN_50)).toMatchObject({ kind: "not_eligible", reason: "not_supported" });
     expect(evaluateCancellation(facts({ policy, clientAskedAt: "2030-01-11T12:00:00.000Z" }), IN_50, "staff")).toMatchObject({ kind: "partial", percent: 50 });
+  });
+
+  it("asked while it was free, handled late: works without any steps, and every other guard still holds", () => {
+    const LATE = at("2030-01-13T06:00:00.000Z");
+    const noSteps = { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z", nonRefundableAfterConfirm: false };
+    const f = (over: Partial<CancellationFacts> = {}) => facts({ policy: noSteps, rail: "assisted", fulfilmentOrigin: "staff_desk", clientAskedAt: "2030-01-10T00:00:00.000Z", ...over });
+    expect(evaluateCancellation(f(), LATE, "staff")).toMatchObject({ kind: "partial", percent: 100, refundMinor: "250000" });
+    expect(evaluateCancellation(f({ clientAskedAt: undefined }), LATE, "staff")).toMatchObject({ reason: "past_deadline" });
+    expect(evaluateCancellation(f(), at("2030-01-15T06:00:00.000Z"), "staff")).toMatchObject({ reason: "activity_started" });
+    expect(evaluateCancellation(f({ ticketsStored: true }), LATE, "staff")).toMatchObject({ reason: "tickets_issued" });
+    expect(evaluateCancellation(f({ policy: { ...noSteps, nonRefundableAfterConfirm: true } }), LATE, "staff")).toMatchObject({ reason: "non_refundable" });
+    // Never a lower amount in silence: all of it must still be refundable.
+    const payment = { id: "x", captured: true, verified: true, refundableMinor: 249_999n, frozen: false };
+    expect(evaluateCancellation(f({ payment }), LATE, "staff")).toMatchObject({ reason: "payment_not_refundable", exceptionAllowed: true });
+    expect(evaluateCancellation(f({ payment: { ...payment, frozen: true } }), LATE, "staff")).toMatchObject({ reason: "payment_not_refundable", exceptionAllowed: false });
+    // The client, and a website booking, get nothing from it.
+    expect(evaluateCancellation(f(), LATE)).toMatchObject({ kind: "not_eligible", reason: "past_deadline" });
+    expect(evaluateCancellation(facts({ policy: noSteps, clientAskedAt: "2030-01-10T00:00:00.000Z" }), LATE, "staff")).toMatchObject({ reason: "past_deadline" });
   });
 });
