@@ -17,7 +17,7 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import { isSagaBookedOrigin, type Tristate } from "../suppliers/booking-port";
 import { capabilityService } from "./capability.service";
 import { itemPayableMinor } from "./order.service";
-import { askedInTime, ASKED_IN_TIME_REASON, askedInTimeSnapshot, cancelMayHaveLanded, CANCELLED_AFTER_END_REASON, clientAskedWhileFree, handedOverSnapshot, lateReadDue, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, manualLockSnapshot, NOT_MANUAL_SQL, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_WAIT_REASONS, REPLACED_REASON, requestRefundMinor, SHORT_REFUND_REASON, withoutLateReads, type RefundWaitReason } from "./manual-cancellation";
+import { askedInTime, ASKED_IN_TIME_REASON, askedInTimeSnapshot, cancelMayHaveLanded, CANCELLED_AFTER_END_REASON, CLIENT_ASK_DEADLINE_PASSED_REASON, CLIENT_ASK_NEAR_DEADLINE_REASON, clientAskedWhileFree, handedOverSnapshot, lateReadDue, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, manualLockSnapshot, NOT_MANUAL_SQL, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_WAIT_REASONS, REPLACED_REASON, requestRefundMinor, SHORT_REFUND_REASON, withoutLateReads, type RefundWaitReason } from "./manual-cancellation";
 import { bookingAccountId, supplierBookingService, type HandCancelCheck, type HandCancelDeps } from "./supplier-booking.service";
 import { currentRefundStep, partialRefundMinor, readRefundSteps, type RefundStep, type RefundSteps } from "@/lib/refund-steps";
 import type { CancellationIneligibleReason, CancellationRequestStatus, CancellationView } from "@/lib/customer-status";
@@ -119,6 +119,8 @@ export const MANUAL_ADVANCE_MAX = 10;
 export const MANUAL_ADVANCE_MS = 15_000;
 /** Requests our team ended whose late read is due (`readEnded`): at most this many a run, inside the same time. */
 export const LATE_ENDED_MAX = 5;
+/** Clients' own requests looked at for the free deadline (`warnClientAsks`): at most this many a run. */
+export const CLIENT_ASK_WARN_MAX = 50;
 /** Settings row with the last manual request visited: the next run goes on after it, so each one gets its turn. */
 const MANUAL_CURSOR_KEY = "cancellation.manual_cursor";
 /**
@@ -1523,6 +1525,8 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
   async function advanceOpen(opts: { max?: number; stop?: () => boolean; manual?: { max?: number; ms?: number } } = {}): Promise<{ visited: number; refunded: number; refused: number; failed: number }> {
     const select = { id: true, orderId: true, orderItemId: true, supplierBookingId: true, status: true, refundId: true, attentionRequiredAt: true, reasonCode: true, createdAt: true, updatedAt: true, eligibility: true, requestedVia: true } as const;
     const take = opts.max ?? 50;
+    // First, because it is short and a run may stop early: a late cancel costs OUTLYY money.
+    await warnClientAsks(() => Boolean(opts.stop?.()));
     const oldest = await prisma.$queryRaw<{ id: string }[]>`
       SELECT cr."id" FROM "cancellation_requests" cr
       WHERE cr."kind" = 'supported' AND cr."status" = ANY(${OPEN_SUPPORTED}::text[]) AND (${NOT_MANUAL_SQL})
@@ -1567,6 +1571,54 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     }
     await readEnded(() => Boolean(opts.stop?.()) || performance.now() >= until);
     return summary;
+  }
+
+  /**
+   * A Desk client cannot cancel online, so while their request waits, only our
+   * team can cancel in the free time. Acting later costs OUTLYY the difference
+   * (`askedInTime`). Staff are told `CANCEL_DEADLINE_MARGIN_MS` before that
+   * time ends, and once more when it has ended, also when the first flag was
+   * never cleared. Each is raised once: a staff clear keeps the reason code
+   * (R-B5-17). Only where staff can still cancel for the full refund. It
+   * cancels nothing and tells the client nothing.
+   *
+   * The latest deadlines come first, so old requests nobody can act on never
+   * keep a new one waiting.
+   */
+  async function warnClientAsks(stop: () => boolean): Promise<void> {
+    const now = deps.now();
+    const at = now.toISOString();
+    // An error here never holds up the cancellations themselves, nor one request the others; the next run warns again.
+    const rows = await prisma.$queryRaw<{ id: string; order_id: string; order_item_id: string }[]>`
+      SELECT cr."id", cr."order_id", cr."order_item_id"
+      FROM "cancellation_requests" cr JOIN "order_items" i ON i."id" = cr."order_item_id" AND i."fulfilment_origin" = 'staff_desk'
+      WHERE cr."kind" = 'exception' AND cr."status" = 'exception_open' AND cr."requested_via" IN ('customer', 'guest')
+        AND cr."eligibility"->>'freeCancellationUntilUtc' <= ${new Date(now.getTime() + CANCEL_DEADLINE_MARGIN_MS).toISOString()}
+        AND cr."eligibility"->>'serviceStartUtc' > ${at}
+        AND cr."reason_code" IS DISTINCT FROM ${CLIENT_ASK_DEADLINE_PASSED_REASON}
+        AND (cr."reason_code" IS DISTINCT FROM ${CLIENT_ASK_NEAR_DEADLINE_REASON} OR cr."eligibility"->>'freeCancellationUntilUtc' <= ${at})
+      ORDER BY cr."eligibility"->>'freeCancellationUntilUtc' DESC, cr."id" ASC LIMIT ${CLIENT_ASK_WARN_MAX}`.catch((error: unknown) => {
+      emitEvent("cancellation.advance_failed", { reason: errorCode(error) }, "error");
+      return [];
+    });
+    for (const r of rows) {
+      if (stop()) return;
+      try {
+        const facts = (await loadCancellationFacts(r.order_id)).get(r.order_item_id);
+        // The request may be about an earlier booking of the item; then the staff cancel is not for it.
+        if (!facts?.clientAskedAt) continue;
+        const offer = evaluateCancellation(facts, now, "staff");
+        const reason = offer.kind === "eligible" ? CLIENT_ASK_NEAR_DEADLINE_REASON : offer.kind === "partial" && offer.percent === 100 ? CLIENT_ASK_DEADLINE_PASSED_REASON : null;
+        if (!reason) continue;
+        const raised = await prisma.cancellationRequest.updateMany({
+          where: { id: r.id, status: "exception_open", OR: [{ reasonCode: null }, { reasonCode: { notIn: [reason, CLIENT_ASK_DEADLINE_PASSED_REASON] } }] },
+          data: { attentionRequiredAt: now, reasonCode: reason },
+        });
+        if (raised.count) emitEvent("cancellation.stuck", { requestId: r.id, reason }, "warn");
+      } catch (error) {
+        emitEvent("cancellation.advance_failed", { requestId: r.id, reason: errorCode(error) }, "error");
+      }
+    }
   }
 
   /** The next open manual requests by id after the last one visited, going round to the first again. */

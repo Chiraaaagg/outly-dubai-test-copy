@@ -58,6 +58,8 @@ describe("ops queue helpers", () => {
     expect(cancellationReason({ status: "refused", reasonCode: "supplier_refused_manual" }, "confirmed")).toBe("TravelDesk refused to cancel");
     expect(cancellationReason({ status: "refunded", reasonCode: "some_code" }, "cancelled")).toBe("some_code");
     expect(cancellationReason({ status: "requested", reasonCode: null }, undefined)).toBeNull();
+    expect(cancellationReason({ status: "exception_open", reasonCode: "client_ask_near_deadline" }, "confirmed")).toMatch(/^The client asked to cancel\. Cancel it before free cancellation ends/);
+    expect(cancellationReason({ status: "exception_open", reasonCode: "client_ask_deadline_passed" }, "confirmed")).toMatch(/^The client asked in time, and free cancellation is over now\. Cancel it now/);
     const question = { status: "exception_open", reasonCode: "asked_in_time_not_cancelled" };
     expect(cancellationReason(question, "cancel_refused")).toMatch(/but the booking was not cancelled\. Decide what the client gets back/);
     expect(cancellationReason(question, "cancelled")).toMatch(/TravelDesk now shows the booking cancelled\. Decide what the client gets back/);

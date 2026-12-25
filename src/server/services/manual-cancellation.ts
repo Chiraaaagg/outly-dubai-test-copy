@@ -46,6 +46,10 @@ export const REFUND_REFERENCE_REASON = "refund_reference_mismatch";
 /** The client asked in time and is owed the full refund, but the booking was not cancelled. A manager decides what they get back. */
 export const ASKED_IN_TIME_REASON = "asked_in_time_not_cancelled";
 
+/** A Desk client's own request to cancel waits for our team, and free cancellation ends soon, or has ended meanwhile (`warnClientAsks`). */
+export const CLIENT_ASK_NEAR_DEADLINE_REASON = "client_ask_near_deadline";
+export const CLIENT_ASK_DEADLINE_PASSED_REASON = "client_ask_deadline_passed";
+
 /** Our team had ended a request, and TravelDesk shows the booking cancelled after all: a new one is open for them. */
 export const CANCELLED_AFTER_END_REASON = "cancelled_after_end";
 

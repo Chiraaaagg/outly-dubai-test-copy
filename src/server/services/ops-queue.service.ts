@@ -16,7 +16,7 @@ import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { askAboutRefund, cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
 import { BOOKING_STANDS, BOOKING_STANDS_SQL } from "./booking-stands";
-import { ASKED_IN_TIME_REASON, CANCELLED_AFTER_END_REASON, CANCELLED_AFTER_REFUSAL_REASON, clientAskedWhileFree, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { ASKED_IN_TIME_REASON, CANCELLED_AFTER_END_REASON, CANCELLED_AFTER_REFUSAL_REASON, CLIENT_ASK_DEADLINE_PASSED_REASON, CLIENT_ASK_NEAR_DEADLINE_REASON, clientAskedWhileFree, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -612,6 +612,8 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   [MANUAL_REFUSED_REASON]: "TravelDesk refused to cancel",
   [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Check with TravelDesk to start the refund",
   [ASKED_IN_TIME_REASON]: "The client asked in time for a full refund, but the booking was not cancelled. Decide what the client gets back, then tell the client",
+  [CLIENT_ASK_NEAR_DEADLINE_REASON]: "The client asked to cancel. Cancel it before free cancellation ends, or OUTLYY may have to pay the difference",
+  [CLIENT_ASK_DEADLINE_PASSED_REASON]: "The client asked in time, and free cancellation is over now. Cancel it now: the client still gets the full refund, and OUTLYY may have to pay the difference",
   [REPLACED_REASON]: "Replaced: TravelDesk made the full cancellation, so the request for the full refund goes on instead",
   [SHORT_REFUND_REASON]: "Refund is lower than the full one. A cancellation with a full refund was sent first. Check if the client is owed the rest",
   [CANCELLED_AFTER_REFUSAL_REASON]: "TravelDesk now shows this booking cancelled. Check what the client is owed, then tell the client",
