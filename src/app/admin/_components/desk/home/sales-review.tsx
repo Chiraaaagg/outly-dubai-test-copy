@@ -84,6 +84,13 @@ export function SalesReview({ sales, tab, address = "", filters, pager, children
     setSpoken(`${s.reference} reviewed.`);
   };
 
+  // The new rows start at the top, and the button that asked for them is below.
+  const showMore = () => {
+    panel.current?.focus({ preventScroll: true });
+    panel.current?.scrollIntoView({ block: "start" });
+    router.refresh();
+  };
+
   const rows = sales?.ok ? sales.data : [];
   const columns: DataColumn<DeskSaleRow>[] = [
     {
@@ -195,7 +202,7 @@ export function SalesReview({ sales, tab, address = "", filters, pager, children
       <p role="alert" className="text-sm font-semibold text-danger not-empty:mb-3">
         {failure?.address === address ? failure.text : null}
       </p>
-      <div ref={panel} tabIndex={-1} className="outline-none">
+      <div ref={panel} tabIndex={-1} className="scroll-mt-20 outline-none">
         {children}
         {!sales ? null : sales.ok ? (
           <DataTable columns={columns} rows={rows} rowKey={(s) => s.orderId} caption={reviewed ? "Reviewed Desk sales" : "Desk sales to review"} empty={reviewed ? "No reviewed sales yet." : "Nothing to review."} />
@@ -205,7 +212,7 @@ export function SalesReview({ sales, tab, address = "", filters, pager, children
         {pager && rows.some((s) => !s.reviewed && marked.has(s.orderId)) ? (
           // Marked sales left the list behind this page, so "Next" would pass over as many that nobody looked at.
           <div className="mt-4 flex justify-end">
-            <Button variant="outline" onClick={() => router.refresh()}>
+            <Button variant="outline" onClick={showMore}>
               Show more to review
             </Button>
           </div>

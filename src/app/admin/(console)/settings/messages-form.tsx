@@ -1,5 +1,6 @@
 "use client";
 
+import { Check } from "lucide-react";
 import { startTransition, useActionState, useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/primitives";
@@ -39,7 +40,7 @@ export function MessagesForm({ line }: { line: string }) {
           </Alert>
         )}
         {said?.ok && (
-          <Alert tone="success" title="Saved">
+          <Alert tone="success" title="Saved" icon={<Check className="h-4.5 w-4.5" />}>
             Live within a minute.
           </Alert>
         )}

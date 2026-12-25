@@ -119,7 +119,7 @@ function viewOf(actor: Actor, r: RequestRow): ChangeRequestView {
 const withoutWords = (v: ChangeRequestView): ChangeRequestView => ({
   ...v,
   details: "Hidden for your role",
-  closed: v.closed && { ...v.closed, reason: v.closed.reason && "Hidden for your role", newReference: null },
+  closed: v.closed && { ...v.closed, reason: null, newReference: null },
 });
 
 /** The Desk file of an order sold on the Desk, else null. */
