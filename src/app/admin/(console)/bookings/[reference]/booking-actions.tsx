@@ -591,7 +591,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                         : `Tell a manager or our operations team. They ask TravelDesk to cancel ${what}, and check it here.`
                     } The client is refunded only after TravelDesk shows it cancelled.`}
               </p>
-              {request.askedInTime && <p className="text-sm text-ink-700">The client asked in time. TravelDesk may return less to us, or nothing. They should still cancel it: the client gets the full refund.</p>}
+              {request.askedInTime && !request.late && <p className="text-sm text-ink-700">The client asked in time. TravelDesk may return less to us, or nothing. They should still cancel it: the client gets the full refund.</p>}
               {mayAct && (
                 <div className="flex flex-wrap items-center gap-2">
                   <form action={check}>

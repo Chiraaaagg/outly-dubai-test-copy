@@ -16,7 +16,7 @@ import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { askAboutRefund, cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
 import { BOOKING_STANDS, BOOKING_STANDS_SQL } from "./booking-stands";
-import { askedInTime, ASKED_IN_TIME_REASON, CANCELLED_AFTER_END_REASON, CANCELLED_AFTER_REFUSAL_REASON, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { ASKED_IN_TIME_REASON, CANCELLED_AFTER_END_REASON, CANCELLED_AFTER_REFUSAL_REASON, clientAskedWhileFree, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -876,7 +876,7 @@ async function manualCancellations(
       supplierRef: booking ? (booking.supplierBookingId ?? booking.clientRef) : null,
       supplierCancelled: booking?.state === "cancelled",
       late: lateCancelFound(r),
-      askedInTime: askedInTime(r.eligibility),
+      askedInTime: clientAskedWhileFree(r.eligibility),
     });
   }
   return out;

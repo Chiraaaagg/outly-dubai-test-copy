@@ -159,12 +159,25 @@ describe("ManualCancelPanel", () => {
     expect(html).toContain("They should still cancel it: the client gets the full refund.");
     expect(html).not.toMatch(/already cancelled|[\u2013\u2014]/);
     expect(panel(open)).not.toContain("asked in time");
+    // Cancelled there already: nobody is told to ask for it any more.
+    expect(panel({ ...inTime, late: true })).not.toContain("They should still cancel it");
   });
 
   it("an answer is shown only while it is about the item's newest request", () => {
     // "The booking stays" must not stand beside a new cancellation, nor "still booked".
     expect(src).toContain("refused?.ok && refused.data.requestId === latestId ? refused.data : null");
     expect(src).toContain("checked?.ok && checked.data.requestId === latestId ? checked.data : null");
+  });
+
+  it("the answer stays when the refusal opened a question to a manager, which is then the newest request", () => {
+    last.result = { ok: true, data: { message: "Saved. A manager now decides.", ended: true, requestId: "question-1" } };
+    try {
+      const shown = (latestId: string) => renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request: null, latestId, mayAct: true }));
+      expect(shown("question-1")).toContain("Saved. A manager now decides.");
+      expect(shown("req-9")).toBe("");
+    } finally {
+      last.result = null;
+    }
   });
 
   it("a promise that cannot be read shows no amount", () => {

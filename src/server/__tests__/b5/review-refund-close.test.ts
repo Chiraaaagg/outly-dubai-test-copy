@@ -351,7 +351,7 @@ describe.skipIf(!dbEnabled)("B5 review fixes: refund_failed close, staff clears,
       for (const { id } of [inTime, sent]) expect((await closeManual("d", id)).status).toBe("applied");
       const open = (o: { itemId: string }) => prisma.cancellationRequest.findMany({ where: { orderItemId: o.itemId, closedAt: null } });
       expect(await request(inTime.id)).toMatchObject({ status: "refused", reasonCode: "manual_closed_by_staff" });
-      expect(await open(inTime.o)).toMatchObject([{ kind: "exception", status: "exception_open", requestedVia: "staff", reasonCode: "asked_in_time_not_cancelled", supplierBookingId: inTime.o.bookingId, eligibility: {} }]);
+      expect(await open(inTime.o)).toMatchObject([{ kind: "exception", status: "exception_open", requestedVia: "staff", reasonCode: "asked_in_time_not_cancelled", supplierBookingId: inTime.o.bookingId, eligibility: { endedRequestId: inTime.id } }]);
       expect(await open(sent.o)).toEqual([]);
       expect(await prisma.refund.count({ where: { orderItemId: inTime.o.itemId } })).toBe(0);
     });

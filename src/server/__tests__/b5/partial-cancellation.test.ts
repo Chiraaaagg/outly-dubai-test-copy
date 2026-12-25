@@ -511,10 +511,12 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
 
         it("TravelDesk does not cancel it: nothing is refunded, and a manager gets the question", async () => {
           const { o, id } = await late("desk-late-refused");
-          expect(await refuse(o, id)).toEqual({ ...REFUSED, managerDecides: true });
+          const answer = await refuse(o, id);
+          expect(answer).toEqual({ ...REFUSED, questionId: expect.any(String) });
+          const { questionId } = answer as { questionId: string };
           expect(await row(id)).toMatchObject({ status: "refused", reasonCode: "supplier_refused_manual", closedAt: expect.any(Date) });
           const open = (await rows(o)).filter((r) => r.closedAt === null);
-          expect(open).toMatchObject([{ kind: "exception", status: "exception_open", requestedVia: "staff", reasonCode: "asked_in_time_not_cancelled", supplierBookingId: o.bookingId, attentionRequiredAt: expect.any(Date) }]);
+          expect(open).toMatchObject([{ id: questionId, kind: "exception", status: "exception_open", requestedVia: "staff", reasonCode: "asked_in_time_not_cancelled", supplierBookingId: o.bookingId, attentionRequiredAt: expect.any(Date) }]);
           // It fixes no amount, and is neither a manual request nor the client's own ask.
           expect(open[0].eligibility).not.toHaveProperty("lockedPercent");
           expect(open[0].eligibility).not.toHaveProperty("mode");
@@ -525,8 +527,54 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
           expect(await refunds(o)).toHaveLength(0);
           expect((await booking(o)).state).toBe("confirmed");
           // Pressed again: the same answer, and no second question.
-          expect(await refuse(o, id)).toEqual({ ok: true, outcome: "refused", created: false });
+          expect(await refuse(o, id)).toEqual({ ok: true, outcome: "refused", created: false, questionId });
           expect(await rows(o)).toHaveLength(3);
+        });
+
+        /** Staff press while it is still free, so an ordinary cancel is sent. */
+        const inTime = async (label: string) => {
+          const { o } = await askedFree(label);
+          const r = await staffAsk(o, 100, () => new Date());
+          expect(r).toMatchObject({ ok: true, created: true, manual: false, status: "cancelling" });
+          return { o, id: (r as { requestId: string }).requestId };
+        };
+        const question = async (o: InstantOrder) => (await rows(o)).filter((r) => r.closedAt === null);
+        const ASKED = [{ kind: "exception", status: "exception_open", requestedVia: "staff", reasonCode: "asked_in_time_not_cancelled" }];
+
+        it("staff pressed in time, and TravelDesk refused the cancel: a manager gets the question too", async () => {
+          const { o, id } = await inTime("desk-in-time-refused");
+          await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancel_refused", closedAt: new Date() } });
+          expect(await service().advance((await row(id)) as never)).toBe("refused");
+          expect(await row(id)).toMatchObject({ status: "refused", reasonCode: "cancel_refused", closedAt: expect.any(Date) });
+          expect(await question(o)).toMatchObject(ASKED);
+          // Another run changes nothing.
+          await service().advanceOpen(EVERY);
+          expect(await question(o)).toHaveLength(1);
+          expect(await refunds(o)).toEqual([]);
+        });
+
+        it("staff pressed in time, and the call failed: by hand, then a manager; a cancel that lands later takes the question's place", async () => {
+          const { o, id } = await inTime("desk-in-time-failed");
+          await prisma.supplierJob.updateMany({ where: { supplierBookingId: o.bookingId! }, data: { status: "succeeded" } });
+          await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "outcome_unknown" } });
+          await service().advance((await row(id)) as never);
+          await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "confirmed", errorCode: "cancel_unknown_not_cancelled" } });
+          const later = (ms: number) => () => new Date(Date.now() + ms);
+          expect(await service({ now: later(60_000) }).advance((await row(id)) as never)).toBe("requested");
+          // Sent before, so its ticket stays hidden; the client asked in time all the same.
+          expect(cancelMayHaveLanded((await row(id)).eligibility)).toBe(true);
+          expect((await queue.orderDetail(as("ops"), o.reference))!.items[0].manualCancellation).toMatchObject({ percent: 100, askedInTime: true });
+
+          expect(await refuse(o, id)).toEqual({ ...REFUSED, questionId: expect.any(String) });
+          const [asked] = await question(o);
+          expect(asked).toMatchObject(ASKED[0]);
+          expect(asked.eligibility).not.toHaveProperty("handedOverAtUtc");
+
+          const td = travelDesk({ kind: "found", snapshot: await snapshot(o) });
+          await service({ ...td.overrides, now: later(1.1 * 3_600_000) }).advanceOpen({ max: 0, manual: { max: 0, ms: 60_000 } });
+          expect(await row(asked.id)).toMatchObject({ status: "exception_closed", reasonCode: "replaced_by_full_cancel" });
+          expect(await question(o)).toMatchObject([{ kind: "supported", status: "requested", reasonCode: "cancelled_after_end" }]);
+          expect(await refunds(o)).toEqual([]);
         });
 
         it("inside the free window it is an ordinary full cancel, and a declined ask gives nothing later", async () => {

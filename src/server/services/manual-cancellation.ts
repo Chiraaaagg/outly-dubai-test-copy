@@ -100,6 +100,19 @@ export function askedInTime(eligibility: unknown): boolean {
 }
 
 /**
+ * Whether the full refund is owed because the client of a Desk booking asked
+ * our team while cancelling was free: a request with the mark above, or a
+ * cancel staff made in time, which TravelDesk then refused or never got. Read
+ * from the stored facts, which only such a client's request leaves behind.
+ */
+export function clientAskedWhileFree(eligibility: unknown): boolean {
+  if (askedInTime(eligibility)) return true;
+  if (typeof eligibility !== "object" || eligibility === null) return false;
+  const { clientAskedAt: asked, freeCancellationUntilUtc: until } = eligibility as { clientAskedAt?: unknown; freeCancellationUntilUtc?: unknown };
+  return typeof asked === "string" && typeof until === "string" && Date.parse(asked) < Date.parse(until);
+}
+
+/**
  * Whether an open request says that TravelDesk may have cancelled the booking
  * already, although it still reads `confirmed` here. A refund step is always
  * below 100%, so a manual request at 100% is one whose API cancel was sent

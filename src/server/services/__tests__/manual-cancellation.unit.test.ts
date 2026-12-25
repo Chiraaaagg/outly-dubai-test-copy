@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { askedInTime, askedInTimeSnapshot, cancelMayHaveLanded, handedOverSnapshot, lateCancelFound, lateReadDue, manualLockSnapshot, readManualLock, requestRefundMinor, withoutLateReads } from "../manual-cancellation";
+import { askedInTime, askedInTimeSnapshot, cancelMayHaveLanded, clientAskedWhileFree, handedOverSnapshot, lateCancelFound, lateReadDue, manualLockSnapshot, readManualLock, requestRefundMinor, withoutLateReads } from "../manual-cancellation";
 
 /** The lock of a cancellation TravelDesk operations make by hand (doc 32): it fails closed. */
 
@@ -48,6 +48,18 @@ describe("cancelMayHaveLanded", () => {
       expect(cancelMayHaveLanded(v)).toBe(true);
     }
     for (const v of [null, {}, full, { ...full, askedInTime: true }, { ...inTime, lockedPercent: 75 }, { ...inTime, mode: "auto" }]) expect(askedInTime(v)).toBe(false);
+  });
+});
+
+describe("clientAskedWhileFree", () => {
+  it("the mark, or an ask stored before the free deadline, also once the request was handed to our team", () => {
+    const ask = (clientAskedAt: unknown, over = {}) => ({ ...full, clientAskedAt, ...over });
+    const BEFORE = "2030-01-14T05:59:59.999Z";
+    expect(clientAskedWhileFree({ ...manualLockSnapshot(100, UNTIL), ...askedInTimeSnapshot() })).toBe(true);
+    expect(clientAskedWhileFree(ask(BEFORE))).toBe(true);
+    expect(clientAskedWhileFree(ask(BEFORE, { ...manualLockSnapshot(100, null), ...handedOverSnapshot(new Date(UNTIL)) }))).toBe(true);
+    // On the deadline or later, an ordinary request, or anything unreadable.
+    for (const v of [ask("2030-01-14T06:00:00.000Z"), ask("soon"), ask(null), ask(BEFORE, { freeCancellationUntilUtc: null }), full, null, "x"]) expect(clientAskedWhileFree(v)).toBe(false);
   });
 });
 

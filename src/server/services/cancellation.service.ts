@@ -17,7 +17,7 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import { isSagaBookedOrigin, type Tristate } from "../suppliers/booking-port";
 import { capabilityService } from "./capability.service";
 import { itemPayableMinor } from "./order.service";
-import { askedInTime, ASKED_IN_TIME_REASON, askedInTimeSnapshot, cancelMayHaveLanded, CANCELLED_AFTER_END_REASON, handedOverSnapshot, lateReadDue, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, manualLockSnapshot, NOT_MANUAL_SQL, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_WAIT_REASONS, REPLACED_REASON, requestRefundMinor, SHORT_REFUND_REASON, withoutLateReads, type RefundWaitReason } from "./manual-cancellation";
+import { askedInTime, ASKED_IN_TIME_REASON, askedInTimeSnapshot, cancelMayHaveLanded, CANCELLED_AFTER_END_REASON, clientAskedWhileFree, handedOverSnapshot, lateReadDue, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, manualLockSnapshot, NOT_MANUAL_SQL, readManualLock, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_WAIT_REASONS, REPLACED_REASON, requestRefundMinor, SHORT_REFUND_REASON, withoutLateReads, type RefundWaitReason } from "./manual-cancellation";
 import { bookingAccountId, supplierBookingService, type HandCancelCheck, type HandCancelDeps } from "./supplier-booking.service";
 import { currentRefundStep, partialRefundMinor, readRefundSteps, type RefundStep, type RefundSteps } from "@/lib/refund-steps";
 import type { CancellationIneligibleReason, CancellationRequestStatus, CancellationView } from "@/lib/customer-status";
@@ -508,8 +508,8 @@ export type ManualCheckResult = { ok: true; outcome: ManualCheckOutcome; refundM
  * it still booked, so nothing changed; `check` says what the read found.
  */
 export type ManualRefusalResult =
-  /** `managerDecides`: the client had asked in time, so a manager was asked what they get back (`askAboutRefund`). */
-  | { ok: true; outcome: "refused"; created: boolean; managerDecides?: true }
+  /** `questionId`: the client had asked in time, so a manager was asked what they get back, with this request (`askAboutRefund`). */
+  | { ok: true; outcome: "refused"; created: boolean; questionId?: string }
   | { ok: true; outcome: "cancelled"; refundMinor: string | null; currency: Currency }
   | { ok: false; reason: "not_found" | "not_open" }
   | { ok: false; reason: "unclear"; check: Exclude<ManualCheckOutcome, "cancelled" | "still_booked" | "not_open"> };
@@ -615,19 +615,20 @@ async function auditDeskFile(tx: Tx, actor: Actor, action: DeskFileAction, order
 }
 
 /**
- * A client who asked in time was promised the full refund (`askedInTime`), and
- * our team just ended that request without a cancellation. The booking stands,
- * so no money moves by itself. A question to a manager takes the request's
- * place, so the client's case is not lost. Call in the transaction that closed
- * it. False: not such a request, and nothing was opened.
+ * A client who asked in time is owed the full refund (`clientAskedWhileFree`),
+ * and that request just ended without a cancellation: our team ended it, or
+ * TravelDesk refused the cancel. The booking stands, so no money moves by
+ * itself. A question to a manager takes the request's place, so the client's
+ * case is not lost. Call in the transaction that closed it. Returns the
+ * question's id; null: not such a request, and nothing was opened.
  */
-export async function askAboutRefund(tx: Tx, actor: Actor, ended: { id: string; orderId: string; orderItemId: string; supplierBookingId: string | null; eligibility: unknown }, now: Date): Promise<boolean> {
-  if (!askedInTime(ended.eligibility)) return false;
+export async function askAboutRefund(tx: Tx, actor: Actor, ended: { id: string; orderId: string; orderItemId: string; supplierBookingId: string | null; eligibility: unknown }, now: Date): Promise<string | null> {
+  if (!clientAskedWhileFree(ended.eligibility)) return null;
   // Without the lock: this one asks a person and fixes no amount.
-  const { mode: _m, lockedPercent: _p, lockedStepUntilUtc: _u, askedInTime: _a, ...facts } = ended.eligibility as Record<string, Prisma.InputJsonValue>;
+  const { mode: _m, lockedPercent: _p, lockedStepUntilUtc: _u, askedInTime: _a, handedOverAtUtc: _h, ...facts } = ended.eligibility as Record<string, Prisma.InputJsonValue>;
   const id = uuidv7();
   await tx.cancellationRequest.create({
-    data: { id, orderId: ended.orderId, orderItemId: ended.orderItemId, supplierBookingId: ended.supplierBookingId, kind: "exception", status: "exception_open", requestedVia: "staff", eligibility: facts, reasonCode: ASKED_IN_TIME_REASON, attentionRequiredAt: now, createdAt: now, updatedAt: now },
+    data: { id, orderId: ended.orderId, orderItemId: ended.orderItemId, supplierBookingId: ended.supplierBookingId, kind: "exception", status: "exception_open", requestedVia: "staff", eligibility: { ...facts, endedRequestId: ended.id }, reasonCode: ASKED_IN_TIME_REASON, attentionRequiredAt: now, createdAt: now, updatedAt: now },
   });
   await auditFieldChanges(
     actor,
@@ -637,7 +638,7 @@ export async function askAboutRefund(tx: Tx, actor: Actor, ended: { id: string; 
     tx,
   );
   await auditDeskFile(tx, actor, "desk.refund_question", ended.orderId, { orderItemId: ended.orderItemId, requestId: id });
-  return true;
+  return id;
 }
 
 export function createCancellationService(overrides: Partial<CancellationDeps> = {}) {
@@ -943,14 +944,21 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
   async function refuseManual(actor: Actor, input: { orderId: string; requestId: string }): Promise<ManualRefusalResult> {
     namedStaff(actor, true);
     const row = await manualRequest(input);
-    const alreadyRefused = async () => (await prisma.cancellationRequest.count({ where: { id: input.requestId, status: "refused", reasonCode: MANUAL_REFUSED_REASON } })) > 0;
-    if (row && (await alreadyRefused())) return { ok: true, outcome: "refused", created: false };
+    /** The answer to a repeated press, with the question the first one opened. Null: not refused yet. */
+    const refusedBefore = async (): Promise<ManualRefusalResult | null> => {
+      const ended = await prisma.cancellationRequest.findFirst({ where: { id: input.requestId, status: "refused", reasonCode: MANUAL_REFUSED_REASON }, select: { orderItemId: true } });
+      if (!ended) return null;
+      const question = await prisma.cancellationRequest.findFirst({ where: { orderItemId: ended.orderItemId, kind: "exception", eligibility: { path: ["endedRequestId"], equals: input.requestId } }, select: { id: true } });
+      return { ok: true, outcome: "refused", created: false, ...(question ? { questionId: question.id } : {}) };
+    };
+    const before = row && (await refusedBefore());
+    if (before) return before;
     const read = await readManual(actor, row);
     if (!row || !read.ok) return { ok: false, reason: "not_found" };
     const goesAhead: ManualRefusalResult = { ok: true, outcome: "cancelled", refundMinor: read.refundMinor, currency: read.currency };
     if (read.outcome === "cancelled") return goesAhead;
     // Another press may have ended it while this one was reading.
-    if (read.outcome === "not_open") return (await alreadyRefused()) ? { ok: true, outcome: "refused", created: false } : { ok: false, reason: "not_open" };
+    if (read.outcome === "not_open") return (await refusedBefore()) ?? { ok: false, reason: "not_open" };
     if (read.outcome !== "still_booked") return { ok: false, reason: "unclear", check: read.outcome };
     const now = deps.now();
     const result = await prisma.$transaction(async (tx): Promise<ManualRefusalResult> => {
@@ -963,9 +971,12 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       }
       await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refused", reasonCode: MANUAL_REFUSED_REASON, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
       await auditManual(tx, actor, "order.cancel_supplier_refused", row, ["attentionRequiredAt", "closedAt", "reasonCode", "status"]);
-      return { ok: true, outcome: "refused", created: true, ...((await askAboutRefund(tx, actor, row, now)) ? { managerDecides: true as const } : {}) };
+      const questionId = await askAboutRefund(tx, actor, row, now);
+      return { ok: true, outcome: "refused", created: true, ...(questionId ? { questionId } : {}) };
     }, TX_OPTIONS);
-    if (result.ok && result.outcome === "refused" && result.created) emitEvent("cancellation.refused", { requestId: row.id });
+    if (!result.ok || result.outcome !== "refused") return result;
+    if (!result.created) return (await refusedBefore()) ?? result;
+    emitEvent("cancellation.refused", { requestId: row.id });
     return result;
   }
 
@@ -1454,9 +1465,13 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
 
     if (state === "cancelled") return openItemRefund(row);
     if (state === "cancel_refused") {
-      const to = await set("refused", { reasonCode: "cancel_refused", closedAt: now });
+      await prisma.$transaction(async (tx) => {
+        const closed = await tx.cancellationRequest.updateMany({ where: { id: row.id, status: row.status, closedAt: null }, data: { status: "refused", reasonCode: "cancel_refused", closedAt: now, updatedAt: now } });
+        // Staff pressed in time for a client who asked in time, and TravelDesk said no all the same.
+        if (closed.count) await askAboutRefund(tx, SYSTEM_ACTOR, row, now);
+      }, TX_OPTIONS);
       emitEvent("cancellation.refused", { requestId: row.id });
-      return to;
+      return "refused";
     }
     if (readManualLock(row.eligibility)) {
       // Doc 32: never sent through the API. It waits for our team while the booking is live; any other state is for a human.

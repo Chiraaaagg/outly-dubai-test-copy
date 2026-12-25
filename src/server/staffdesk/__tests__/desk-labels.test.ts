@@ -378,7 +378,7 @@ describe("words and pace", () => {
     expect(historyText("desk.payment_cancel_requested", { orderId: "o1" })).toBe("Asked to cancel the payment");
     expect(historyText("desk.payment_cancelled", { orderId: "o1" })).toBe("Payment cancelled");
     expect(historyText("desk.cancel_requested", { orderId: "o1" })).toBe("Cancellation requested");
-    expect(historyText("desk.cancel_exception_requested", { orderId: "o1" })).toBe("Cancellation requested outside the free period");
+    expect(historyText("desk.cancel_exception_requested", { orderId: "o1" })).toBe("Asked our team to cancel");
     expect(historyText("desk.refund_opened", { orderId: "o1" })).toBe("Refund started");
     expect(historyText("desk.cancel_handed_to_staff", { orderId: "o1" })).toBe("TravelDesk did not cancel it online. Our team asks them to cancel it by hand");
     expect(historyText("desk.cancelled_after_end", { orderId: "o1" })).toBe("TravelDesk cancelled it after the request was ended. A manager has to start the refund");

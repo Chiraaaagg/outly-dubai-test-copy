@@ -510,7 +510,7 @@ const HISTORY: Record<string, string> = {
   "desk.authorisation_revoked": "Permission to book taken back",
   "desk.authorisation_revoke_refused": "Too late to stop the booking",
   "desk.cancel_requested": "Cancellation requested",
-  "desk.cancel_exception_requested": "Cancellation requested outside the free period",
+  "desk.cancel_exception_requested": "Asked our team to cancel",
   // The money is on its way, not back yet.
   "desk.supplier_cancelled": "TravelDesk cancelled the booking",
   "desk.supplier_refused_cancel": "TravelDesk refused the cancellation",

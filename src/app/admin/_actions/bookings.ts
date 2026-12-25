@@ -213,7 +213,9 @@ export async function refuseManualCancelAction(_prev: ManualCancelResult | null,
       throw Errors.conflict(r.reason === "unclear" ? REFUSAL_UNCLEAR_TEXT[r.check] : "This request is not open any more. Nothing changed.");
     }
     if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}`, ended: true, requestId: input.requestId };
-    const saved = r.managerDecides ? "Saved. The booking stays as it is. The client asked in time, so a manager now decides about the refund." : "Saved. The booking stays as it is and nothing is refunded. Tell the client.";
-    return { message: r.created ? saved : "Already saved as refused.", ended: true, requestId: input.requestId };
+    const decides = "The client asked in time, so a manager now decides about the refund.";
+    // The question is the item's newest request now, and the page shows an answer only beside that one.
+    if (r.questionId) return { message: `${r.created ? "Saved. The booking stays as it is." : "Already saved as refused."} ${decides}`, ended: true, requestId: r.questionId };
+    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused.", ended: true, requestId: input.requestId };
   });
 }
