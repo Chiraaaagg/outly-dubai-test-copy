@@ -83,7 +83,8 @@ import {
   walletSpendable,
   type WalletFigures,
 } from "../suppliers/wallet-funds";
-import { NOT_MANUAL_SQL, readManualLock, SHORT_REFUND_REASON } from "./manual-cancellation";
+import { CANCELLED_AFTER_REFUSAL_REASON, NOT_MANUAL_SQL, readManualLock, SHORT_REFUND_REASON } from "./manual-cancellation";
+import { bookingStands, WAS_CONFIRMED } from "./booking-stands";
 import { APPROVAL_TTL_MS, canonicalPayload, OPERATION_PERMISSION, privilegedPayloadHash } from "./approval.service";
 
 /**
@@ -1699,9 +1700,12 @@ export const supplierBookingService = {
    * late acceptance (CR-B1-2). When the order item already has another live
    * attempt, the row only gets attention and a liability alert.
    *
+   * A booking whose cancellation the supplier had refused and that it now shows
+   * cancelled is marked cancelled and flagged (`cancelledAfterRefusal`).
+   *
    * The window covers our open rows, rows closed in the last
-   * `recentClosedMs` (default 14 days) and rows flagged for attention, plus 7
-   * days back and 90 ahead. Older closed rows the supplier lists under our
+   * `recentClosedMs` (default 14 days), rows flagged for attention and refused
+   * cancellations whose activity is still ahead, plus 7 days back and 90 ahead. Older closed rows the supplier lists under our
    * reference are loaded and checked for late acceptance; the rest of them
    * are counted in `skippedClosed`. It never runs while a mutation lease is
    * held on the supplier (SUP-6).
@@ -1722,7 +1726,7 @@ export const supplierBookingService = {
         supplierId: supplier.id,
         environment: deps.environment,
         // closed_at is stamped from the wall clock, so it is compared with the wall clock.
-        OR: [{ closedAt: null }, { closedAt: { gte: new Date(Date.now() - (opts.recentClosedMs ?? RECONCILE_RECENT_CLOSED_MS)) } }, { attentionRequiredAt: { not: null } }],
+        OR: [{ closedAt: null }, { closedAt: { gte: new Date(Date.now() - (opts.recentClosedMs ?? RECONCILE_RECENT_CLOSED_MS)) } }, { attentionRequiredAt: { not: null } }, { state: "cancel_refused", serviceDate: { gte: new Date(now.getTime() - 86_400_000) } }],
       },
     });
     let lo = isoDate(new Date(now.getTime() - 7 * 86_400_000));
@@ -1758,6 +1762,7 @@ export const supplierBookingService = {
     const issues: ReconcileIssue[] = [];
     const lateAccepted: { b: SupplierBooking; t: SupplierSnapshot }[] = [];
     const failedAfterConfirm: SupplierBooking[] = [];
+    const cancelledLater: { b: SupplierBooking; t: SupplierSnapshot }[] = [];
     const matched = new Set<string>();
     const issue = (kind: ReconcileIssueKind, b: SupplierBooking | null, t: SupplierSnapshot | null) =>
       issues.push({ kind, bookingId: b?.id ?? null, supplierBookingId: t?.ref ?? b?.supplierBookingId ?? null, reference: t?.bookingReference ?? b?.clientRef ?? null, ours: b?.state ?? null, theirs: t?.status ?? null });
@@ -1794,6 +1799,7 @@ export const supplierBookingService = {
       }
       const expected = EXPECTED_STATUS[b.state];
       if (expected && !expected.includes(t.status)) issue("status_mismatch", b, t);
+      if (b.state === "cancel_refused" && t.status === "CANCELLED") cancelledLater.push({ b, t });
       // Same amount rule and tolerance as confirmation (SUP-1).
       if ((b.state === "confirmed" || HOLDING.includes(b.state)) && b.chargedNetMinor !== null && (t.chargedNetMinor === null || !withinChargeTolerance(t.chargedNetMinor, b.chargedNetMinor))) {
         issue("amount_mismatch", b, t);
@@ -1831,6 +1837,10 @@ export const supplierBookingService = {
         data: { attentionRequiredAt: now, errorCode: EXTERNAL_FAILED_AFTER_CONFIRM_CODE, errorMessage: "The external provider shows a confirmed booking as failed or in progress" },
       });
       if (flagged.count) await writeEvent(prisma, b.id, "attention", { detail: { via: "reconcile", reason: EXTERNAL_FAILED_AFTER_CONFIRM_CODE } });
+    }
+
+    for (const { b, t } of cancelledLater) {
+      if (!moved.has(b.id)) await this.cancelledAfterRefusal(b.id, t, "reconcile", { now: () => now, supplierCode: code });
     }
 
     let reblocked = 0;
@@ -3403,14 +3413,50 @@ export const supplierBookingService = {
 
   /**
    * One read of a booking whose cancellation request our team has ended. It
-   * changes nothing on the booking: with no open request, a `cancelled` one
-   * would say that no refund is due. The caller opens a new request.
+   * changes nothing on a confirmed booking: with no open request, a
+   * `cancelled` one would say that no refund is due. The caller opens a new
+   * request. One whose later cancellation TravelDesk refused can have no new
+   * request, so that one is marked here (`cancelledAfterRefusal`).
    */
   async cancelledSinceEnd(bookingId: string, deps: HandCancelDeps): Promise<HandCancelCheck> {
     const b = await prisma.supplierBooking.findUnique({ where: { id: bookingId } });
-    if (!b || b.state !== "confirmed" || !b.supplierBookingId) return "not_open";
+    if (!b || !["confirmed", "cancel_refused"].includes(b.state) || !b.supplierBookingId) return "not_open";
     const s = await this.readForHandCancel(b, deps);
-    return typeof s === "string" ? s : "cancelled";
+    if (typeof s === "string") return s;
+    if (b.state === "cancel_refused") return this.cancelledAfterRefusal(b.id, s, "late_read", { now: deps.now ?? (() => new Date()), supplierCode: deps.supplierCode ?? TRAVELDESK_SUPPLIER_CODE });
+    return "cancelled";
+  },
+
+  /**
+   * TravelDesk refused to cancel a booking it had confirmed, and a read now
+   * shows this same booking cancelled. It becomes `cancelled`, which hides its
+   * ticket everywhere, and is flagged for our team.
+   *
+   * No money moves. What the client gets back after a refusal is for a person
+   * to decide, so the move commits only while nothing automatic would refund:
+   * the order's saga is at rest (`SAGA_AT_REST`) and no supported request is
+   * open. Otherwise the next read tries again. A hold that was never confirmed
+   * stays as it is: the saga follows that one.
+   */
+  async cancelledAfterRefusal(bookingId: string, s: SupplierSnapshot, via: "reconcile" | "late_read", opts: { now: () => Date; supplierCode: string }): Promise<"cancelled" | "payment_open" | "not_open" | "unknown"> {
+    return prisma.$transaction(async (tx) => {
+      const [saga] = await tx.$queryRaw<{ state: string }[]>`
+        SELECT s.state::text AS state FROM payment_sagas s JOIN supplier_bookings b ON b.order_id = s.order_id WHERE b.id = ${bookingId}::uuid FOR SHARE OF s`;
+      const open = await tx.$queryRaw<unknown[]>`SELECT 1 FROM cancellation_requests WHERE supplier_booking_id = ${bookingId}::uuid AND kind = 'supported' AND closed_at IS NULL FOR UPDATE`;
+      await tx.$queryRaw`SELECT 1 FROM supplier_bookings WHERE id = ${bookingId}::uuid FOR UPDATE`;
+      const b = await tx.supplierBooking.findUniqueOrThrow({ where: { id: bookingId }, include: { events: WAS_CONFIRMED } });
+      if (b.state !== "cancel_refused" || !bookingStands(b)) return "not_open";
+      if (s.status !== "CANCELLED" || !isSameBooking(b, s)) return "unknown";
+      if (open.length || !saga || !SAGA_AT_REST.includes(saga.state)) return "payment_open";
+      const t = opts.now();
+      const moved = await transitionWithEvent(
+        b,
+        "cancelled",
+        { ...responseData(s), errorCode: CANCELLED_AFTER_REFUSAL_REASON, errorMessage: "TravelDesk refused our cancellation and shows the booking cancelled now", cancelledAt: t, attentionRequiredAt: t },
+        { tx, detail: { via, reason: CANCELLED_AFTER_REFUSAL_REASON, supplierStatus: s.status, rawStatus: s.rawStatus }, wallet: { snapshot: s, supplierCode: opts.supplierCode, at: t } },
+      );
+      return moved ? "cancelled" : "not_open";
+    }, TX_OPTIONS);
   },
 
   /** Tells staff that the refund under way may be too low (cancellation.service.ts, `flagShortRefund`). They clear it like any booking flag. */

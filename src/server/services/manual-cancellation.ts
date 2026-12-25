@@ -59,6 +59,8 @@ export function lateCancelFound(r: { reasonCode: string | null; eligibility: unk
 export const REPLACED_REASON = "replaced_by_full_cancel";
 /** A request that paid its lower percent, while a full cancel of the same booking had been sent before it. A person decides on the rest. */
 export const SHORT_REFUND_REASON = "refund_short_of_full_cancel";
+/** TravelDesk refused our cancellation and shows the booking cancelled after all. A person decides what the client gets back. */
+export const CANCELLED_AFTER_REFUSAL_REASON = "cancelled_after_refusal";
 
 /** The snapshot keys of a request TravelDesk operations must make by hand. No amounts. */
 export function manualLockSnapshot(percent: number, stepUntilUtc: string | null) {

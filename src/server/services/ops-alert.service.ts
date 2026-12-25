@@ -9,6 +9,7 @@ import { emitEvent } from "../lib/structured-events";
 import type { OpsAlertContext, OpsAlertDigestContext, TemplateContext } from "../notifications/templates";
 import { notificationService, type DispatchResult } from "./notification.service";
 import { urgentAt, visitDeadlineLevel } from "./document.service";
+import { CANCELLED_AFTER_REFUSAL_REASON } from "./manual-cancellation";
 import { quoteBudgetIncidents } from "./quote-budget-alert";
 import { AUTH_PAUSE_MS, BREAKER_THRESHOLD, breakerPauseMs } from "../crm/crm.worker";
 import { crmReturnIncidents } from "../crm/crm.return.alerts";
@@ -303,6 +304,8 @@ export function bookingReason(b: { state: string; errorCode: string | null; atte
   // Review 89 B6-06: any flag on an external-route booking still waiting on its supplier (a read dead-letter sets a
   // bare one). The query selects external-route rows only for this clause, so internal attempts alert as before.
   if (b.state === "awaiting_external" && b.attention) return "external_confirmation_attention";
+  // Cancelled at the operator after it had refused our cancel: a person decides what the client gets back.
+  if (b.errorCode === CANCELLED_AFTER_REFUSAL_REASON && b.attention) return CANCELLED_AFTER_REFUSAL_REASON;
   if (b.state === "manual_review") return "manual_review";
   if (b.state === "cancel_refused") return "cancel_refused";
   // Past its first recovery search: still unknown (or proven not found yet), a human must look.
@@ -422,7 +425,7 @@ export async function collectOpsIncidents(since: Date, now: Date, limit = COLLEC
     FROM supplier_bookings b LEFT JOIN orders o ON o.id = b.order_id
     WHERE (
         (b.error_code IN ('late_acceptance', 'late_acceptance_duplicate', 'charged_amount_mismatch', 'reservation_slot_mismatch', 'funds_unverified',
-            'external_confirmation_handoff', 'external_booking_failed', 'external_hold_unusable', 'external_unconfirmed_at_start', 'external_reservation_released', 'external_failed_after_confirm') AND b.attention_required_at IS NOT NULL)
+            'external_confirmation_handoff', 'external_booking_failed', 'external_hold_unusable', 'external_unconfirmed_at_start', 'external_reservation_released', 'external_failed_after_confirm', ${CANCELLED_AFTER_REFUSAL_REASON}) AND b.attention_required_at IS NOT NULL)
         OR (b.state = 'awaiting_external' AND b.attention_required_at IS NOT NULL AND b.external_route IS TRUE)
         OR b.state IN ('manual_review', 'cancel_refused', 'not_found_unresolved')
         OR (b.state = 'outcome_unknown' AND b.recovery_searches >= 1)

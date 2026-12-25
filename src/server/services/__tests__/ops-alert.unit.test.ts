@@ -33,6 +33,8 @@ describe("which bookings need staff", () => {
     ["charged amount mismatch on a hold", { state: "awaiting_payment", errorCode: "charged_amount_mismatch", attention: true, recoverySearches: 0 }, "charged_amount_mismatch"],
     ["a mismatch staff already cleared", { state: "awaiting_payment", errorCode: "charged_amount_mismatch", attention: false, recoverySearches: 0 }, null],
     ["cancel_refused", { state: "cancel_refused", errorCode: "cancel_refused", attention: false, recoverySearches: 0 }, "cancel_refused"],
+    ["cancelled at the operator after it had refused our cancel", { state: "cancelled", errorCode: "cancelled_after_refusal", attention: true, recoverySearches: 0 }, "cancelled_after_refusal"],
+    ["the same once staff cleared it", { state: "cancelled", errorCode: "cancelled_after_refusal", attention: false, recoverySearches: 0 }, null],
     ["late acceptance", { state: "outcome_unknown", errorCode: "late_acceptance", attention: true, recoverySearches: 0 }, "late_acceptance"],
     ["late acceptance on a duplicate", { state: "cancelled", errorCode: "late_acceptance_duplicate", attention: true, recoverySearches: 0 }, "late_acceptance"],
     ["a confirmed booking", { state: "confirmed", errorCode: null, attention: false, recoverySearches: 0 }, null],

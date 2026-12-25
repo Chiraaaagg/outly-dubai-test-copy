@@ -50,6 +50,13 @@ describe("a cancelled booking on the payment page (doc 32)", () => {
     }
   });
 
+  it("that TravelDesk cancelled without a request of ours: no refund is promised, and it is not being booked", () => {
+    const o = order("fulfilled", [{ state: "cancelled", confirmed: true }]);
+    o.paymentSaga!.payment!.refunds = [];
+    expect(paidStateOf(o, false)).toBe("cancelled");
+    expect(PAY_STATE_TEXT.cancelled.body).not.toMatch(/started/);
+  });
+
   it("that was confirmed first is cancelled, with no word of a full refund", () => {
     for (const saga of ["fulfilled", "refund_pending", "refunded"]) expect(paidStateOf(order(saga, [{ state: "cancelled", confirmed: true }]), false), saga).toBe("cancelled_refunding");
     expect(paidStateOf(order("fulfilled", [{ state: "cancelled" }, { state: "cancelled", confirmed: true }]), false)).toBe("cancelled_refunding");

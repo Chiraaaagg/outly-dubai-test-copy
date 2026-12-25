@@ -4,10 +4,15 @@ import { quietPollMs } from "@/lib/quiet-poll";
 
 const MINUTE = 60_000;
 
-/** An open cancellation can move at any moment, so it is asked for more often. Otherwise as every quiet page, and null once the activity is over. */
+/**
+ * An open cancellation can move at any moment, so it is asked for more often. Once the activity is over nothing hurries:
+ * such a request can stay open for days, and is looked at now and then. Otherwise as every quiet page, and null once over.
+ */
 export function freshDelayMs(waiting: boolean, unchangedMs: number, lastDay: string | null, now: number): number | null {
-  if (waiting) return unchangedMs < 10 * MINUTE ? 15_000 : MINUTE;
-  return quietPollMs(unchangedMs, lastDay, now);
+  const quiet = quietPollMs(unchangedMs, lastDay, now);
+  if (!waiting) return quiet;
+  if (quiet === null) return 5 * MINUTE;
+  return unchangedMs < 10 * MINUTE ? 15_000 : MINUTE;
 }
 
 type Field = { type: string; value: string; checked?: boolean; defaultChecked?: boolean; options?: ArrayLike<{ defaultSelected: boolean }>; selectedIndex?: number };

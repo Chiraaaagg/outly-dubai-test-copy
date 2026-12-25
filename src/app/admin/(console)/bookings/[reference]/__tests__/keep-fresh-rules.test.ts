@@ -5,8 +5,9 @@ const MINUTE = 60_000;
 const NOW = Date.parse("2026-12-23T10:00:00.000Z");
 
 describe("how often an open order page looks for changes", () => {
-  it("every 15 seconds while a cancellation waits, then every minute, also after the activity", () => {
-    expect([0, 9, 10, 600].map((m) => freshDelayMs(true, m * MINUTE, "2026-12-01", NOW))).toEqual([15_000, 15_000, MINUTE, MINUTE]);
+  it("every 15 seconds while a cancellation waits, then every minute, and every 5 minutes once the activity is over", () => {
+    expect([0, 9, 10, 600].map((m) => freshDelayMs(true, m * MINUTE, "2026-12-25", NOW))).toEqual([15_000, 15_000, MINUTE, MINUTE]);
+    expect([0, 10, 600].map((m) => freshDelayMs(true, m * MINUTE, "2026-12-01", NOW))).toEqual([5 * MINUTE, 5 * MINUTE, 5 * MINUTE]);
   });
 
   it("otherwise quietly, and not at all once the activity is over", () => {

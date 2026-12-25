@@ -287,6 +287,8 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   if (refundStarted) return refunding;
   // An admin closed a stopped order after its money was cleared.
   if (o.status === "cancelled") return back;
+  // Cancelled at the operator without a request of ours: neither "we're confirming it" nor "your refund started" is true.
+  if (wasBooked) return "cancelled";
   return "paid";
 }
 

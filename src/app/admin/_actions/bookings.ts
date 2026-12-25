@@ -8,7 +8,7 @@ import { parseWith } from "@/server/lib/http";
 import { authService } from "@/server/services/auth.service";
 import { fmtMinor } from "@/app/admin/_components/desk/format";
 import { cancellationService, type ManualCheckOutcome, type ManualRefusalResult } from "@/server/services/cancellation.service";
-import { approvalEnvironment, detailStamp, OPS_QUEUE_PERMISSION, opsQueueService, REFETCH_REASONS, type ResolutionResult } from "@/server/services/ops-queue.service";
+import { approvalEnvironment, OPS_QUEUE_PERMISSION, opsQueueService, REFETCH_REASONS, type ResolutionResult } from "@/server/services/ops-queue.service";
 import { form, runAction, type ActionResult } from "./result";
 
 /**
@@ -44,11 +44,11 @@ function refreshPaths(reference: string | undefined) {
 /** Optional, only used to refresh the detail page. */
 const referenceField = z.string().trim().max(40).optional();
 
-/** The stamp of what the order page would show this person now (`detailStamp`). */
+/** The stamp of the order page as it would be now (`pageStamp`). */
 export async function bookingPageStampAction(reference: string): Promise<ActionResult<{ stamp: string }>> {
   return runAction(async () => {
     const { actor } = await authService.requireCookies(OPS_QUEUE_PERMISSION);
-    return { stamp: detailStamp(await opsQueueService.orderDetail(actor, parseWith(z.string().trim().min(1).max(40), reference))) };
+    return { stamp: await opsQueueService.pageStamp(actor, parseWith(z.string().trim().min(1).max(40), reference)) };
   });
 }
 

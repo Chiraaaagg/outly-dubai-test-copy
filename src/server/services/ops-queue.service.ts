@@ -16,7 +16,7 @@ import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
 import { BOOKING_STANDS, BOOKING_STANDS_SQL } from "./booking-stands";
-import { CANCELLED_AFTER_END_REASON, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { CANCELLED_AFTER_END_REASON, CANCELLED_AFTER_REFUSAL_REASON, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -515,7 +515,7 @@ function bookingSource(v: Viewer, where: Prisma.SupplierBookingWhereInput, since
         select: { id: true, state: true, errorCode: true, attentionRequiredAt: true, updatedAt: true, serviceDate: true, order: { select: orderSelect(v) }, orderItem: { select: ITEM_SELECT } },
       });
       return rows.map((b) =>
-        row(v, "supplier_booking", { id: b.id, state: b.state, since: (since === "attentionRequiredAt" ? b.attentionRequiredAt : null) ?? b.updatedAt, detail: b.errorCode === SHORT_REFUND_REASON ? CANCELLATION_REASON_LABEL[SHORT_REFUND_REASON]! : b.errorCode, attentionAt: b.attentionRequiredAt, order: b.order, item: b.orderItem, serviceDate: b.serviceDate }),
+        row(v, "supplier_booking", { id: b.id, state: b.state, since: (since === "attentionRequiredAt" ? b.attentionRequiredAt : null) ?? b.updatedAt, detail: bookingReasonText(b) ?? b.errorCode, attentionAt: b.attentionRequiredAt, order: b.order, item: b.orderItem, serviceDate: b.serviceDate }),
       );
     },
   };
@@ -613,6 +613,7 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Check with TravelDesk to start the refund",
   [REPLACED_REASON]: "Replaced: TravelDesk made the full cancellation, so the request for the full refund goes on instead",
   [SHORT_REFUND_REASON]: "Refund is lower than the full one. A cancellation with a full refund was sent first. Check if the client is owed the rest",
+  [CANCELLED_AFTER_REFUSAL_REASON]: "TravelDesk now shows this booking cancelled. Check what the client is owed",
   [REFUND_OUTSIDE_REASON]: "Money was already refunded at the payment provider",
   cancel_near_deadline: "Cancellation deadline is close",
   cancel_near_start: "Activity starts soon",
@@ -624,6 +625,10 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   handled_by_staff_cancel: "Our team cancelled it for the client",
   [MANUAL_CLOSED_REASON]: "Closed by our team without a clear answer from TravelDesk",
 };
+
+/** What staff read instead of a booking's code while its flag asks them to act; null for every other code. */
+const bookingReasonText = (b: { errorCode: string | null; attentionRequiredAt: Date | null }): string | null =>
+  b.attentionRequiredAt && (b.errorCode === SHORT_REFUND_REASON || b.errorCode === CANCELLED_AFTER_REFUSAL_REASON) ? CANCELLATION_REASON_LABEL[b.errorCode]! : null;
 
 /** Codes that ask for something only while the request waits on TravelDesk. The code itself stays on the row for good. */
 const WAITING_REASONS: readonly string[] = [MANUAL_CANCEL_REASON, CANCELLED_AFTER_END_REASON, "cancel_near_deadline", "cancel_near_start"];
@@ -953,8 +958,8 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
     // `desk`: sold on the staff Desk, with its Desk file; null for every other order.
     order: { ...orderPublic, contact, desk: isDesk ? { fileId: sourceInquiryId } : null },
     items: items.map((i) => ({ ...i, originLabel: originLabel(i.fulfilmentOrigin), staffCancellation: offers.get(i.id) ?? null, manualCancellation: manual.get(i.id) ?? null })),
-    // `stands`: its ticket is good (`bookingStands`).
-    bookings: bookings.map((b) => ({ ...b, stands: standing.some((s) => s.id === b.id) })),
+    // `stands`: its ticket is good (`bookingStands`). `reason`: the code in words, while staff have to act on it.
+    bookings: bookings.map((b) => ({ ...b, reason: bookingReasonText(b), stands: standing.some((s) => s.id === b.id) })),
     sagas,
     refunds,
     remedies,
@@ -982,8 +987,28 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
 
 export type OrderOpsDetail = NonNullable<Awaited<ReturnType<typeof loadOrderDetail>>>;
 
-/** One short text for everything the order page shows this person. An open page asks for it, and reloads itself once it differs. */
-export const detailStamp = (detail: OrderOpsDetail | null): string => sha256Hex(JSON.stringify(detail));
+/**
+ * One short text that changes when a row behind the order page does. An open page asks for it and reloads itself once it
+ * differs, so it is one small query and not the page's own read. Rows without a time of change give what can change on them.
+ */
+async function loadPageStamp(reference: string, now: Date): Promise<string> {
+  const rows = await prisma.$queryRaw<{ v: string }[]>`
+    WITH o AS (SELECT id, status, updated_at FROM orders WHERE reference = ${reference})
+    SELECT concat_ws(' ', id, status, updated_at) AS v FROM o
+    UNION ALL SELECT concat_ws(' ', id, status) FROM order_items WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, updated_at) FROM supplier_bookings WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, updated_at) FROM payment_sagas WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, status, captured_minor, refunded_minor) FROM payments WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', r.id, r.updated_at) FROM refunds r JOIN order_items i ON i.id = r.order_item_id WHERE i.order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, updated_at) FROM customer_remedies WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, updated_at) FROM cancellation_requests WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, updated_at) FROM supplier_documents WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT concat_ws(' ', id, status, attempt, attention_required_at) FROM notifications WHERE order_id = (SELECT id FROM o)
+    UNION ALL SELECT id::text FROM privileged_approvals
+      WHERE operation = ${RESOLUTION} AND status = 'pending' AND expires_at > ${now} AND payload->>'orderId' = (SELECT id::text FROM o)
+    ORDER BY v`;
+  return sha256Hex(rows.map((r) => r.v).join("\n"));
+}
 
 /* ---------------------------------------------------------------------------
  * Privileged resolution
@@ -1208,6 +1233,12 @@ export const opsQueueService = {
     requirePermission(actor, OPS_QUEUE_PERMISSION);
     if (typeof reference !== "string" || reference.length === 0 || reference.length > 40) return null;
     return loadOrderDetail(actor, reference, opts.now ?? new Date());
+  },
+
+  /** Whether an open order page is still up to date (`loadPageStamp`). For whoever may open the page. */
+  async pageStamp(actor: Actor, reference: string, opts: { now?: Date } = {}): Promise<string> {
+    requirePermission(actor, OPS_QUEUE_PERMISSION);
+    return loadPageStamp(reference, opts.now ?? new Date());
   },
 
   /**

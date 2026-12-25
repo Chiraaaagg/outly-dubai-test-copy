@@ -1295,13 +1295,14 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
   /**
    * The late reads of the requests our team ended (refused or closed) while the
    * booking stood. When TravelDesk shows one cancelled, the first cancel landed
-   * after all: our team gets a new request (`openAfterEnd`).
+   * after all: our team gets a new request (`openAfterEnd`). A later cancel
+   * TravelDesk refused under its policy does not end these reads.
    */
   async function readEnded(stop: () => boolean): Promise<void> {
     const now = deps.now();
     const rows = await prisma.$queryRaw<{ id: string; order_id: string; order_item_id: string; supplier_booking_id: string; eligibility: unknown; closed_at: Date }[]>`
       SELECT cr."id", cr."order_id", cr."order_item_id", cr."supplier_booking_id", cr."eligibility", cr."closed_at"
-      FROM "cancellation_requests" cr JOIN "supplier_bookings" b ON b."id" = cr."supplier_booking_id" AND b."state" = 'confirmed'
+      FROM "cancellation_requests" cr JOIN "supplier_bookings" b ON b."id" = cr."supplier_booking_id" AND b."state" IN ('confirmed', 'cancel_refused')
       WHERE cr."kind" = 'supported' AND cr."status" = 'refused' AND cr."reason_code" IN (${MANUAL_REFUSED_REASON}, ${MANUAL_CLOSED_REASON})
         AND (cr."eligibility"->'handedOverAtUtc') IS NOT NULL
         AND (cr."closed_at" > ${new Date(now.getTime() - 3 * 86_400_000)} OR cr."eligibility"->>'serviceStartUtc' > ${now.toISOString()})
@@ -1313,7 +1314,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       try {
         const outcome = await lateRead(row, now, async (engine) => {
           const seen = await supplierBookingService.cancelledSinceEnd(row.supplierBookingId, engine);
-          // Before the read is kept: if this fails, the read is made again.
+          // Before the read is kept: if this fails, the read is made again. Opens nothing for a booking no longer confirmed.
           if (seen === "cancelled") await openAfterEnd(row, now);
           return seen;
         });

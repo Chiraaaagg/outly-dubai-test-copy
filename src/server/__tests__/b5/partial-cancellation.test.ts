@@ -5,6 +5,7 @@ import { cleanupCustomerRows, forbiddenKeys, instantOrder, setupCustomerFixtures
 import { SYSTEM_ACTOR, type Actor } from "@/server/lib/actor";
 import { resetEnvCache } from "@/server/lib/env";
 import { ROLE_PERMISSIONS, type RoleCode } from "@/server/lib/permissions";
+import { manualLockSnapshot } from "@/server/services/manual-cancellation";
 import type { HandCancelDeps } from "@/server/services/supplier-booking.service";
 import type { ReadOutcome, SupplierSnapshot } from "@/server/suppliers/booking-port";
 import { readLimits } from "@/server/suppliers/read-budget";
@@ -277,7 +278,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       await tx.$executeRaw`DELETE FROM supplier_booking_events WHERE supplier_booking_id = ANY(${bookingIds}::uuid[])`;
     });
     await prisma.$executeRaw`DELETE FROM supplier_account_leases WHERE supplier_id = ${fx.supplierId}::uuid`;
-    await prisma.setting.deleteMany({ where: { OR: [{ key: { startsWith: `supplier_budget.${CODE}.` } }, { key: "cancellation.manual_cursor" }] } });
+    await prisma.setting.deleteMany({ where: { OR: [{ key: { startsWith: `supplier_budget.${CODE}.` } }, { key: "cancellation.manual_cursor" }, { key: `supplier_reconcile.${CODE}.test` }] } });
     // Also the refunds of the second items made here, which the fixtures do not know.
     await prisma.cancellationRequest.deleteMany({ where: { orderId: { in: fx.orders.map((o) => o.id) } } });
     await prisma.customerRemedy.deleteMany({ where: { orderId: { in: fx.orders.map((o) => o.id) } } });
@@ -1089,6 +1090,42 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       }
     });
 
+    it("the ticket email waits while a cancel that was sent has no answer, and goes out once the booking stands", async () => {
+      const { uuidv7 } = await import("@/server/lib/ids");
+      const { emailAdapter } = await import("@/server/notifications/email.adapter");
+      const { notificationService } = await import("@/server/services/notification.service");
+      const send = vi.spyOn(emailAdapter, "send").mockImplementation((async () => ({ kind: "sent", providerId: "zz-sent" })) as never);
+      process.env.NOTIFICATION_RECIPIENT_ALLOWLIST = "@outlyy.test";
+      resetEnvCache();
+      try {
+        const o = await stepped("email-unanswered");
+        await prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: o.bookingId!, kind: "state_change", fromState: "awaiting_payment", toState: "confirmed" } });
+        const state = (to: "cancelling" | "cancel_unverified" | "outcome_unknown" | "confirmed") => prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: to, closedAt: to === "confirmed" ? new Date() : null } });
+        const email = () => prisma.notification.findFirstOrThrow({ where: { orderId: o.id, event: "TICKETS_READY" } });
+        const sweep = async (h: number) => notificationService.retryFailed(50, LATER(h * HOUR)(), { ids: [(await email()).id] });
+        const held = { status: "failed", providerError: "retryable:cancellation_check", attempt: 1, attentionRequiredAt: null };
+
+        await state("cancelling");
+        await notificationService.onTicketsReady({ orderId: o.id, orderItemId: o.itemId, documentVersion: 1 });
+        expect(await email()).toMatchObject(held);
+        for (const [h, to] of [[1, "cancelling"], [2, "cancel_unverified"], [3, "outcome_unknown"]] as const) {
+          await state(to);
+          await sweep(h);
+          expect(await email(), to).toMatchObject(held);
+        }
+        expect(send).not.toHaveBeenCalled();
+        await state("confirmed");
+        await sweep(4);
+        expect(await email()).toMatchObject({ status: "sent" });
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally {
+        send.mockRestore();
+        if (savedEnv.NOTIFICATION_RECIPIENT_ALLOWLIST === undefined) delete process.env.NOTIFICATION_RECIPIENT_ALLOWLIST;
+        else process.env.NOTIFICATION_RECIPIENT_ALLOWLIST = savedEnv.NOTIFICATION_RECIPIENT_ALLOWLIST;
+        resetEnvCache();
+      }
+    });
+
     it("the ticket is not offered while TravelDesk may have cancelled it, and is back once it is clear that it stands", async () => {
       const { ticketAccess } = await import("@/server/services/capability.service");
       const { uuidv7 } = await import("@/server/lib/ids");
@@ -1252,6 +1289,114 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
     it("a hold that was never confirmed has no ticket anywhere, although a time of confirmation is stored", async () => {
       const b = await refusedByPolicy("policy-hold", "reserved");
       expect(await readers(b)).toEqual({ fulfilment: "not_applicable", files: 0, opens: false, admin: false, read: "CONFLICT", email: { status: "suppressed", reason: "not_booked" }, sent: 0 });
+    });
+
+    /** One reconciliation run in which TravelDesk lists this booking alone. */
+    async function reconciled(o: InstantOrder, over: Parameters<typeof snapshot>[1] = {}) {
+      const snapshots = [await snapshot(o, over)];
+      const adapter = { listWindow: async () => ({ snapshots, complete: false }), funds: async () => null, account: async () => ({ accountId: null }) } as never;
+      return engine.reconcile({ adapter, environment: "test", supplierCode: CODE, readLimits: readLimits(1_000) });
+    }
+    const REASON = "TravelDesk now shows this booking cancelled. Check what the client is owed";
+
+    it("cancelled at TravelDesk later: the ticket is hidden everywhere, staff are told, and no money moves by itself", async () => {
+      const b = await refusedByPolicy("policy-later", "confirmed");
+      const { o } = b;
+      const { uuidv7 } = await import("@/server/lib/ids");
+      // The client asked our team after the refusal. Refused long ago too, so only the activity ahead keeps it in the run.
+      const ask = uuidv7();
+      await prisma.cancellationRequest.create({ data: { id: ask, orderId: o.id, orderItemId: o.itemId, supplierBookingId: o.bookingId, kind: "exception", status: "exception_open", requestedVia: "customer", eligibility: {} } });
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { closedAt: new Date(Date.now() - 40 * 86_400_000) } });
+
+      // Still booked there, or another booking: nothing changes.
+      await reconciled(o, { status: "CONFIRMED", rawStatus: 2 });
+      await reconciled(o, { bookingReference: "OUTTD-ZZOTHER" });
+      expect((await booking(o)).state).toBe("cancel_refused");
+
+      expect((await reconciled(o)).skipped).toBeNull();
+      expect(await booking(o)).toMatchObject({ state: "cancelled", errorCode: "cancelled_after_refusal", cancelledAt: expect.any(Date), attentionRequiredAt: expect.any(Date), closedAt: expect.any(Date) });
+      expect(await readers(b)).toEqual({ fulfilment: "not_applicable", files: 0, opens: false, admin: false, read: "CONFLICT", email: { status: "suppressed", reason: "booking_cancelled" }, sent: 0 });
+      expect((await queue.orderDetail(as("ops"), o.reference))!.bookings[0].reason).toBe(REASON);
+
+      // Every way a refund could start by itself, with the client's question open and closed.
+      const wake = async () => {
+        const s = await sagaOn(o);
+        await s.saga.notifier.bookingChanged(o.itemId, "cancelled");
+        await s.saga.advance(o.sagaId);
+        await service().advanceOpen(EVERY);
+        await reconciled(o);
+      };
+      await wake();
+      expect(await row(ask)).toMatchObject({ status: "exception_open", closedAt: null });
+      await prisma.cancellationRequest.update({ where: { id: ask }, data: { status: "exception_closed", reasonCode: "handled_offline", closedAt: new Date() } });
+      await wake();
+      expect(await refunds(o)).toEqual([]);
+      expect(await prisma.customerRemedy.count({ where: { orderItemId: o.itemId } })).toBe(0);
+
+      // Staff settled it: the flag is cleared like any other, and the next runs do not raise it again.
+      const flag = (await booking(o)).attentionRequiredAt!;
+      expect(await prisma.$transaction((tx) => engine.clearAttention(tx, o.bookingId!, { orderId: o.id, expectedAttentionAt: flag, actorId: ops.id, reasonCode: "handled_offline", approvalId: uuidv7() }))).toBe("cleared");
+      await reconciled(o);
+      expect(await booking(o)).toMatchObject({ state: "cancelled", attentionRequiredAt: null });
+      expect((await queue.orderDetail(as("ops"), o.reference))!.bookings[0].reason).toBeNull();
+    });
+
+    it("not while something automatic would refund it, and not for a hold that was never confirmed", async () => {
+      const { uuidv7 } = await import("@/server/lib/ids");
+      const open = await refusedByPolicy("policy-later-open", "confirmed");
+      const id = uuidv7();
+      await prisma.cancellationRequest.create({ data: { id, orderId: open.o.id, orderItemId: open.o.itemId, supplierBookingId: open.o.bookingId, kind: "supported", status: "cancelling", requestedVia: "customer", eligibility: {} } });
+      await reconciled(open.o);
+      expect((await booking(open.o)).state).toBe("cancel_refused");
+      // The progress step ends the refused request, and the next run may mark the booking.
+      await service().advance((await row(id)) as never);
+      expect(await row(id)).toMatchObject({ status: "refused", closedAt: expect.any(Date) });
+      await prisma.paymentSaga.update({ where: { id: open.o.sagaId }, data: { state: "confirm_pending" } });
+      await reconciled(open.o);
+      expect((await booking(open.o)).state).toBe("cancel_refused");
+      await prisma.paymentSaga.update({ where: { id: open.o.sagaId }, data: { state: "fulfilled" } });
+      await reconciled(open.o);
+      expect((await booking(open.o)).state).toBe("cancelled");
+      expect(await refunds(open.o)).toEqual([]);
+
+      const hold = await refusedByPolicy("policy-later-hold", "reserved");
+      await reconciled(hold.o);
+      expect(await booking(hold.o)).toMatchObject({ state: "cancel_refused", attentionRequiredAt: null });
+    });
+
+    it("the late read of an earlier request finds it too, and opens no new request", async () => {
+      const { uuidv7 } = await import("@/server/lib/ids");
+      const o = await stepped("policy-later-read");
+      const move = (fromState: string, toState: string) => prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: o.bookingId!, kind: "state_change", fromState, toState } });
+      await move("awaiting_payment", "confirmed");
+      const at = new Date(Date.now() - 2 * 3_600_000);
+      const id = uuidv7();
+      await prisma.cancellationRequest.create({
+        data: { id, orderId: o.id, orderItemId: o.itemId, supplierBookingId: o.bookingId, kind: "supported", status: "refused", reasonCode: "supplier_refused_manual", requestedVia: "customer", closedAt: at, eligibility: { ...manualLockSnapshot(100, null), handedOverAtUtc: at.toISOString(), serviceStartUtc: STEPS.startUtc } },
+      });
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancel_refused", closedAt: new Date() } });
+      const td = travelDesk({ kind: "found", snapshot: await snapshot(o) });
+      await service(td.overrides).advanceOpen(EVERY);
+      expect(await booking(o)).toMatchObject({ state: "cancelled", errorCode: "cancelled_after_refusal", attentionRequiredAt: expect.any(Date) });
+      expect(await rows(o)).toHaveLength(1);
+      await service(td.overrides).advanceOpen(EVERY);
+      expect(await refunds(o)).toEqual([]);
+      expect(td.cancelCall).not.toHaveBeenCalled();
+    });
+
+    it("the order page's stamp stays the same until a row behind the page changes", async () => {
+      const o = await stepped("page-stamp");
+      const stamp = () => queue.pageStamp(as("ops"), o.reference);
+      const first = await stamp();
+      expect(await stamp()).toBe(first);
+      expect(await queue.pageStamp(as("ops"), "OUT-ZZ-NONE")).not.toBe(first);
+      await reconciled(o, { status: "CONFIRMED", rawStatus: 2 });
+      expect(await stamp()).toBe(first);
+      const r = await cancel(o, 75);
+      const asked = await stamp();
+      expect(asked).not.toBe(first);
+      await prisma.cancellationRequest.update({ where: { id: (r as { requestId: string }).requestId }, data: { attentionRequiredAt: null } });
+      expect(await stamp()).not.toBe(asked);
     });
 
     it("the manager reads that TravelDesk refused, not to send it to a manager", async () => {

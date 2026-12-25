@@ -17,7 +17,6 @@ import {
   EVIDENCE_MAX,
   OPS_QUEUE_PERMISSION,
   REFETCH_REASONS,
-  detailStamp,
   opsQueueService,
   originLabel,
   stateLabel,
@@ -101,6 +100,8 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
   } catch {
     notFound();
   }
+  // Before the page's own read, so a change in between is found by the next question.
+  const stamp = await opsQueueService.pageStamp(actor, reference);
   const detail = await opsQueueService.orderDetail(actor, reference);
   if (!detail) notFound();
 
@@ -131,7 +132,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
   const bookingColumns: DataColumn<Booking>[] = [
     { key: "attempt", header: "Try", cell: (b) => <span className="tnum">{b.attempt}</span> },
     { key: "state", header: "State", cell: (b) => <State source="supplier_booking" state={b.state} attention={b.attentionRequiredAt} /> },
-    { key: "code", header: "Last code", cell: (b) => <span className="font-mono text-2xs">{b.errorCode ?? "—"}</span> },
+    { key: "code", header: "Last code", cell: (b) => (b.reason ? <span className="text-xs">{b.reason}</span> : <span className="font-mono text-2xs">{b.errorCode ?? "—"}</span>) },
     { key: "env", header: "Environment", cell: (b) => b.environment },
     { key: "ref", header: "References", cell: (b) => <span className="font-mono text-2xs">{b.clientRef}{b.supplierBookingId ? ` · ${b.supplierBookingId}` : ""}</span> },
     { key: "updated", header: "Updated", cell: (b) => <span className="text-xs">{fmtDateTime(b.updatedAt)}</span> },
@@ -154,7 +155,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
 
   return (
     <div className="space-y-5">
-      <KeepFresh reference={order.reference} stamp={detailStamp(detail)} waiting={detail.cancellations.some((c) => !c.closedAt)} lastDay={detail.items.at(-1)?.serviceDate.slice(0, 10) ?? null} />
+      <KeepFresh reference={order.reference} stamp={stamp} waiting={detail.cancellations.some((c) => !c.closedAt)} lastDay={detail.items.at(-1)?.serviceDate.slice(0, 10) ?? null} />
       <PageHeader
         title={`Order ${order.reference}`}
         sub={
