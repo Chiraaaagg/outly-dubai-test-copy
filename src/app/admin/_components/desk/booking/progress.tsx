@@ -69,7 +69,8 @@ export function Progress({ view, phase, now, runner, mainButton }: { view: DeskF
           <Ticket view={view} mainButton={mainButton} />
         </>
       ) : (
-        <Alert tone={slow ? "warning" : "info"} title={slow ? status.label.next : TELL[phase].title}>
+        <Alert tone={slow ? "warning" : "info"} title={slow ? status.label.text : TELL[phase].title}>
+          {slow ? <p className="mb-1.5">{status.label.next}</p> : null}
           <p>You can tell the client: &quot;{TELL[phase].say}&quot;</p>
           <p className="mt-1.5">You can start the next client. This one stays on the list.</p>
         </Alert>

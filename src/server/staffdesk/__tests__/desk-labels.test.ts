@@ -27,7 +27,7 @@ const NO_TICKET = { openedAt: null, chatOpenedAt: null, emailedAt: null };
 const file = (over: Partial<DeskFacts> = {}): DeskFacts => ({ movedToManual: false, refusal: null, check: null, requestedAt: null, approval: null, link: null, order: null, ticket: NO_TICKET, ...over });
 const check = (over: Partial<NonNullable<DeskFacts["check"]>> = {}) => ({ quoteId: "q1", totalMinor: 62_500, totalAedMinor: 62_500, checkedAt: at(-2), expiresAt: at(8), ...over });
 const link = (over: Partial<DeskLinkFacts> = {}): DeskLinkFacts => ({ id: "l1", issuedAt: at(-10), expiresAt: at(42), pressedAt: null, closedAt: null, closeReason: null, noSeats: false, ...over });
-const item = (over: Partial<DeskItemFacts> = {}): DeskItemFacts => ({ booking: null, flagged: false, confirmedAt: null, ticketIssued: false, ticketReadyAt: null, cancel: null, ...over });
+const item = (over: Partial<DeskItemFacts> = {}): DeskItemFacts => ({ booking: null, flagged: false, confirmedAt: null, wasConfirmed: false, ticketIssued: false, ticketReadyAt: null, cancel: null, ...over });
 const order = (over: Partial<DeskOrderFacts> = {}): DeskOrderFacts => ({
   id: "o1",
   quoteId: "q1",
@@ -46,7 +46,7 @@ const order = (over: Partial<DeskOrderFacts> = {}): DeskOrderFacts => ({
   changedAt: at(-5),
   ...over,
 });
-const booked = (over: Partial<DeskItemFacts> = {}) => item({ booking: "confirmed", confirmedAt: at(-1), ...over });
+const booked = (over: Partial<DeskItemFacts> = {}) => item({ booking: "confirmed", confirmedAt: at(-1), wasConfirmed: true, ...over });
 const ready = (minutes = -1) => booked({ ticketIssued: true, ticketReadyAt: at(minutes) });
 
 function read(f: DeskFacts, over: Partial<DeskLabelContext> = {}) {
@@ -181,8 +181,7 @@ describe("Pending is never booked and never free to book again", () => {
 
   it.each(["outcome_unknown", "not_found_unresolved", "manual_review", "cancel_unverified", "cancel_refused"])("attention: %s, whatever the money did", (booking) => {
     for (const saga of ["captured", "confirm_pending", "refund_pending", "released", "refunded", "fulfilled"]) {
-      // A refused cancellation of a confirmed booking is known: the booking stands (see "an open cancellation").
-      if (booking === "cancel_refused" && saga === "fulfilled") continue;
+      // `cancel_refused` here is a hold that was never confirmed; a confirmed booking stands (see "an open cancellation").
       const { stage, label } = read(paid({ saga, items: [item({ booking })] }));
       expect(stage.phase).toBe("attention");
       expect(label.text).toBe("Outcome unknown");
@@ -299,21 +298,33 @@ describe("an open cancellation (doc 32)", () => {
     expect(text(sale(item({ booking: "manual_review", cancel: waiting() })))).toBe("Outcome unknown");
   });
 
-  it("TravelDesk refused it: the booking stands, a manager decides, and no ticket is offered", () => {
-    for (const cancel of [null, waiting(), waiting({ kind: "asked" })]) {
-      const f = sale(item({ booking: "cancel_refused", confirmedAt: at(-60), cancel }));
-      const { stage, ctx, label } = read(f, { manager: true });
-      expect(stage).toMatchObject({ phase: "attention", twist: "cancel_refused" });
-      expect(label).toEqual({ text: "Cancellation refused, booking stands", tone: "warning", next: "Decide the next step with operations. The ticket can't be opened here, ask operations for it", rank: 0 });
-      expect(read(f).label).toMatchObject({ next: "Call a manager. The ticket can't be opened here, ask operations for it", rank: 1 });
-      expect(ticketWaits(stage, ctx)).toBe(false);
-      expect(isWaiting(stage, f.order)).toBe(true);
-      expect(saleLabel(f.order!, NO_TICKET, NOW).text).toBe("Cancellation refused, booking stands");
+  it("TravelDesk refused it: the booking and its ticket stand, and the label says why", () => {
+    for (const cancel of [null, waiting()]) {
+      for (const [i, phase, next] of [
+        [ready(-20), "ticket_ready", "Tell the client. The ticket stays good: print it or send it in the chat"],
+        [booked(), "confirmed", "Tell the client. The ticket is not here yet"],
+      ] as const) {
+        const f = sale({ ...i, booking: "cancel_refused", cancel });
+        expect(stageOf(f, NOW)).toMatchObject({ phase, twist: "cancel_refused" });
+        expect(read(f, { manager: true }).label).toEqual({ text: "Cancellation refused, booking stands", tone: "warning", next, rank: 1 });
+        expect(saleLabel(f.order!, NO_TICKET, NOW).text).toBe("Cancellation refused, booking stands");
+      }
     }
+    // Then the client asked our team: that is the open question now, and the ticket stays.
+    const asked = read(sale({ ...ready(), booking: "cancel_refused", cancel: waiting({ kind: "asked" }) }));
+    expect(asked.stage).toMatchObject({ phase: "ticket_ready", twist: "client_asked" });
+  });
+
+  it("a hold TravelDesk would not take back was never booked: no ticket, although a time of confirmation is stored", () => {
+    const { stage, ctx, label } = read(sale(item({ booking: "cancel_refused", confirmedAt: at(-60) })));
+    expect(stage).toMatchObject({ phase: "attention", twist: null });
+    expect(label.text).toBe("Outcome unknown");
+    expect(ticketWaits(stage, ctx)).toBe(false);
   });
 
   it("a refusal proves nothing without the full charge, or beside an unclear item", () => {
-    const refused = item({ booking: "cancel_refused" });
+    const refused = ready();
+    refused.booking = "cancel_refused";
     expect(text(paid({ saga: "fulfilled", captured: false, items: [refused] }))).toBe("Outcome unknown");
     expect(text(paid({ saga: "fulfilled", items: [refused, item({ booking: "cancel_unverified" })] }))).toBe("Outcome unknown");
   });

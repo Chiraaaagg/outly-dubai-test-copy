@@ -4,7 +4,7 @@ import { z } from "zod";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
 import { Errors } from "../lib/errors";
 import { env } from "../lib/env";
-import { hmacFor } from "../lib/crypto";
+import { hmacFor, sha256Hex } from "../lib/crypto";
 import { auditFieldChanges } from "../lib/audit";
 import { hasPermission, requirePermission, type Actor } from "../lib/actor";
 import type { Permission } from "../lib/permissions";
@@ -15,7 +15,8 @@ import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config"
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
 import { cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
-import { CANCELLED_AFTER_END_REASON, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { BOOKING_STANDS, BOOKING_STANDS_SQL } from "./booking-stands";
+import { CANCELLED_AFTER_END_REASON, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -563,8 +564,8 @@ function documentSource(v: Viewer, where: Prisma.SupplierDocumentWhereInput, sin
 }
 
 /**
- * Missing tickets: ticket documents of a confirmed order-item booking that
- * are still pending or incomplete, or whose latest version failed or was
+ * Missing tickets: ticket documents of an order-item booking that stands
+ * (`bookingStands`), that are still pending or incomplete, or whose latest version failed or was
  * quarantined (a newer version supersedes an older failure).
  */
 function missingTicketSource(v: Viewer): Source {
@@ -572,7 +573,7 @@ function missingTicketSource(v: Viewer): Source {
     count: async () => {
       const [r] = await prisma.$queryRaw<{ n: number }[]>`
         SELECT count(*)::int AS n FROM supplier_documents d JOIN supplier_bookings b ON b.id = d.supplier_booking_id
-        WHERE b.state = 'confirmed' AND b.order_item_id IS NOT NULL AND d.kind IN ('ticket_codes', 'tickets_pdf', 'voucher_pdf')
+        WHERE ${BOOKING_STANDS_SQL} AND b.order_item_id IS NOT NULL AND d.kind IN ('ticket_codes', 'tickets_pdf', 'voucher_pdf')
           AND (d.status IN ('pending', 'incomplete') OR (d.status IN ('failed', 'quarantined') AND NOT EXISTS (
             SELECT 1 FROM supplier_documents n WHERE n.supplier_booking_id = d.supplier_booking_id AND n.kind = d.kind AND n.version > d.version)))`;
       return r?.n ?? 0;
@@ -580,7 +581,7 @@ function missingTicketSource(v: Viewer): Source {
     list: async (take) => {
       const ids = await prisma.$queryRaw<{ id: string }[]>`
         SELECT d.id FROM supplier_documents d JOIN supplier_bookings b ON b.id = d.supplier_booking_id
-        WHERE b.state = 'confirmed' AND b.order_item_id IS NOT NULL AND d.kind IN ('ticket_codes', 'tickets_pdf', 'voucher_pdf')
+        WHERE ${BOOKING_STANDS_SQL} AND b.order_item_id IS NOT NULL AND d.kind IN ('ticket_codes', 'tickets_pdf', 'voucher_pdf')
           AND (d.status IN ('pending', 'incomplete') OR (d.status IN ('failed', 'quarantined') AND NOT EXISTS (
             SELECT 1 FROM supplier_documents n WHERE n.supplier_booking_id = d.supplier_booking_id AND n.kind = d.kind AND n.version > d.version)))
         ORDER BY d.created_at ASC, d.id ASC LIMIT ${take}`;
@@ -808,6 +809,9 @@ type StaffCancellationOffer =
   /** `canAskManager`: the exception request ("Send to a manager") is open to them. */
   | { allowed: false; message: string; canAskManager: boolean };
 
+/** Instead of "Send to a manager": TravelDesk has answered, and whoever reads this is the manager. */
+const CANCEL_REFUSED_TEXT = "TravelDesk refused to cancel it. The booking and its ticket stand.";
+
 /**
  * The cancel offer of each Desk item that has no open request, for staff who
  * hold both permissions the cancel needs. The client's own open request about
@@ -815,7 +819,7 @@ type StaffCancellationOffer =
  * the step it fixed (`clientAskedAt`). Items sold any other way get none:
  * staff cannot cancel those here. `staffRequest` decides again on the press.
  */
-async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds: ReadonlySet<string>, now: Date): Promise<Map<string, StaffCancellationOffer>> {
+async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds: ReadonlySet<string>, refusedIds: ReadonlySet<string>, now: Date): Promise<Map<string, StaffCancellationOffer>> {
   const out = new Map<string, StaffCancellationOffer>();
   if (!hasPermission(actor, "orders.cancel") || !hasPermission(actor, "refunds.initiate")) return out;
   for (const [itemId, facts] of await loadCancellationFacts(orderId)) {
@@ -825,13 +829,14 @@ async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds
     // Not confirmed (or cancelled already): there is nothing to offer. Nor to ask a manager, when the client asked already.
     if (offer.kind === "none" || (open && offer.kind === "not_eligible")) continue;
     if (offer.kind === "eligible" || offer.kind === "partial") out.set(itemId, { allowed: true, percent: offer.kind === "partial" ? offer.percent : 100, refundMinor: offer.refundMinor, currency: offer.currency, untilUtc: offer.untilUtc, fixedByClient: Date.parse(offer.untilUtc) <= now.getTime() });
+    else if (facts.booking && refusedIds.has(facts.booking.id)) out.set(itemId, { allowed: false, message: CANCEL_REFUSED_TEXT, canAskManager: false });
     else out.set(itemId, { allowed: false, message: STAFF_CANCELLATION_REFUSAL_TEXT[staffCancellationRefusal(offer) ?? "not_supported"], canAskManager: offer.exceptionAllowed });
   }
   return out;
 }
 
-/** An open manual cancellation (doc 32) as staff see it: what the client was promised, when that step ends (null once it is over), and whether TravelDesk already shows it cancelled. */
-type ManualCancellation = { requestId: string; percent: number | null; refundMinor: string | null; currency: string; stepUntilUtc: string | null; supplierRef: string | null; supplierCancelled: boolean };
+/** An open manual cancellation (doc 32) as staff see it: what the client was promised, when that step ends (null once it is over), whether TravelDesk already shows it cancelled here, and `late`: TravelDesk is known to have cancelled it, and only our check is missing. */
+type ManualCancellation = { requestId: string; percent: number | null; refundMinor: string | null; currency: string; stepUntilUtc: string | null; supplierRef: string | null; supplierCancelled: boolean; late: boolean };
 
 /**
  * The manual requests still waiting on TravelDesk, by order item. Built here
@@ -840,7 +845,7 @@ type ManualCancellation = { requestId: string; percent: number | null; refundMin
  */
 async function manualCancellations(
   orderId: string,
-  requests: { id: string; orderItemId: string; supplierBookingId: string | null; status: string; eligibility: unknown }[],
+  requests: { id: string; orderItemId: string; supplierBookingId: string | null; status: string; reasonCode: string | null; eligibility: unknown }[],
   bookings: { id: string; state: string; clientRef: string; supplierBookingId: string | null }[],
   now: Date,
 ): Promise<Map<string, ManualCancellation>> {
@@ -863,6 +868,7 @@ async function manualCancellations(
       stepUntilUtc: r.lock.stepUntilUtc && Date.parse(r.lock.stepUntilUtc) > now.getTime() ? r.lock.stepUntilUtc : null,
       supplierRef: booking ? (booking.supplierBookingId ?? booking.clientRef) : null,
       supplierCancelled: booking?.state === "cancelled",
+      late: lateCancelFound(r),
     });
   }
   return out;
@@ -877,7 +883,7 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   const linkNoticeIds = (await prisma.orderAccountLink.findMany({ where: { orderId: order.id, notificationId: { not: null } }, select: { notificationId: true } }))
     .map((l) => l.notificationId)
     .filter((id): id is string => Boolean(id));
-  const [items, bookings, sagas, refunds, remedies, requests, documents, notifications, wallet, pending] = await Promise.all([
+  const [items, bookings, sagas, refunds, remedies, requests, documents, notifications, wallet, pending, standing] = await Promise.all([
     prisma.orderItem.findMany({ where: { orderId: order.id }, select: itemDetailSelect(v), orderBy: { serviceDate: "asc" } }),
     prisma.supplierBooking.findMany({ where: { orderId: order.id }, select: bookingDetailSelect(v), orderBy: [{ orderItemId: "asc" }, { attempt: "asc" }] }),
     prisma.paymentSaga.findMany({
@@ -925,13 +931,16 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
       select: { id: true, payload: true, requestedBy: true, requestedAt: true, expiresAt: true, requester: { select: { fullName: true } } },
       orderBy: { requestedAt: "asc" },
     }),
+    // Asked apart from the events above, which are only the newest ones.
+    prisma.supplierBooking.findMany({ where: { orderId: order.id, ...BOOKING_STANDS }, select: { id: true, state: true } }),
   ]);
 
   const isDesk = items.some((i) => i.fulfilmentOrigin === "staff_desk");
   const cancellations = requests.map(({ eligibility, ...c }) => ({ ...c, reason: cancellationReason({ ...c, eligibility }, bookings.find((b) => b.id === c.supplierBookingId)?.state) }));
   const manual = await manualCancellations(order.id, requests, bookings, now);
   const openItemIds = new Set(cancellations.filter((c) => c.closedAt === null).map((c) => c.orderItemId));
-  const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, now) : new Map<string, StaffCancellationOffer>();
+  const refusedIds = new Set(standing.filter((b) => b.state === "cancel_refused").map((b) => b.id));
+  const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, refusedIds, now) : new Map<string, StaffCancellationOffer>();
 
   const { leadPhone, sourceInquiryId, ...orderRest } = order as typeof order & { leadName?: string; leadEmail?: string | null };
   const contact = v.pii ? { name: (order as { leadName?: string }).leadName ?? null, phone: leadPhone, email: (order as { leadEmail?: string | null }).leadEmail ?? null, masked: false } : maskedContact(leadPhone);
@@ -944,7 +953,8 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
     // `desk`: sold on the staff Desk, with its Desk file; null for every other order.
     order: { ...orderPublic, contact, desk: isDesk ? { fileId: sourceInquiryId } : null },
     items: items.map((i) => ({ ...i, originLabel: originLabel(i.fulfilmentOrigin), staffCancellation: offers.get(i.id) ?? null, manualCancellation: manual.get(i.id) ?? null })),
-    bookings,
+    // `stands`: its ticket is good (`bookingStands`).
+    bookings: bookings.map((b) => ({ ...b, stands: standing.some((s) => s.id === b.id) })),
     sagas,
     refunds,
     remedies,
@@ -971,6 +981,9 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
 }
 
 export type OrderOpsDetail = NonNullable<Awaited<ReturnType<typeof loadOrderDetail>>>;
+
+/** One short text for everything the order page shows this person. An open page asks for it, and reloads itself once it differs. */
+export const detailStamp = (detail: OrderOpsDetail | null): string => sha256Hex(JSON.stringify(detail));
 
 /* ---------------------------------------------------------------------------
  * Privileged resolution

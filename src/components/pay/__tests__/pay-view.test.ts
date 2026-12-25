@@ -148,6 +148,27 @@ it("a cancellation in progress is neither booked nor cancelled, and promises no 
   expect(isPayLinkView(view("cancelling", { summary: SUMMARY }))).toBe(true);
 });
 
+it("a cancellation that is being checked says so, and not to use the ticket", () => {
+  const html = render(view("cancel_checking", { summary: SUMMARY }));
+  const t = text(html);
+  expect(t).toContain("We're checking your cancellation");
+  expect(t).toContain("If you have a ticket, please don't use it.");
+  expect(t).not.toMatch(/You're booked|is cancelled|in progress|full|[\u2013\u2014]/i);
+  expect(html).not.toContain("<button");
+  expect(isPayLinkView(view("cancel_checking", { summary: SUMMARY }))).toBe(true);
+});
+
+it("after a refused cancellation the client reads that the booking stands, on the page and aloud", () => {
+  for (const state of ["booked", "ticket_ready"] as const) {
+    const refused = view(state, { cancelRefused: true });
+    for (const words of [text(render(refused)), payAnnouncement({ kind: "view", view: refused }, null)]) {
+      expect(words, state).toContain("You're booked");
+      expect(words, state).toContain("The operator did not accept the cancellation, so your booking stands.");
+    }
+    expect(text(render(view(state))), state).not.toContain("cancellation");
+  }
+});
+
 describe("back without the link", () => {
   it("says what happens if the client paid", () => {
     expect(text(renderToStaticMarkup(h(PayReturned)))).toContain("If you've paid, we're booking it now. Your ticket comes in our WhatsApp chat.");

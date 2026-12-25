@@ -316,12 +316,18 @@ describe("after payment", () => {
     expect(html(viewOf("attention", { bookingHref: "/admin/bookings/OUT-TEST-1" }))).toMatch(/href="\/admin\/bookings\/OUT-TEST-1"[^>]*>Open the booking page/);
   });
 
-  it("a refused cancellation: the booking stands, no second sale, no ticket button, no words that we are still checking", () => {
-    const out = text(viewOf("attention", { label: { text: "Cancellation refused, booking stands", next: "Call a manager. The ticket can't be opened here, ask operations for it" } }));
+  it("a refused cancellation: the booking stands and the ticket is still handed over, with the way to the booking page for a manager", () => {
+    const label = { text: "Cancellation refused, booking stands", tone: "warning", next: "Tell the client. The ticket stays good: print it or send it in the chat" } as const;
+    const out = text(viewOf("ticket_ready", { label, bookingHref: "/admin/bookings/OUT-TEST-1" }));
     expect(out).toContain("Cancellation refused, booking stands");
-    expect(out).toContain("ask operations for it.");
-    expect(out).toContain("Do not book again and do not take another payment.");
-    expect(out).not.toMatch(/Print ticket|checking your booking|Start another booking/);
+    expect(out).toContain("Tell the client. The ticket stays good: print it or send it in the chat");
+    expect(out).toContain("Print ticket");
+    expect(out).toContain("Open the booking page");
+    expect(out).not.toMatch(/checking your booking|can't be opened/);
+    // Its ticket is still on the way.
+    const early = text(viewOf("confirmed", { label: { ...label, next: "Tell the client. The ticket is not here yet" } }));
+    expect(early).toMatch(/Cancellation refused, booking stands.*The ticket is not here yet/);
+    expect(early).not.toContain("Open the booking page");
   });
 
   it("manual: points to the form", () => {

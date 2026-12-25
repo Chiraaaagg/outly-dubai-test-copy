@@ -348,15 +348,17 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
             <Button
               size="sm"
               variant="outline"
-              loading={checking}
-              loadingLabel="Checking…"
+              // Not `loading`: a switched-off button loses the focus, and it stays here while we are still offline. A second press does nothing.
+              aria-disabled={checking || undefined}
+              aria-busy={checking || undefined}
+              className={checking ? "cursor-default opacity-55 active:scale-100" : undefined}
               onFocus={() => (onCheckAgain.current = true)}
               onClick={() => {
                 onCheckAgain.current = true;
                 void refresh();
               }}
             >
-              <RefreshCw className="h-4 w-4" aria-hidden="true" /> Check again
+              <RefreshCw className="h-4 w-4" aria-hidden="true" /> {checking ? "Checking…" : "Check again"}
             </Button>
           }
         >

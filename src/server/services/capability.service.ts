@@ -12,6 +12,7 @@ import { uuidv7 } from "../lib/ids";
 import { decryptFor, encryptFor, hmacCandidates, hmacFor, randomToken, safeEqual, sha256Hex } from "../lib/crypto";
 import { emitEvent } from "../lib/structured-events";
 import type { CapabilityGrant, CapabilityIssuedFor, CapabilityPurpose } from "../documents/contracts";
+import { bookingStands, WAS_CONFIRMED } from "./booking-stands";
 import { cancelMayHaveLanded } from "./manual-cancellation";
 import { GUARD_RELEASING_STATES } from "../suppliers/booking-port";
 
@@ -675,16 +676,19 @@ export const ticketAccess = {
    * cancellation or any other end that releases the booking (R-B5-8), for
    * every document of that booking: its tickets are void, so the customer
    * and guest download answers 404 like any other hidden document. The same
-   * while TravelDesk may have cancelled it already (`cancelMayHaveLanded`).
+   * while TravelDesk may have cancelled it already (`cancelMayHaveLanded`),
+   * and for a hold we could not give back: `cancel_refused`, never confirmed.
+   * A confirmed booking whose cancellation was refused keeps its tickets.
    * Staff still reach it.
    */
   async documentOwner(documentId: string, db: Db = prisma): Promise<{ order: TicketOrder; customerVisible: boolean } | null> {
-    const doc = await db.supplierDocument.findUnique({ where: { id: documentId }, select: { orderId: true, customerVisible: true, supplierBooking: { select: { state: true, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } } } } });
+    const doc = await db.supplierDocument.findUnique({ where: { id: documentId }, select: { orderId: true, customerVisible: true, supplierBooking: { select: { state: true, events: WAS_CONFIRMED, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } } } } });
     if (!doc?.orderId) return null;
     const order = await db.order.findUnique({ where: { id: doc.orderId }, select: { id: true, reference: true, customerId: true } });
     const released = (GUARD_RELEASING_STATES as readonly string[]).includes(doc.supplierBooking.state);
+    const neverBooked = doc.supplierBooking.state === "cancel_refused" && !bookingStands(doc.supplierBooking);
     const checking = doc.supplierBooking.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility));
-    return order ? { order, customerVisible: doc.customerVisible && !released && !checking } : null;
+    return order ? { order, customerVisible: doc.customerVisible && !released && !neverBooked && !checking } : null;
   },
 
   async authorize(req: NextRequest, order: TicketOrder, need: TicketNeed, now: Date = new Date()): Promise<TicketPrincipal | null> {

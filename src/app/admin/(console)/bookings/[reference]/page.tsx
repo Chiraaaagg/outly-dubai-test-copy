@@ -17,12 +17,14 @@ import {
   EVIDENCE_MAX,
   OPS_QUEUE_PERMISSION,
   REFETCH_REASONS,
+  detailStamp,
   opsQueueService,
   originLabel,
   stateLabel,
   type OrderOpsDetail,
   type QueueSource,
 } from "@/server/services/ops-queue.service";
+import { KeepFresh } from "./keep-fresh";
 import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseManualRequestForm, CloseRefundFailedForm, DeliberateReadForm, ManualCancelPanel, RefetchForm, StaffCancelForm } from "./booking-actions";
 
 /**
@@ -43,7 +45,8 @@ import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseMan
  * cancelled here when the service offers it (doc 31 §2.7), and an admin can
  * close it once its stopped payment was cleared (doc 31 §2.5). A cancellation
  * TravelDesk operations must make by hand (doc 32) shows on any order, with
- * what was promised and, for staff who may cancel, how to finish it.
+ * what was promised and, for staff who may cancel, how to finish it. An open
+ * page keeps itself up to date (`KeepFresh`), but never while a field is in use.
  */
 export const dynamic = "force-dynamic";
 
@@ -151,6 +154,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
 
   return (
     <div className="space-y-5">
+      <KeepFresh reference={order.reference} stamp={detailStamp(detail)} waiting={detail.cancellations.some((c) => !c.closedAt)} lastDay={detail.items.at(-1)?.serviceDate.slice(0, 10) ?? null} />
       <PageHeader
         title={`Order ${order.reference}`}
         sub={
@@ -215,7 +219,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
         const cancellations = detail.cancellations.filter((c) => c.orderItemId === item.id);
         const refunds = detail.refunds.filter((r) => r.orderItemId === item.id);
         const remedies = detail.remedies.filter((r) => r.orderItemId === item.id);
-        const confirmed = bookings.filter((b) => b.state === "confirmed");
+        const standing = bookings.filter((b) => b.stands);
         // At most one request per item is open.
         const open = cancellations.find((c) => !c.closedAt);
         const manual = item.manualCancellation;
@@ -243,7 +247,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     request={open ? { id: open.id, status: open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
                   />
                 )}
-                <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} mayAct={mayCancel} />
+                <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={cancellations.at(-1)?.id ?? null} mayAct={mayCancel} />
                 <Sub title="Operator booking">
                   <DataTable columns={bookingColumns} rows={bookings} rowKey={(b) => b.id} empty="No operator booking for this item." caption="Operator booking attempts" />
                   {bookings.map((b) => (
@@ -272,7 +276,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                       )}
                     </div>
                   ))}
-                  {canTickets && confirmed.map((b) => <DeliberateReadForm key={b.id} supplierBookingId={b.id} reference={order.reference} />)}
+                  {canTickets && standing.map((b) => <DeliberateReadForm key={b.id} supplierBookingId={b.id} reference={order.reference} />)}
                 </Sub>
 
                 <Sub title="Payment">

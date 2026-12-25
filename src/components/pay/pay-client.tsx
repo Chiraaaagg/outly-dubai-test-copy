@@ -6,7 +6,7 @@ import { Skeleton } from "@/components/ui/primitives";
 import type { PayLinkView } from "@/lib/pay-link";
 import { EmailCode } from "./email-code";
 import { checkEmailCode, fetchPayView, PAY_UNREACHABLE_TEXT, sendEmailCode, startPayment } from "./pay-api";
-import { canPay, PAY_RETURNED_TEXT, PAY_STATE_TEXT, refreshesItself, refreshWhileVisible, watchBooked } from "./pay-state";
+import { canPay, PAY_RETURNED_TEXT, payStateText, refreshesItself, refreshWhileVisible, watchBooked } from "./pay-state";
 import { readPayArrival, type PayReturn } from "./pay-token";
 import { PayHeading, PayView } from "./pay-view";
 
@@ -24,8 +24,9 @@ export function payAnnouncement(phase: PayPhase, returned: PayReturn | null): st
   if (phase.kind === "loading") return "Loading your booking";
   if (phase.kind === "failed") return FAILED_TITLE;
   if (phase.kind === "returned") return `${PAY_RETURNED_TEXT.title}. ${PAY_RETURNED_TEXT.body}`;
-  if (phase.view.state === "open" || canPay(phase.view.state, returned)) return "";
-  const { title, body } = PAY_STATE_TEXT[phase.view.state];
+  const { state, cancelRefused } = phase.view;
+  if (state === "open" || canPay(state, returned)) return "";
+  const { title, body } = payStateText({ state, cancelRefused });
   return `${title}. ${body}`;
 }
 

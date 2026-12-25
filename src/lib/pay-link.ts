@@ -19,6 +19,8 @@ export type PayLinkState =
   | "ticket_ready"
   /** Booked, and the operator is asked to cancel it. It is not cancelled yet. */
   | "cancelling"
+  /** The cancellation was sent and may have been made already, but the operator does not show it yet. The ticket must not be used. */
+  | "cancel_checking"
   | "not_booked_released"
   | "not_booked_refunded"
   /** It was booked, then cancelled, and the refund is on its way. It may be a part of the payment. */
@@ -53,6 +55,8 @@ export interface PayLinkView {
   /** Null for `unavailable`, `ended`, `replaced` and `changed`. */
   summary: PayLinkSummary | null;
   reference: string | null;
+  /** With `booked` and `ticket_ready`: the client asked to cancel, and the operator refused. */
+  cancelRefused?: boolean;
   /** Masked address when one was typed, and whether it is checked. */
   email: { masked: string; checked: boolean } | null;
 }

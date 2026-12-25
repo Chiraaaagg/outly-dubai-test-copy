@@ -64,8 +64,8 @@ describe("StaffCancelForm", () => {
 
 describe("ManualCancelPanel", () => {
   type Request = Parameters<typeof ManualCancelPanel>[0]["request"];
-  const open = { requestId: "req-1", percent: 75, refundMinor: "17175", currency: "AED", stepUntilUtc: "2026-12-25T11:00:00.000Z", supplierRef: "900123", supplierCancelled: false };
-  const panel = (request: Request, mayAct = true) => renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, mayAct }));
+  const open = { requestId: "req-1", percent: 75, refundMinor: "17175", currency: "AED", stepUntilUtc: "2026-12-25T11:00:00.000Z", supplierRef: "900123", supplierCancelled: false, late: false };
+  const panel = (request: Request, mayAct = true) => renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId: request?.requestId ?? null, mayAct }));
 
   it("draws nothing without an open request", () => {
     expect(panel(null)).toBe("");
@@ -90,6 +90,22 @@ describe("ManualCancelPanel", () => {
     const done = panel({ ...open, supplierCancelled: true });
     expect(done).not.toMatch(/<form|<button/);
     expect(done).toContain("The refund starts by itself.");
+  });
+
+  it("a late cancel: TravelDesk made it already, so the check comes first and nobody is asked to refuse it", () => {
+    const late = { ...open, percent: 100, refundMinor: "22900", stepUntilUtc: null, late: true };
+    const html = panel(late);
+    expect(html).toContain("TravelDesk has already cancelled booking 900123. Press Check with TravelDesk to start the refund.");
+    expect(html).toMatch(/<button.*Check with TravelDesk<\/span><\/button>/);
+    expect(html).not.toMatch(/First ask|TravelDesk refused|[\u2013\u2014]/);
+    expect(panel(late, false)).toContain("TravelDesk has already cancelled booking 900123. Tell a manager or our operations team.");
+    expect(panel(late, false)).not.toMatch(/<form|<button/);
+  });
+
+  it("an answer is shown only while it is about the item's newest request", () => {
+    // "The booking stays" must not stand beside a new cancellation, nor "still booked".
+    expect(src).toContain("refused?.ok && refused.data.requestId === latestId ? refused.data : null");
+    expect(src).toContain("checked?.ok && checked.data.requestId === latestId ? checked.data : null");
   });
 
   it("a promise that cannot be read shows no amount", () => {

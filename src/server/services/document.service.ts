@@ -28,6 +28,7 @@ import type {
 } from "../documents/contracts";
 import { validatePdf, sha256Of } from "../documents/pdf";
 import { isCompleteTicketSet } from "../documents/ticket-completeness";
+import { BOOKING_STANDS, BOOKING_STANDS_SQL, bookingStands, WAS_CONFIRMED } from "./booking-stands";
 import { cancelMayHaveLanded } from "./manual-cancellation";
 import { getDocumentStore, storageEnvironment } from "../documents/store";
 
@@ -83,8 +84,9 @@ import { getDocumentStore, storageEnvironment } from "../documents/store";
  *    valid complete code set AND a valid tickets PDF, or with a valid voucher
  *    and no incomplete code set; `attention` when a waiting
  *    row carries attention or a kind failed with nothing valid; otherwise
- *    `ticket_pending`; `not_applicable` without a confirmed booking, and while
- *    TravelDesk may have cancelled it already (`cancelMayHaveLanded`).
+ *    `ticket_pending`; `not_applicable` without a booking that stands
+ *    (`bookingStands`: confirmed, also after TravelDesk refused to cancel it),
+ *    and while TravelDesk may have cancelled it already (`cancelMayHaveLanded`).
  *
  * Logging: `emitEvent` only (SEC-18). No code, supplier text or storage key
  * ever reaches an event, an audit row or a DTO.
@@ -623,7 +625,7 @@ export const documentService = {
         JOIN suppliers s ON s.id = b.supplier_id
         WHERE d2.status IN ('pending', 'incomplete')
           AND (d2.locked_until IS NULL OR d2.locked_until <= ${now})
-          AND b.state = 'confirmed' AND b.order_item_id IS NOT NULL AND s.code = ${source.supplierCode}
+          AND ${BOOKING_STANDS_SQL} AND b.order_item_id IS NOT NULL AND s.code = ${source.supplierCode}
           AND (${onlyBooking}::uuid IS NULL OR d2.supplier_booking_id = ${onlyBooking}::uuid)
           AND (
             (d2.kind = 'ticket_codes' AND NOT ${pdfOnly} AND (d2.next_fetch_at <= ${now} OR (${noIssue} AND d2.status = 'pending' AND d2.next_fetch_at IS NULL)))
@@ -648,12 +650,12 @@ export const documentService = {
     }
   },
 
-  /** F47 detection: a confirmed order-item booking missing its document rows gets them (`markTicketsPending`). */
+  /** F47 detection: an order-item booking that stands but misses its document rows gets them (`markTicketsPending`). */
   async sweepMissing(deps: DocumentDeps, opts: { max: number; supplierCode: string | null }): Promise<number> {
     const now = deps.now();
     const missing = await prisma.supplierBooking.findMany({
       where: {
-        state: "confirmed",
+        AND: [BOOKING_STANDS],
         orderItemId: { not: null },
         confirmedAt: { lte: after(now, -TICKET_TIMING.sweepGraceMs) },
         // A TicketOnly booking without a codes row; a live booking without a voucher row (its codes row, if any, comes with it).
@@ -687,7 +689,7 @@ export const documentService = {
       JOIN supplier_bookings b ON b.id = d.supplier_booking_id
       JOIN suppliers s ON s.id = b.supplier_id
       WHERE d.status IN ('pending', 'incomplete') AND d.kind IN ('ticket_codes', 'tickets_pdf', 'voucher_pdf')
-        AND b.state = 'confirmed' AND b.confirmed_at IS NOT NULL
+        AND ${BOOKING_STANDS_SQL} AND b.confirmed_at IS NOT NULL
         AND b.confirmed_at <= ${after(now, -TICKET_TIMING.attentionAfterMs)}
         AND (d.attention_required_at IS NULL OR d.attention_required_at < b.confirmed_at + make_interval(secs => ${TICKET_TIMING.urgentAfterMs / 1000}::double precision))
         AND (${opts.supplierCode}::text IS NULL OR s.code = ${opts.supplierCode})
@@ -740,7 +742,7 @@ export const documentService = {
       JOIN supplier_bookings b ON b.id = d.supplier_booking_id
       JOIN suppliers s ON s.id = b.supplier_id
       WHERE d.status IN ('pending', 'incomplete', 'failed') AND d.kind IN ('ticket_codes', 'tickets_pdf') AND d.invalidated_at IS NULL
-        AND b.state = 'confirmed' AND b.booking_kind = 'ticket_only'
+        AND ${BOOKING_STANDS_SQL} AND b.booking_kind = 'ticket_only'
         AND b.confirmed_at IS NOT NULL AND b.confirmed_at <= ${after(now, -TICKET_TIMING.attentionAfterMs)}
         AND b.service_date >= ${from} AND b.service_date <= ${to}
         AND NOT EXISTS (
@@ -767,7 +769,7 @@ export const documentService = {
       JOIN supplier_bookings b ON b.id = d.supplier_booking_id
       JOIN suppliers s ON s.id = b.supplier_id
       WHERE d.kind = 'ticket_codes' AND d.status IN ('valid', 'incomplete') AND d.invalidated_at IS NULL AND d.attention_required_at IS NULL
-        AND b.state = 'confirmed' AND b.booking_kind = 'ticket_only' AND b.service_date >= ${from}
+        AND ${BOOKING_STANDS_SQL} AND b.booking_kind = 'ticket_only' AND b.service_date >= ${from}
         AND (SELECT min((t.valid_until AT TIME ZONE 'UTC')::date) FROM supplier_ticket_codes t WHERE t.document_id = d.id) < b.service_date
         AND (${opts.supplierCode}::text IS NULL OR s.code = ${opts.supplierCode})
       ORDER BY d.id
@@ -1120,11 +1122,11 @@ export const documentService = {
    * code) and the fulfilment state (rule in the header comment).
    */
   async listForOrder(orderId: string): Promise<OrderItemTickets[]> {
-    const [items, confirmed] = await Promise.all([
+    const [items, standing] = await Promise.all([
       prisma.orderItem.findMany({ where: { orderId }, select: { id: true }, orderBy: { id: "asc" } }),
-      prisma.supplierBooking.findMany({ where: { orderId, state: "confirmed", orderItemId: { not: null } }, select: { id: true, orderItemId: true, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } } }),
+      prisma.supplierBooking.findMany({ where: { orderId, ...BOOKING_STANDS, orderItemId: { not: null } }, select: { id: true, orderItemId: true, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } } }),
     ]);
-    const bookings = confirmed.filter((b) => !b.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility)));
+    const bookings = standing.filter((b) => !b.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility)));
     const docs = bookings.length
       ? await prisma.supplierDocument.findMany({ where: { supplierBookingId: { in: bookings.map((b) => b.id) } }, orderBy: [{ kind: "asc" }, { version: "desc" }] })
       : [];
@@ -1188,9 +1190,9 @@ export const documentService = {
    */
   async deliberateRead(actor: Actor, supplierBookingId: string, deps: DocumentDeps): Promise<{ outcome: string }> {
     requirePermission(actor, "tickets.resend");
-    const booking = await prisma.supplierBooking.findUnique({ where: { id: supplierBookingId }, include: { supplier: { select: { code: true } } } });
+    const booking = await prisma.supplierBooking.findUnique({ where: { id: supplierBookingId }, include: { supplier: { select: { code: true } }, events: WAS_CONFIRMED } });
     if (!booking) throw Errors.notFound("Supplier booking");
-    if (booking.state !== "confirmed" || !booking.orderItemId || !booking.supplierBookingId) throw Errors.conflict("Tickets are read only for a confirmed order-item booking");
+    if (!bookingStands(booking) || !booking.orderItemId || !booking.supplierBookingId) throw Errors.conflict("Tickets are read only for a confirmed order-item booking");
     if (!deps.source || deps.source.supplierCode !== booking.supplier.code) return { outcome: "no_source" };
     const now = deps.now();
     const { documentId } = await this.markTicketsPending(prisma, booking, { reason: "no_codes", evidence: null, force: true }, now, deps);

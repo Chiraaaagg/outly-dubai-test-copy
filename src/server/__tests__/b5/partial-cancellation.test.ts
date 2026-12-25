@@ -813,7 +813,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(r).toMatchObject({ status: "requested", reasonCode: "manual_supplier_cancel", attentionRequiredAt: expect.any(Date), closedAt: null });
       expect(r.eligibility).toMatchObject({ mode: "manual", lockedPercent: 100, lockedStepUntilUtc: "2030-01-11T06:00:00.000Z", outcome: "eligible" });
       expect(await audits(id, "order.cancel_handed_to_staff")).toBe(1);
-      expect((await queue.orderDetail(as("ops"), o.reference))!.items[0].manualCancellation).toMatchObject({ requestId: id, percent: 100, refundMinor: "45000", supplierCancelled: false });
+      expect((await queue.orderDetail(as("ops"), o.reference))!.items[0].manualCancellation).toMatchObject({ requestId: id, percent: 100, refundMinor: "45000", supplierCancelled: false, late: false });
 
       await service({ now: LATER(120) }).advanceOpen(EVERY);
       await expect(engine.requestCancel(o.bookingId!)).rejects.toMatchObject({ code: "CONFLICT" });
@@ -925,6 +925,12 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(next.eligibility).toMatchObject({ mode: "manual", lockedPercent: 100 });
       expect(next.eligibility).not.toHaveProperty("handedOverAtUtc");
       expect(await audits(next.id, "order.cancel_opened_after_end")).toBe(1);
+      // Staff are told that TravelDesk made it, also after another alert replaced the reason.
+      const shown = async () => (await queue.orderDetail(as("ops"), o.reference))!.items[0].manualCancellation;
+      expect(await shown()).toMatchObject({ requestId: next.id, late: true });
+      await prisma.cancellationRequest.update({ where: { id: next.id }, data: { reasonCode: "cancel_near_start" } });
+      expect(await shown()).toMatchObject({ late: true });
+      await prisma.cancellationRequest.update({ where: { id: next.id }, data: { reasonCode: "cancelled_after_end" } });
 
       // Neither read nor refunded by itself, however long it waits.
       await run(7);
@@ -1181,6 +1187,83 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       // Without a client's request nobody could settle it here, so the engine goes on reading as before.
       await prisma.cancellationRequest.update({ where: { id }, data: { status: "refused", closedAt: new Date() } });
       expect(await reread(31)).toBe("cancel_unverified");
+    });
+  });
+
+  describe("TravelDesk refused an API cancel under its policy (cancel_refused)", () => {
+    /** The booking as `doCancel` leaves it. `from`: the state it was in before the cancel, reached with the stored moves of the engine. */
+    async function refusedByPolicy(label: string, from: "confirmed" | "reserved") {
+      const { uuidv7 } = await import("@/server/lib/ids");
+      const o = await stepped(label);
+      const id = uuidv7();
+      const hex = id.replaceAll("-", "");
+      const move = (fromState: string, toState: string) => prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: o.bookingId!, kind: "state_change", fromState, toState } });
+      if (from === "confirmed") await move("awaiting_payment", "confirmed");
+      await move(from, "cancelling");
+      await move("cancelling", "cancel_refused");
+      // `confirmed_at` is set on both on purpose: it proves nothing.
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancel_refused", confirmedAt: new Date(), closedAt: new Date(), pickupTimeMinutes: 500 } });
+      await prisma.supplierDocument.create({
+        data: { id, supplierBookingId: o.bookingId!, orderId: o.id, orderItemId: o.itemId, kind: "voucher_pdf", version: 1, status: "valid", source: "pdf_download", storageKey: `test/${hex}`, contentType: "application/pdf", byteSize: 10, sha256: hex + hex, customerVisible: true },
+      });
+      return { o, documentId: id };
+    }
+
+    /** What each reader of tickets says about the order. */
+    async function readers({ o, documentId }: { o: InstantOrder; documentId: string }) {
+      const { ticketAccess } = await import("@/server/services/capability.service");
+      const { documentService } = await import("@/server/services/document.service");
+      const { emailAdapter } = await import("@/server/notifications/email.adapter");
+      const { notificationService } = await import("@/server/services/notification.service");
+      const [listed] = await ticketsOf(o.id);
+      const detail = (await queue.orderDetail(as("ops"), o.reference))!;
+      const read = await documentService
+        .deliberateRead(as("ops"), o.bookingId!, { now: () => new Date(), source: null } as never)
+        .then((r) => r.outcome, (e: { code?: string }) => e.code);
+      const send = vi.spyOn(emailAdapter, "send").mockImplementation((async () => ({ kind: "sent", providerId: "zz-sent" })) as never);
+      process.env.NOTIFICATION_RECIPIENT_ALLOWLIST = "@outlyy.test";
+      resetEnvCache();
+      try {
+        await notificationService.onTicketsReady({ orderId: o.id, orderItemId: o.itemId, documentVersion: 1 });
+        const email = await prisma.notification.findFirstOrThrow({ where: { orderId: o.id, event: "TICKETS_READY" } });
+        return {
+          fulfilment: listed?.fulfilment ?? "not_applicable",
+          files: listed?.documents.length ?? 0,
+          opens: (await ticketAccess.documentOwner(documentId))!.customerVisible,
+          admin: detail.bookings.find((b) => b.id === o.bookingId)!.stands,
+          read,
+          email: { status: email.status, reason: email.suppressedReason },
+          sent: send.mock.calls.length,
+        };
+      } finally {
+        send.mockRestore();
+        if (savedEnv.NOTIFICATION_RECIPIENT_ALLOWLIST === undefined) delete process.env.NOTIFICATION_RECIPIENT_ALLOWLIST;
+        else process.env.NOTIFICATION_RECIPIENT_ALLOWLIST = savedEnv.NOTIFICATION_RECIPIENT_ALLOWLIST;
+        resetEnvCache();
+      }
+    }
+
+    it("a booking that was confirmed stands: its ticket is listed, opens, is emailed and can be fetched again", async () => {
+      const b = await refusedByPolicy("policy-stands", "confirmed");
+      // `no_source`: past the check, and no supplier is connected here.
+      expect(await readers(b)).toEqual({ fulfilment: "issued", files: 1, opens: true, admin: true, read: "no_source", email: { status: "sent", reason: null }, sent: 1 });
+    });
+
+    it("a hold that was never confirmed has no ticket anywhere, although a time of confirmation is stored", async () => {
+      const b = await refusedByPolicy("policy-hold", "reserved");
+      expect(await readers(b)).toEqual({ fulfilment: "not_applicable", files: 0, opens: false, admin: false, read: "CONFLICT", email: { status: "suppressed", reason: "not_booked" }, sent: 0 });
+    });
+
+    it("the manager reads that TravelDesk refused, not to send it to a manager", async () => {
+      const { uuidv7 } = await import("@/server/lib/ids");
+      const o = await desk("policy-desk");
+      await prisma.supplierBookingEvent.create({ data: { id: uuidv7(), supplierBookingId: o.bookingId!, kind: "state_change", fromState: "awaiting_payment", toState: "confirmed" } });
+      await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancel_refused", closedAt: new Date() } });
+      await prisma.cancellationRequest.create({
+        data: { id: uuidv7(), orderId: o.id, orderItemId: o.itemId, supplierBookingId: o.bookingId, kind: "supported", status: "refused", reasonCode: "cancel_refused", requestedVia: "staff", eligibility: {}, closedAt: new Date() },
+      });
+      const offer = (await queue.orderDetail(as("ops"), o.reference))!.items[0].staffCancellation;
+      expect(offer).toEqual({ allowed: false, message: "TravelDesk refused to cancel it. The booking and its ticket stand.", canAskManager: false });
     });
   });
 

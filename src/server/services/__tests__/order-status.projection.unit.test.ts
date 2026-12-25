@@ -370,6 +370,9 @@ describe("doc 29 §8.7: the pickup time the supplier returned", () => {
     expect(pickupOf({ ...confirmedBooking, pickupTimeMinutes: 24 * 60 })).toBeNull();
     expect(pickupOf({ ...confirmedBooking, state: "awaiting_payment", pickupTimeMinutes: 8 * 60 })).toBeNull();
     expect(pickupOf(null)).toBeNull();
+    // Refused cancellation: a booking that was confirmed stands, a hold never was one.
+    expect(pickupOf({ ...confirmedBooking, state: "cancel_refused", refusedButStands: true, pickupTimeMinutes: 8 * 60 })).toMatchObject({ time: "08:00" });
+    expect(pickupOf({ ...confirmedBooking, state: "cancel_refused", refusedButStands: false, pickupTimeMinutes: 8 * 60 })).toBeNull();
   });
 });
 

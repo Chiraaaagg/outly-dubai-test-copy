@@ -8,7 +8,7 @@ import { parseWith } from "@/server/lib/http";
 import { authService } from "@/server/services/auth.service";
 import { fmtMinor } from "@/app/admin/_components/desk/format";
 import { cancellationService, type ManualCheckOutcome, type ManualRefusalResult } from "@/server/services/cancellation.service";
-import { approvalEnvironment, opsQueueService, REFETCH_REASONS, type ResolutionResult } from "@/server/services/ops-queue.service";
+import { approvalEnvironment, detailStamp, OPS_QUEUE_PERMISSION, opsQueueService, REFETCH_REASONS, type ResolutionResult } from "@/server/services/ops-queue.service";
 import { form, runAction, type ActionResult } from "./result";
 
 /**
@@ -20,6 +20,8 @@ import { form, runAction, type ActionResult } from "./result";
  * refund, and `checkManualCancelAction` can lead to one; the others move no
  * money. None but the first sends a supplier mutation.
  *
+ *  - `bookingPageStampAction` only reads, for an open page that asks whether
+ *    it is still up to date. It has the page's own guard.
  *  - `deliberateReadAction` and `requestRefetchAction` need `tickets.resend`.
  *  - `requestResolutionAction` and `approveResolutionAction` need
  *    `bookings.privileged_resolution`, a fresh authenticator code and, in
@@ -41,6 +43,14 @@ function refreshPaths(reference: string | undefined) {
 
 /** Optional, only used to refresh the detail page. */
 const referenceField = z.string().trim().max(40).optional();
+
+/** The stamp of what the order page would show this person now (`detailStamp`). */
+export async function bookingPageStampAction(reference: string): Promise<ActionResult<{ stamp: string }>> {
+  return runAction(async () => {
+    const { actor } = await authService.requireCookies(OPS_QUEUE_PERMISSION);
+    return { stamp: detailStamp(await opsQueueService.orderDetail(actor, parseWith(z.string().trim().min(1).max(40), reference))) };
+  });
+}
 
 export type DeliberateReadResult = ActionResult<{ outcome: string }>;
 
@@ -142,8 +152,8 @@ export async function cancelDeskBookingAction(_prev: CancelDeskBookingResult | n
   });
 }
 
-/** `ended`: nothing waits on TravelDesk any more, so the page takes the buttons away. */
-export type ManualCancelResult = ActionResult<{ message: string; ended: boolean }>;
+/** `ended`: nothing waits on TravelDesk any more, so the page takes the buttons away. `requestId`: the request the message is about. */
+export type ManualCancelResult = ActionResult<{ message: string; ended: boolean; requestId: string }>;
 
 const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled">, string> = {
   still_booked: "TravelDesk still shows it booked. Nothing changed. Ask their operations team, then check again.",
@@ -176,7 +186,7 @@ export async function checkManualCancelAction(_prev: ManualCancelResult | null, 
     const r = await cancellationService.checkManual(actor, { orderId: input.orderId, requestId: input.requestId });
     if (!r.ok) throw Errors.notFound("Cancellation");
     refreshPaths(input.reference);
-    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome], ended: r.outcome === "cancelled" || r.outcome === "not_open" };
+    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome], ended: r.outcome === "cancelled" || r.outcome === "not_open", requestId: input.requestId };
   });
 }
 
@@ -202,7 +212,7 @@ export async function refuseManualCancelAction(_prev: ManualCancelResult | null,
       if (r.reason === "not_found") throw Errors.notFound("Cancellation");
       throw Errors.conflict(r.reason === "unclear" ? REFUSAL_UNCLEAR_TEXT[r.check] : "This request is not open any more. Nothing changed.");
     }
-    if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}`, ended: true };
-    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused.", ended: true };
+    if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}`, ended: true, requestId: input.requestId };
+    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused.", ended: true, requestId: input.requestId };
   });
 }

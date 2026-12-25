@@ -38,6 +38,8 @@ export interface DeskItemFacts {
   /** The booking is flagged for a person. */
   flagged: boolean;
   confirmedAt: string | null;
+  /** TravelDesk had confirmed it, whatever became of it. `confirmedAt` alone is no proof. */
+  wasConfirmed: boolean;
   ticketIssued: boolean;
   ticketReadyAt: string | null;
   cancel: DeskCancelFacts | null;
@@ -141,6 +143,8 @@ export const isUnsettled = (order: Pick<DeskOrderFacts, "status"> | null): boole
 
 /** The supplier's answer is not known, or only a person can say what it is. */
 const UNCLEAR = new Set(["outcome_unknown", "not_found_unresolved", "manual_review", "cancel_unverified", "cancel_refused"]);
+/** Booked, and nothing changed that: confirmed, or TravelDesk refused to cancel what it had confirmed (`bookingStands`). A hold it would not take back is neither. */
+const stands = (i: DeskItemFacts) => i.booking === "confirmed" || (i.booking === "cancel_refused" && i.wasConfirmed);
 const NOT_BOOKED = new Set(["rejected", "not_created", "expired", "cancelled"]);
 /** What a booking can read as while TravelDesk has not answered its cancellation. */
 const CANCEL_UNANSWERED = new Set(["confirmed", "cancelling", "cancel_unverified", "outcome_unknown", "not_found_unresolved"]);
@@ -221,15 +225,13 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
   const cancelling = saga === "fulfilled" || saga === "confirm_pending" ? cancelWaiting(o) : null;
   if (cancelling && o.captured) return stage("cancel_waiting", cancelling.manual ? (cancelling.percent === 100 ? "checking" : "by_hand") : cancelling.late ? "overdue" : null, cancelling.at);
 
-  // TravelDesk refused to cancel a booking it had confirmed: the booking stands. A read that shows it cancelled wins over the refusal.
-  // Before the saga is fulfilled a refusal is about a hold, and that stays unclear.
-  if (saga === "fulfilled" && o.captured && o.items.some((i) => i.booking === "cancel_refused") && o.items.every((i) => i.booking === "cancel_refused" || i.booking === "confirmed")) {
-    return stage("attention", "cancel_refused");
-  }
+  // TravelDesk refused to cancel a booking it had confirmed: the booking and its ticket stand, and the file says why.
+  // A read that shows it cancelled wins over the refusal. Any other refusal is about a hold, and that stays unclear.
+  const refused = saga === "fulfilled" && o.captured && o.items.some((i) => i.booking === "cancel_refused") && o.items.every(stands);
 
   // An unclear answer from TravelDesk wins over everything below, even over money that already went back:
   // the file must not read as free to book again while a booking may exist.
-  if (o.items.some((i) => i.booking !== null && UNCLEAR.has(i.booking))) return stage("attention");
+  if (!refused && o.items.some((i) => i.booking !== null && UNCLEAR.has(i.booking))) return stage("attention");
   const why = backBecause(o);
   if (saga === "released" || saga === "refunded") {
     if (newerLink || movedOn(f, o.placedAt)) return null;
@@ -239,7 +241,7 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
   if (saga === "release_pending") return o.captured ? stage("not_booked_refunding", why) : stage("not_booked_released", why);
   if (saga === "refund_pending") return stage("not_booked_refunding", why);
 
-  const booked = o.items.filter((i) => i.booking === "confirmed");
+  const booked = o.items.filter(stands);
   const failed = o.items.filter((i) => i.booking !== null && NOT_BOOKED.has(i.booking));
   const count = { done: booked.length, of: o.items.length };
 
@@ -247,7 +249,7 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
     // The engine confirms only against a full charge. Anything else is for a person, not for a green tick.
     if (!o.captured) return stage("attention", "stopped");
     // Only a request to our team: the booking and its ticket stand.
-    const twist = booked.some((i) => i.cancel?.kind === "asked") ? ("client_asked" as const) : failed.length > 0 ? ("partial" as const) : null;
+    const twist = booked.some((i) => i.cancel?.kind === "asked") ? ("client_asked" as const) : refused ? ("cancel_refused" as const) : failed.length > 0 ? ("partial" as const) : null;
     if (booked.every((i) => i.ticketIssued)) return stage("ticket_ready", twist, latest(booked.map((i) => i.ticketReadyAt)), count);
     const confirmedAt = latest(booked.map((i) => i.confirmedAt));
     const slow = confirmedAt !== null && now - ms(confirmedAt) > TICKET_SLOW_MS;
@@ -318,6 +320,8 @@ const say = (text: string, tone: DeskTone, next: string, rank: number): DeskLabe
 
 const CLIENT_ASKED = say("Client asked to cancel", "warning", "Operations answers the client. The booking stands until then", 1);
 
+const cancelRefused = (next: string) => say("Cancellation refused, booking stands", "warning", next, 1);
+
 /** The way on from a checked price for someone who cannot sell it. */
 const STOPPED: Record<DeskSellStop, string> = {
   limits_missing: "Tell an admin: the Desk limits are not set",
@@ -372,9 +376,11 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
         : say("Waiting for the operator", "info", "Wait up to 30 minutes. Do not book again", 4);
     case "confirmed":
       if (s.twist === "client_asked") return CLIENT_ASKED;
+      if (s.twist === "cancel_refused") return cancelRefused("Tell the client. The ticket is not here yet");
       if (s.twist === "partial") return say(`${partly(s)} booked, ticket pending`, "warning", "The rest is being refunded. Tell the client", 1);
       return s.twist === "overdue" ? say("Booked, ticket pending", "warning", "Over 5 minutes. Call operations", 1) : say("Booked, ticket pending", "info", "Wait for the ticket", 3);
     case "ticket_ready":
+      if (s.twist === "cancel_refused") return cancelRefused("Tell the client. The ticket stays good: print it or send it in the chat");
       return s.twist === "client_asked" ? CLIENT_ASKED : ticketLabel(s, c);
     case "cancel_waiting":
       // A full cancellation that was sent and did not show: TravelDesk may have made it, so the ticket is not offered.
@@ -396,8 +402,6 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       return s.twist === "cancelled" ? say("Cancelled, refunded", "neutral", "Done", 9) : say("Not booked, refunded", "neutral", "Offer another time or activity", 5);
     case "attention":
       if (s.twist === "cancelled_no_refund") return say("Cancelled, no refund yet", "warning", "Ask operations about the refund", 1);
-      // Our ticket route serves confirmed bookings only, so the ticket is named here instead of a button.
-      if (s.twist === "cancel_refused") return say("Cancellation refused, booking stands", "warning", `${c.manager ? "Decide the next step with operations" : "Call a manager"}. The ticket can't be opened here, ask operations for it`, c.manager ? 0 : 1);
       if (s.twist === "stopped") return say("Payment stopped", "danger", c.manager ? "Open the booking and check it. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);
       return say("Outcome unknown", "danger", c.manager ? "Check with operations. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);
     case "manual":

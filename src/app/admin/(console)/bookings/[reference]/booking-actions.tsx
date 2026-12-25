@@ -502,14 +502,23 @@ type ManualCancellation = OrderOpsDetail["items"][number]["manualCancellation"];
  * order: what the client was promised, what to do first, and the two ways it
  * ends. Mounted for every item, like `StaffCancelForm`, so the answer stays
  * after the request is closed. `mayAct`: this person may cancel and refund.
+ *
+ * `latestId`: the item's newest request, open or closed. An answer is shown
+ * only while it is about that one: "the booking stays" must not stand beside
+ * a new cancellation.
+ *
+ * `request.late`: TravelDesk is known to have cancelled it already. Nobody has
+ * to ask them, and they did not refuse; only the check is left.
  */
-export function ManualCancelPanel({ orderId, reference, booking, request, mayAct }: { orderId: string; reference: string; booking: string; request: ManualCancellation; mayAct: boolean }) {
+export function ManualCancelPanel({ orderId, reference, booking, request, latestId, mayAct }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; mayAct: boolean }) {
   const [checked, check, checking] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => checkManualCancelAction(prev, fd)), null);
   const [refused, refuse, refusing] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => refuseManualCancelAction(prev, fd)), null);
   const [open, setOpen] = useState(false);
   const answer = useRef<HTMLParagraphElement>(null);
-  const closed = refused?.ok === true;
-  const ended = checked?.ok === true && checked.data.ended;
+  const refusal = refused?.ok && refused.data.requestId === latestId ? refused.data : null;
+  const found = checked?.ok && checked.data.requestId === latestId ? checked.data : null;
+  const closed = refusal !== null;
+  const ended = found?.ended === true;
   // After a check that ended the wait, the refresh takes the pressed button away.
   const buttonsGone = ended && (!request || request.supplierCancelled);
 
@@ -534,10 +543,11 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
       <input type="hidden" name="reference" value={reference} />
     </>
   );
-  const what = request && `${request.supplierRef ? `booking ${request.supplierRef}` : "this booking"} by hand${request.stepUntilUtc ? `, before ${fmtDayTime(request.stepUntilUtc)}` : ""}`;
+  const which = request?.supplierRef ? `booking ${request.supplierRef}` : "this booking";
+  const what = request && `${which} by hand${request.stepUntilUtc ? `, before ${fmtDayTime(request.stepUntilUtc)}` : ""}`;
   // "Still booked" says nothing any more once the request ended another way, for example closed below.
   const waiting = request !== null && !request.supplierCancelled;
-  const message = refused?.ok ? refused.data.message : checked?.ok && (ended || waiting) ? checked.data.message : "";
+  const message = refusal?.message ?? (ended || waiting ? found?.message : null) ?? "";
 
   return (
     <div className="space-y-2">
@@ -551,10 +561,13 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
           ) : (
             <>
               <p className="text-sm text-ink-700">
-                {mayAct
-                  ? `First ask TravelDesk operations to cancel ${what}. When they say it is done, press Check with TravelDesk.`
-                  : `Tell a manager or our operations team. They ask TravelDesk to cancel ${what}, and check it here.`}{" "}
-                The client is refunded only after TravelDesk shows it cancelled.
+                {request.late
+                  ? `TravelDesk has already cancelled ${which}. ${mayAct ? "Press Check with TravelDesk to start the refund." : "Tell a manager or our operations team. They check it here, and that starts the refund."}`
+                  : `${
+                      mayAct
+                        ? `First ask TravelDesk operations to cancel ${what}. When they say it is done, press Check with TravelDesk.`
+                        : `Tell a manager or our operations team. They ask TravelDesk to cancel ${what}, and check it here.`
+                    } The client is refunded only after TravelDesk shows it cancelled.`}
               </p>
               {mayAct && (
                 <div className="flex flex-wrap items-center gap-2">
@@ -564,33 +577,35 @@ export function ManualCancelPanel({ orderId, reference, booking, request, mayAct
                       Check with TravelDesk
                     </SubmitButton>
                   </form>
-                  <AlertDialog open={open} onOpenChange={(next) => !refusing && setOpen(next)}>
-                    <AlertDialogTrigger
-                      render={
-                        <Button type="button" size="sm" variant="outline" disabled={checking}>
-                          TravelDesk refused
-                        </Button>
-                      }
-                    />
-                    <AlertDialogContent finalFocus={closed ? answer : undefined}>
-                      <AlertDialogHeader>
-                        <AlertDialogTitle>Did TravelDesk refuse to cancel?</AlertDialogTitle>
-                        <AlertDialogDescription>
-                          {booking}, order {reference}. We check with TravelDesk first. If it is still booked there, the booking stays confirmed, nothing is refunded and the client sees that it could not be cancelled. This cannot be undone.
-                        </AlertDialogDescription>
-                      </AlertDialogHeader>
-                      <form action={refuse} className="grid gap-3">
-                        {hidden}
-                        {refused && !refused.ok && <Problem result={refused} />}
-                        <AlertDialogFooter>
-                          <AlertDialogCancel disabled={refusing}>Go back</AlertDialogCancel>
-                          <SubmitButton variant="danger" pending={refusing} pendingLabel="Saving…">
-                            Yes, they refused
-                          </SubmitButton>
-                        </AlertDialogFooter>
-                      </form>
-                    </AlertDialogContent>
-                  </AlertDialog>
+                  {!request.late && (
+                    <AlertDialog open={open} onOpenChange={(next) => !refusing && setOpen(next)}>
+                      <AlertDialogTrigger
+                        render={
+                          <Button type="button" size="sm" variant="outline" disabled={checking}>
+                            TravelDesk refused
+                          </Button>
+                        }
+                      />
+                      <AlertDialogContent finalFocus={closed ? answer : undefined}>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>Did TravelDesk refuse to cancel?</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            {booking}, order {reference}. We check with TravelDesk first. If it is still booked there, the booking stays confirmed, nothing is refunded and the client sees that it could not be cancelled. This cannot be undone.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <form action={refuse} className="grid gap-3">
+                          {hidden}
+                          {refused && !refused.ok && <Problem result={refused} />}
+                          <AlertDialogFooter>
+                            <AlertDialogCancel disabled={refusing}>Go back</AlertDialogCancel>
+                            <SubmitButton variant="danger" pending={refusing} pendingLabel="Saving…">
+                              Yes, they refused
+                            </SubmitButton>
+                          </AlertDialogFooter>
+                        </form>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  )}
                 </div>
               )}
               {checked && !checked.ok && <Problem result={checked} />}

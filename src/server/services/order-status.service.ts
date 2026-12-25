@@ -7,6 +7,7 @@ import { chargedTotal } from "./order.service";
 import { documentService } from "./document.service";
 import { orderAccessService, type OrderAccess } from "./order-access.service";
 import { evaluateCancellation, loadCancellationFacts, serviceStartUtc, type CancellationFacts } from "./cancellation.service";
+import { bookingStands, WAS_CONFIRMED } from "./booking-stands";
 import { readManualLock, requestRefundMinor } from "./manual-cancellation";
 import { ticketFactsForOrder } from "./ticket-facts.service";
 import { codeChannelsAvailable } from "./contact-verification.service";
@@ -96,6 +97,8 @@ export interface StatusItemSnapshot {
     cancelledAt: Date | null;
     updatedAt: Date;
     pickupTimeMinutes?: number | null;
+    /** The operator refused to cancel it, and it had been confirmed before: it stands like a confirmed one (`bookingStands`). */
+    refusedButStands?: boolean;
     /** Doc 29 Batch 6: the attempt books through an external supplier; absent or null reads as internal. */
     externalRoute?: boolean | null;
     /** Doc 29 Batch 6: still waiting on the external supplier, and flagged for our team (the hand-off, or any other flag). */
@@ -566,11 +569,11 @@ function cancellationView(item: StatusItemSnapshot, state: CustomerOrderState, n
 
 /**
  * The supplier's pickup time for a live booking (doc 29 §8.7), with the hotel
- * chosen at checkout. Only for a confirmed attempt: a time on a hold that was
- * released or refused is no promise.
+ * chosen at checkout. Only for a booking that stands (confirmed, also after a
+ * refused cancellation): a time on a hold that was released is no promise.
  */
 function pickupOf(item: StatusItemSnapshot): CustomerItemStatus["pickup"] {
-  const m = item.booking?.state === "confirmed" ? item.booking.pickupTimeMinutes : null;
+  const m = item.booking?.state === "confirmed" || item.booking?.refusedButStands ? item.booking.pickupTimeMinutes : null;
   if (typeof m !== "number" || !Number.isInteger(m) || m < 0 || m >= 24 * 60) return null;
   const time = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
   return { time, hotel: item.pickupHotelName ?? null };
@@ -973,6 +976,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
           updatedAt: true,
           createdAt: true,
           pickupTimeMinutes: true,
+          events: WAS_CONFIRMED,
           externalRoute: true,
           errorCode: true,
           attentionRequiredAt: true,
@@ -1056,6 +1060,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
               cancelledAt: booking.cancelledAt,
               updatedAt: booking.updatedAt,
               pickupTimeMinutes: booking.pickupTimeMinutes,
+              refusedButStands: booking.state === "cancel_refused" && bookingStands(booking),
               externalRoute: booking.externalRoute,
               // Doc 29 Batch 6: two booleans only; no internal code reaches the projection. Any flag on a waiting booking
               // means our team is on it (review 89 B6-06: a read dead-letter sets one without the hand-off code).

@@ -10,6 +10,7 @@ import { prisma } from "../lib/db";
 import { env } from "../lib/env";
 import type { TemplateContext } from "../notifications/templates";
 import { PAYMENT_CANCELLED } from "../payments/staff-authorisation";
+import { bookingStands } from "../services/booking-stands";
 import { readManualLock, requestRefundMinor } from "../services/manual-cancellation";
 import { deskEmailCodes } from "../services/contact-verification.service";
 import { notificationService } from "../services/notification.service";
@@ -198,10 +199,10 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
   const payment = saga?.payment ?? null;
   const items = o.items.map((i): DeskItemFacts => {
     const b = i.supplierBookings[0];
-    const ticket = b?.state === "confirmed" ? ticketReady(b.documents) : { ready: false, at: null };
+    const ticket = b && bookingStands(b) ? ticketReady(b.documents) : { ready: false, at: null };
     // `confirmedAt` keeps the time a booking began to wait for an external supplier, so the event comes first.
     const confirmedAt = iso(b?.events[0]?.at ?? b?.confirmedAt);
-    return { booking: b?.state ?? null, flagged: Boolean(b?.attentionRequiredAt), confirmedAt, ticketIssued: ticket.ready, ticketReadyAt: iso(ticket.at), cancel: cancelOf(i) };
+    return { booking: b?.state ?? null, flagged: Boolean(b?.attentionRequiredAt), confirmedAt, wasConfirmed: Boolean(b?.events.length), ticketIssued: ticket.ready, ticketReadyAt: iso(ticket.at), cancel: cancelOf(i) };
   });
   const changed = newestOf([o.placedAt, payment?.authorizedAt, payment?.capturedAt, ...items.flatMap((i) => [i.confirmedAt, i.ticketReadyAt, i.cancel?.at]).map((t) => (t ? new Date(t) : null))]);
   return {
@@ -239,7 +240,7 @@ async function ticketFileIds(orders: readonly DeskOrderRow[]): Promise<Map<strin
 /** What is known about handing the ticket over, per order. Asked only for orders whose ticket is ready. */
 export async function ticketFactsFor(orders: readonly DeskOrderRow[]): Promise<Map<string, DeskTicketFacts>> {
   const out = new Map<string, DeskTicketFacts>();
-  const ready = orders.filter((o) => o.items.some((i) => i.supplierBookings[0]?.state === "confirmed" && ticketReady(i.supplierBookings[0].documents).ready));
+  const ready = orders.filter((o) => o.items.some(({ supplierBookings: [b] }) => b && bookingStands(b) && ticketReady(b.documents).ready));
   if (!ready.length) return out;
   const orderIds = ready.map((o) => o.id);
   const files = await ticketFileIds(ready);
@@ -698,7 +699,7 @@ function promisedRefund(l: LoadedFile, stage: DeskStage): DeskFileView["promised
 function eventsOf(l: LoadedFile, stage: DeskStage): DeskFileView["steps"] {
   const o = l.facts.order;
   if (!o || BEFORE_PAYMENT.has(stage.phase)) return { paidAt: null, confirmedAt: null, ticketReadyAt: null };
-  const booked = stage.phase === "confirmed" || stage.phase === "ticket_ready" || stage.phase === "cancel_waiting" || stage.twist === "cancel_refused";
+  const booked = stage.phase === "confirmed" || stage.phase === "ticket_ready" || stage.phase === "cancel_waiting";
   const last = (times: (string | null)[]) => times.filter((t): t is string => t !== null).sort().at(-1) ?? null;
   return {
     paidAt: o.captured ? iso(l.order?.paymentSaga?.payment?.capturedAt) : null,
@@ -916,7 +917,7 @@ export const deskStatusService: DeskStatusService = {
       log,
       websiteHotel: inquiry.hotel?.trim() || null,
       sellStop: r.ctx.stop,
-      bookingHref: (stage.phase === "attention" || stage.phase === "cancel_waiting") && l.order && r.ctx.manager && hasPermission(actor, BOOKING_PAGE_PERMISSION) ? `/admin/bookings/${encodeURIComponent(l.order.reference)}` : null,
+      bookingHref: (stage.phase === "attention" || stage.phase === "cancel_waiting" || stage.twist === "cancel_refused") && l.order && r.ctx.manager && hasPermission(actor, BOOKING_PAGE_PERMISSION) ? `/admin/bookings/${encodeURIComponent(l.order.reference)}` : null,
       can: abilities(actor, l, r, holderId, now),
       pollAfterMs: pollAfterMs(lastChange(l), now.getTime()),
     };

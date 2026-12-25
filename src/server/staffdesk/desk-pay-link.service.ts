@@ -18,7 +18,9 @@ import { MIN_PAYMENT_WINDOW_MS } from "../payments/checkout.service";
 import { railForCurrency } from "../payments/registry";
 import { cancelRequested, PAYMENT_CANCELLED } from "../payments/staff-authorisation";
 import type { UnitDefinition } from "../quotes/contracts";
+import { bookingStands, WAS_CONFIRMED } from "../services/booking-stands";
 import { documentService } from "../services/document.service";
+import { cancelMayHaveLanded } from "../services/manual-cancellation";
 import { FX_INR_PER_AED_SETTING_KEY, fxInputSchema } from "../services/margin.service";
 import { maskEmail, paxLabel } from "../services/order-status.service";
 import {
@@ -204,9 +206,6 @@ async function summaryOf(db: DeskDb, lines: StoredLine[], currency: Currency): P
 
 /* ------------------------------------------------------------ order of link */
 
-/** Written with every move into `confirmed`. `confirmedAt` is no proof: it is also set when a booking starts to wait for an external supplier. */
-const WAS_CONFIRMED = { where: { kind: "state_change", toState: "confirmed" }, take: 1, select: { id: true } } satisfies Prisma.SupplierBooking$eventsArgs;
-
 /** `cancellation_requests.status` while the operator has not answered. */
 export const CANCEL_WAITING = ["requested", "cancelling", "cancel_unverified"];
 
@@ -226,7 +225,7 @@ const LINK_ORDER_SELECT = {
   items: {
     select: {
       // Open, and not answered by the operator yet. A request to our team alone cancels nothing.
-      cancellationRequests: { where: { kind: "supported", closedAt: null, status: { in: CANCEL_WAITING } }, take: 1, select: { id: true } },
+      cancellationRequests: { where: { kind: "supported", closedAt: null, status: { in: CANCEL_WAITING } }, take: 1, select: { eligibility: true } },
       supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true, events: WAS_CONFIRMED } },
     },
   },
@@ -254,10 +253,14 @@ async function ordersOf(db: DeskDb, linkId: string): Promise<LinkOrders> {
   return { bound: orders.find(isBound) ?? null, open: orders.find((o) => o.status === "pending_payment" && !isBound(o)) ?? null };
 }
 
-/** The booking is held at the supplier. A refused cancellation leaves it as it was. */
-const HELD = new Set(["confirmed", "cancel_refused"]);
 const CANCELLING = new Set(["cancelling", "cancel_unverified"]);
 const NOT_BOOKED = new Set(["rejected", "not_created", "expired", "cancelled"]);
+
+/** The item's booking stands at the supplier. A refused cancellation leaves a confirmed one as it was. */
+const heldOf = ({ supplierBookings: [b] }: LinkOrder["items"][number]) => b !== undefined && bookingStands(b);
+
+/** The operator refused to cancel a booking of the order, and it stands. */
+export const cancelRefusedOf = (o: Pick<LinkOrder, "items">): boolean => o.items.some((i) => i.supplierBookings[0]?.state === "cancel_refused" && heldOf(i));
 
 /** What the client is told about a paid order. Never better than what is stored: an unclear answer stays "paid". Pure. */
 export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items">, ticketsIssued: boolean): PayLinkState {
@@ -271,13 +274,14 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   const refunding: PayLinkState = wasBooked ? "cancelled_refunding" : "not_booked_refunded";
   if (saga === "refund_pending" || saga === "refunded") return refunding;
 
-  // Also while the operator's answer is unclear, or the refund has not started yet.
+  // Also while the operator's answer is unclear, or the refund has not started yet. A cancellation that was sent and did not
+  // show may have been made already: the client must not use the ticket.
+  if (o.items.some((i) => i.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility)))) return "cancel_checking";
   if (o.items.some((i) => i.cancellationRequests.length > 0 || CANCELLING.has(i.supplierBookings[0]?.state ?? ""))) return "cancelling";
 
-  const bookings = o.items.map((i) => i.supplierBookings[0]?.state ?? "");
-  const held = bookings.filter((s) => HELD.has(s)).length;
-  const failed = bookings.filter((s) => NOT_BOOKED.has(s)).length;
-  if (held > 0 && held + failed === bookings.length) return ticketsIssued ? "ticket_ready" : "booked";
+  const held = o.items.filter(heldOf).length;
+  const failed = o.items.filter((i) => NOT_BOOKED.has(i.supplierBookings[0]?.state ?? "")).length;
+  if (held > 0 && held + failed === o.items.length) return ticketsIssued ? "ticket_ready" : "booked";
 
   const refundStarted = o.status === "refunded" || (payment?.refundedMinor ?? 0n) > 0n || Boolean(payment?.refunds.some((r) => r.status !== "failed"));
   if (refundStarted) return refunding;
@@ -287,7 +291,7 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
 }
 
 async function ticketsIssued(order: LinkOrder): Promise<boolean> {
-  if (!order.items.some((i) => i.supplierBookings[0]?.state === "confirmed")) return false;
+  if (!order.items.some(heldOf)) return false;
   const booked = (await documentService.listForOrder(order.id)).filter((i) => i.fulfilment !== "not_applicable");
   return booked.length > 0 && booked.every((i) => i.fulfilment === "issued");
 }
@@ -328,6 +332,7 @@ async function viewOf(link: DeskPayLink, now: Date): Promise<PayLinkView> {
   const lines = sold ? await storedLines(prisma, sold.id) : [];
   return {
     state,
+    ...(bound && (state === "booked" || state === "ticket_ready") && cancelRefusedOf(bound) ? { cancelRefused: true } : {}),
     summary: {
       ...snapshotOf(link).summary,
       ...(sold ? cancellationOf(lines) : {}),

@@ -16,6 +16,10 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
     title: "Your cancellation is in progress",
     body: "The operator has to confirm it first. Your refund starts after that. Message us if you have a question.",
   },
+  cancel_checking: {
+    title: "We're checking your cancellation",
+    body: "The operator hasn't confirmed it yet. If you have a ticket, please don't use it. Your refund starts once they confirm. Message us if you have a question.",
+  },
   not_booked_released: {
     title: "We couldn't book it",
     body: "Your card wasn't charged; the hold will drop off. Message us if you still want to book.",
@@ -38,6 +42,12 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
   },
 };
 
+/** The words for a state. After a refused cancellation the client first reads that the booking stands. */
+export function payStateText(view: Pick<PayLinkView, "cancelRefused"> & { state: keyof typeof PAY_STATE_TEXT }): { title: string; body: string } {
+  const text = PAY_STATE_TEXT[view.state];
+  return view.cancelRefused ? { ...text, body: `The operator did not accept the cancellation, so your booking stands. ${text.body}` } : text;
+}
+
 /** Back from the payment page in a tab that doesn't hold the link. */
 export const PAY_RETURNED_TEXT = {
   title: "You can close this page",
@@ -52,7 +62,7 @@ export function canPay(state: PayLinkState, returned: PayReturn | null): boolean
 
 /** These change by themselves, so the page asks again. All others are final or wait for the client. */
 export function refreshesItself(state: PayLinkState): boolean {
-  return state === "paying" || state === "paid" || state === "booked" || state === "cancelling";
+  return state === "paying" || state === "paid" || state === "booked" || state === "cancelling" || state === "cancel_checking";
 }
 
 function isSummary(v: unknown): v is PayLinkSummary {

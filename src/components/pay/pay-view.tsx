@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/primitives";
 import type { PayLinkSummary, PayLinkView } from "@/lib/pay-link";
 import { cn } from "@/lib/utils";
-import { canPay, dubaiDayTime, PAY_STATE_TEXT } from "./pay-state";
+import { canPay, dubaiDayTime, payStateText } from "./pay-state";
 import type { PayReturn } from "./pay-token";
 
 /** The payment page for one answer of the server. Shows no phone number, no full email and no ticket. */
@@ -63,7 +63,7 @@ export function PayView({ view, returned, busy, notice, onPay, headingRef, butto
   }
 
   // `open` always has a summary (isPayLinkView), so what is left has a text of its own.
-  const text = PAY_STATE_TEXT[state === "open" ? "unavailable" : state];
+  const text = payStateText({ ...view, state: state === "open" ? "unavailable" : state });
   const moving = state === "paying" || state === "paid" || state === "booked" || state === "ticket_ready";
   return (
     <>

@@ -1,14 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { PAY_STATE_TEXT } from "@/components/pay/pay-state";
-import { paidStateOf } from "../desk-pay-link.service";
+import { manualLockSnapshot } from "@/server/services/manual-cancellation";
+import { cancelRefusedOf, paidStateOf } from "../desk-pay-link.service";
 
 type Order = Parameters<typeof paidStateOf>[0];
 /** `confirmed`: whether the booking has an event into `confirmed`, as the order is read. */
-const order = (saga: string, bookings: { state: string; confirmed?: boolean; request?: boolean }[]) =>
+const order = (saga: string, bookings: { state: string; confirmed?: boolean; request?: boolean; percent?: number }[]) =>
   ({
     status: "paid",
     paymentSaga: { state: saga, payment: { gatewayPaymentId: "zz", authorizedAt: new Date(), capturedMinor: 62_500n, refundedMinor: 0n, refunds: [{ status: "pending" }] } },
-    items: bookings.map((b) => ({ cancellationRequests: b.request ? [{ id: "zz" }] : [], supplierBookings: [{ state: b.state, confirmedAt: new Date(), events: b.confirmed ? [{ id: "zz" }] : [] }] })),
+    items: bookings.map((b) => ({ cancellationRequests: b.request ? [{ eligibility: b.percent ? manualLockSnapshot(b.percent, null) : {} }] : [], supplierBookings: [{ state: b.state, confirmedAt: new Date(), events: b.confirmed ? [{ id: "zz" }] : [] }] })),
   }) as unknown as Order;
 
 describe("an open cancellation on the payment page (doc 32)", () => {
@@ -17,9 +18,26 @@ describe("an open cancellation on the payment page (doc 32)", () => {
     expect(paidStateOf(order("fulfilled", [{ state: "cancelling", confirmed: true }]), false)).toBe("cancelling");
   });
 
+  it("says that it is being checked once TravelDesk may have made it, and only then", () => {
+    const by = (percent: number) => paidStateOf(order("fulfilled", [{ state: "confirmed", confirmed: true, request: true, percent }]), false);
+    expect(by(100)).toBe("cancel_checking");
+    expect(by(75)).toBe("cancelling");
+  });
+
+  it("a hold that could not be given back is not booked", () => {
+    for (const saga of ["confirm_pending", "fulfilled"]) {
+      const hold = order(saga, [{ state: "cancel_refused" }]);
+      expect(paidStateOf(hold, true), saga).not.toMatch(/^(booked|ticket_ready)$/);
+      expect(cancelRefusedOf(hold), saga).toBe(false);
+    }
+  });
+
   it("reads as booked again once it is refused", () => {
     expect(paidStateOf(order("fulfilled", [{ state: "confirmed", confirmed: true }]), true)).toBe("ticket_ready");
     expect(paidStateOf(order("fulfilled", [{ state: "cancel_refused", confirmed: true }]), false)).toBe("booked");
+    expect(paidStateOf(order("fulfilled", [{ state: "cancel_refused", confirmed: true }]), true)).toBe("ticket_ready");
+    expect(cancelRefusedOf(order("fulfilled", [{ state: "cancel_refused", confirmed: true }]))).toBe(true);
+    expect(cancelRefusedOf(order("fulfilled", [{ state: "confirmed", confirmed: true }]))).toBe(false);
   });
 });
 

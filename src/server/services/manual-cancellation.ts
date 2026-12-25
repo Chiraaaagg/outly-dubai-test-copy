@@ -45,6 +45,16 @@ export const REFUND_REFERENCE_REASON = "refund_reference_mismatch";
 /** Our team had ended a request, and TravelDesk shows the booking cancelled after all: a new one is open for them. */
 export const CANCELLED_AFTER_END_REASON = "cancelled_after_end";
 
+/**
+ * Whether TravelDesk is known to have cancelled the booking before our team asked again: only the check, which starts the
+ * refund, is left to do. A later alert can replace the reason code. The new request of a late cancel is then still known by
+ * its snapshot: 100% by hand, and never handed over (`withoutLateReads`).
+ */
+export function lateCancelFound(r: { reasonCode: string | null; eligibility: unknown }): boolean {
+  if (r.reasonCode === CANCELLED_AFTER_END_REASON) return true;
+  return cancelMayHaveLanded(r.eligibility) && !("handedOverAtUtc" in (r.eligibility as object));
+}
+
 /** Another open request of the item that gave way to that new one: TravelDesk made the full cancel, so the full refund is due. */
 export const REPLACED_REASON = "replaced_by_full_cancel";
 /** A request that paid its lower percent, while a full cancel of the same booking had been sent before it. A person decides on the rest. */

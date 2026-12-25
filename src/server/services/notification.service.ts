@@ -36,6 +36,7 @@ import { ACCOUNT_LINK_NOTICE_EVENT, notMeLink, renderAccountLinkDigest, type Acc
 import { whatsappAdapter, WhatsAppSendError } from "../notifications/whatsapp.adapter";
 import { isRecipientAllowed } from "../notifications/allowlist";
 import { latestConsent } from "../repositories/consent.repo";
+import { BOOKING_STANDS, bookingStands, WAS_CONFIRMED } from "./booking-stands";
 import { cancelMayHaveLanded } from "./manual-cancellation";
 
 /**
@@ -96,7 +97,8 @@ import { cancelMayHaveLanded } from "./manual-cancellation";
  * already (`cancelMayHaveLanded`): its link would show no ticket. The row is
  * kept as a retryable failure (`cancellation_check`), the sweep leaves it
  * alone while the check is open, and it is sent once the booking stands. If
- * the booking was cancelled it is suppressed (`booking_cancelled`).
+ * the booking was cancelled it is suppressed (`booking_cancelled`), and so
+ * is one for a hold that was never confirmed (`not_booked`).
  *
  * WhatsApp has no provider idempotency key (see `whatsapp.adapter.ts`): an
  * ambiguous WhatsApp row (`unknown`, or `queued` after a crash) is never
@@ -154,7 +156,7 @@ export interface DispatchResult {
   error?: string;
 }
 
-type SuppressedReason = "non_production_allowlist" | "opted_out" | "no_consent" | "unsupported_channel" | "switch_off" | "unchecked_address" | "booking_cancelled";
+type SuppressedReason = "non_production_allowlist" | "opted_out" | "no_consent" | "unsupported_channel" | "switch_off" | "unchecked_address" | "booking_cancelled" | "not_booked";
 
 /** Outcome of one attempt, before it is recorded. `code` is a short machine code, never provider text. */
 type Outcome =
@@ -492,14 +494,17 @@ async function prepareAccountLinkNotice(ref: { linkIds: readonly string[] }): Pr
 
 type Prepared = { ok: true; rendered: Rendered; grantId?: string; attachments?: EmailSend["attachments"] } | { ok: false; outcome: Outcome };
 
-/** Why an item's ticket email may not go out now: its cancellation is being checked, or its booking is cancelled. Null: it may. */
-async function ticketEmailBlocked(ref: TicketMessageRef): Promise<"checking" | "cancelled" | null> {
+/**
+ * Why an item's ticket email may not go out now: its cancellation is being checked, its booking is cancelled, or it never
+ * had one (a hold TravelDesk refused to take back). Null: it may, also after TravelDesk refused to cancel a confirmed one.
+ */
+async function ticketEmailBlocked(ref: TicketMessageRef): Promise<"checking" | "cancelled" | "not_booked" | null> {
   const bookings = await prisma.supplierBooking.findMany({
-    where: { orderId: ref.orderId, orderItemId: ref.orderItemId, state: { in: ["confirmed", "cancelled"] } },
-    select: { state: true, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } },
+    where: { orderId: ref.orderId, orderItemId: ref.orderItemId, state: { in: ["confirmed", "cancelled", "cancel_refused"] } },
+    select: { state: true, events: WAS_CONFIRMED, cancellationRequests: { where: { closedAt: null }, select: { eligibility: true } } },
   });
-  const live = bookings.filter((b) => b.state === "confirmed");
-  if (!live.length) return bookings.length ? "cancelled" : null;
+  const live = bookings.filter(bookingStands);
+  if (!live.length) return bookings.some((b) => b.state === "cancelled") ? "cancelled" : bookings.length ? "not_booked" : null;
   return live.some((b) => b.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility))) ? "checking" : null;
 }
 
@@ -519,8 +524,8 @@ async function prepareTicketMessage(row: Notification, ref: TicketMessageRef, no
       reference: true,
       leadName: true,
       items: { where: { id: ref.orderItemId }, select: { titleSnapshot: true, serviceDate: true, pickupHotelNameSnapshot: true } },
-      // Doc 29 §8.7: the pickup time the supplier returned, from the item's confirmed attempt.
-      supplierBookings: { where: { orderItemId: ref.orderItemId, state: "confirmed" }, select: { pickupTimeMinutes: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 },
+      // Doc 29 §8.7: the pickup time the supplier returned, from the item's booking that stands.
+      supplierBookings: { where: { orderItemId: ref.orderItemId, ...BOOKING_STANDS }, select: { pickupTimeMinutes: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1 },
     },
   });
   if (!order) return { ok: false, outcome: { status: "failed", retryable: false, code: "order_missing" } };
@@ -708,6 +713,7 @@ async function attempt(row: Notification, now: Date): Promise<{ outcome: Outcome
 
   const blocked = ref ? await ticketEmailBlocked(ref) : null;
   if (blocked === "cancelled") return { outcome: { status: "suppressed", reason: "booking_cancelled" } };
+  if (blocked === "not_booked") return { outcome: { status: "suppressed", reason: "not_booked" } };
   if (blocked === "checking") return { outcome: { status: "failed", retryable: true, code: "cancellation_check" } };
 
   // 3. Render.

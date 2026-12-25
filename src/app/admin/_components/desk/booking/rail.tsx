@@ -181,6 +181,8 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
       return (
         <>
           <Progress view={view} phase={phase} now={now} runner={props.side} mainButton={mainButton} />
+          {/* Only after a refused cancellation: the manager may have something to settle there. */}
+          <BookingPageLink href={view.bookingHref} />
           {isBooked(phase) ? <AnotherBooking client={view.client} /> : null}
         </>
       );
