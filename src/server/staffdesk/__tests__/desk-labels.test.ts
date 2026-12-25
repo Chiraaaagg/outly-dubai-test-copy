@@ -272,7 +272,7 @@ describe("ticket ready", () => {
 });
 
 describe("an open cancellation (doc 32)", () => {
-  const waiting = (over: Partial<DeskCancelFacts> = {}): DeskCancelFacts => ({ kind: "waiting", manual: false, checking: false, late: false, percent: null, refundMinor: null, at: at(-1), ...over });
+  const waiting = (over: Partial<DeskCancelFacts> = {}): DeskCancelFacts => ({ kind: "waiting", manual: false, checking: false, late: false, percent: null, refundMinor: null, free: null, at: at(-1), ...over });
   const sale = (i: DeskItemFacts) => paid({ saga: "fulfilled", status: "confirmed", items: [i] });
 
   it("is told as one instead of the ticket, and says who acts next", () => {
@@ -347,6 +347,33 @@ describe("an open cancellation (doc 32)", () => {
       expect(label).toMatchObject({ text: "Client asked to cancel", next: "Operations answers the client. The booking stands until then" });
       expect(isWaiting(stage, f.order)).toBe(true);
     }
+  });
+
+  it("a client who asked in the free time: when it ends in Dubai time, then that it has ended", () => {
+    const next = (free: DeskCancelFacts["free"], over: Partial<DeskItemFacts> = {}) =>
+      [ready(-20), booked()].map((i) => {
+        const { stage, label } = read(sale({ ...i, cancel: waiting({ kind: "asked", free }), ...over }));
+        expect(stage.twist).toBe("client_asked");
+        expect(label).toMatchObject({ text: "Client asked to cancel", tone: "warning", rank: 1 });
+        return label.next;
+      });
+    const both = (text: string) => [text, text];
+    const open = both("Free cancellation ends Thu 24 Dec, 14:01. Ask operations to cancel it before then. The booking stands until they do");
+    const ended = both("Free cancellation has ended, but the client asked in time. Call operations now. The booking stands until they cancel it");
+    const plain = both("Operations answers the client. The booking stands until then");
+    expect(next({ until: at(1), start: at(600) })).toEqual(open);
+    expect(next({ until: at(0), start: at(600) })).toEqual(ended);
+    expect(next({ until: at(-300), start: at(1) })).toEqual(ended);
+    // Too late to act: the activity started, or TravelDesk already refused.
+    expect(next({ until: at(-300), start: at(0) })).toEqual(plain);
+    expect(next({ until: at(1), start: at(600) }, { booking: "cancel_refused" })).toEqual(plain);
+    expect(next(null)).toEqual(plain);
+  });
+
+  it("the free time is named only while the client's request waits", () => {
+    const free = { until: at(1), start: at(600) };
+    expect(read(sale({ ...ready(-20), cancel: waiting({ free }) })).label.next).toBe("TravelDesk answers next. Wait");
+    expect(read(sale(ready(-20))).label.next).not.toContain("Free cancellation");
   });
 });
 

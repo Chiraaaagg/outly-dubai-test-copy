@@ -22,7 +22,7 @@ describe("the refund on the Desk screen (doc 32)", () => {
 
 describe("the open cancellation of an item (doc 32)", () => {
   const at = new Date("2026-12-24T09:00:00.000Z");
-  const cancelOf = (r: Record<string, unknown> | null) =>
+  const cancelOf = (r: Record<string, unknown> | null, booking?: Record<string, unknown>) =>
     orderFactsOf({
       id: "o1",
       status: "confirmed",
@@ -35,7 +35,7 @@ describe("the open cancellation of an item (doc 32)", () => {
           discountAllocMinor: 1_000n,
           taxAllocMinor: null,
           cancellationRequests: r ? [{ kind: "supported", status: "requested", requestedVia: "staff", eligibility: {}, attentionRequiredAt: null, createdAt: at, ...r }] : [],
-          supplierBookings: [],
+          supplierBookings: booking ? [{ state: "confirmed", events: [], documents: [], ...booking }] : [],
         },
       ],
       staffAuthorisations: [],
@@ -45,7 +45,7 @@ describe("the open cancellation of an item (doc 32)", () => {
 
   it("manual: the promised percent, and the amount of what the client paid for it", () => {
     const facts = cancelOf({ eligibility: manual, attentionRequiredAt: at });
-    expect(facts.items[0].cancel).toEqual({ kind: "waiting", manual: true, checking: false, late: false, percent: 75, refundMinor: 25_200, at: at.toISOString() });
+    expect(facts.items[0].cancel).toEqual({ kind: "waiting", manual: true, checking: false, late: false, percent: 75, refundMinor: 25_200, free: null, at: at.toISOString() });
     expect(facts.changedAt).toBe(at.toISOString());
   });
 
@@ -69,6 +69,25 @@ describe("the open cancellation of an item (doc 32)", () => {
     expect(cancelOf({ kind: "exception", status: "exception_open" }).items[0].cancel).toBeNull();
     expect(cancelOf({ status: "refund_pending" }).items[0].cancel).toBeNull();
     expect(cancelOf(null).items[0].cancel).toBeNull();
+  });
+
+  it("the free time a client asked in, only for a request made in it about this booking", () => {
+    const until = "2026-12-24T09:00:00.001Z";
+    const start = "2026-12-25T09:00:00.000Z";
+    const facts = { freeCancellationUntilUtc: until, serviceStartUtc: start, nonRefundableAfterConfirm: false };
+    const booking = { id: "b1", bookingKind: "live_book" };
+    const free = (over: Record<string, unknown> = {}, b: Record<string, unknown> | undefined = booking) =>
+      cancelOf({ kind: "exception", status: "exception_open", requestedVia: "customer", supplierBookingId: "b1", eligibility: facts, ...over }, b).items[0].cancel?.free;
+    expect(free()).toEqual({ until, start });
+    expect(free({ requestedVia: "guest" })).toEqual({ until, start });
+    // Asked at the very end of it is asked too late, as for the refund.
+    expect(free({ eligibility: { ...facts, freeCancellationUntilUtc: at.toISOString() } })).toBeNull();
+    expect(free({ eligibility: { ...facts, freeCancellationUntilUtc: null } })).toBeNull();
+    expect(free({ eligibility: { ...facts, nonRefundableAfterConfirm: true } })).toBeNull();
+    for (const eligibility of [null, {}, { freeCancellationUntilUtc: until }, { ...facts, freeCancellationUntilUtc: "soon" }, { ...facts, serviceStartUtc: "soon" }]) expect(free({ eligibility })).toBeNull();
+    expect(free({ supplierBookingId: "b0" })).toBeNull();
+    expect(free({}, { id: "b1", bookingKind: "ticket_only" })).toBeNull();
+    expect(free({ kind: "supported", status: "requested" })).toBeNull();
   });
 });
 

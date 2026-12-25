@@ -30,6 +30,8 @@ export interface DeskCancelFacts {
   /** What a manual one pays back. Null for the others, and when it cannot be told. */
   percent: number | null;
   refundMinor: number | null;
+  /** `asked` only, and only when the client asked while cancelling was free: when that time ends, and when the activity starts. */
+  free: { until: string; start: string } | null;
   at: string;
 }
 
@@ -139,6 +141,8 @@ export interface DeskStage {
   at: string | null;
   /** Items confirmed, for an order where only some were. */
   booked: { done: number; of: number } | null;
+  /** With `client_asked`: when the free cancellation the client asked in ends, or ended. Null when that does not matter, or no longer does. */
+  freeUntil?: string | null;
 }
 
 /** Orders in these states block the file (index `orders_one_open_desk_payment`). */
@@ -254,10 +258,11 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
     if (!o.captured) return stage("attention", "stopped");
     // Only a request to our team: the booking and its ticket stand.
     const twist = booked.some((i) => i.cancel?.kind === "asked") ? ("client_asked" as const) : refused ? ("cancel_refused" as const) : failed.length > 0 ? ("partial" as const) : null;
-    if (booked.every((i) => i.ticketIssued)) return stage("ticket_ready", twist, latest(booked.map((i) => i.ticketReadyAt)), count);
+    const freeUntil = askedFreeUntil(booked, now);
+    if (booked.every((i) => i.ticketIssued)) return { ...stage("ticket_ready", twist, latest(booked.map((i) => i.ticketReadyAt)), count), freeUntil };
     const confirmedAt = latest(booked.map((i) => i.confirmedAt));
     const slow = confirmedAt !== null && now - ms(confirmedAt) > TICKET_SLOW_MS;
-    return stage("confirmed", twist ?? (slow ? "overdue" : null), confirmedAt, count);
+    return { ...stage("confirmed", twist ?? (slow ? "overdue" : null), confirmedAt, count), freeUntil };
   }
 
   // A booking that was confirmed and then cancelled: the saga stays `fulfilled`.
@@ -283,6 +288,12 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
 /** The open cancellation TravelDesk has not answered. Release 1 sells one line per order, so there is at most one. */
 export function cancelWaiting(o: Pick<DeskOrderFacts, "items">): DeskCancelFacts | null {
   return o.items.find((i) => i.cancel?.kind === "waiting" && i.booking !== null && CANCEL_UNANSWERED.has(i.booking))?.cancel ?? null;
+}
+
+/** The free time a waiting client asked in, while acting on it still helps: TravelDesk has not refused, and the activity has not started. */
+function askedFreeUntil(booked: DeskItemFacts[], now: number): string | null {
+  const free = booked.find((i) => i.cancel?.kind === "asked" && i.booking === "confirmed")?.cancel?.free;
+  return free && ms(free.start) > now ? free.until : null;
 }
 
 function latest(times: (string | null)[]): string | null {
@@ -322,7 +333,18 @@ const RETRY_REFUSALS: ReadonlySet<DeskRefusalCode> = new Set(["read_budget", "su
 
 const say = (text: string, tone: DeskTone, next: string, rank: number): DeskLabel => ({ text, tone, next, rank });
 
-const CLIENT_ASKED = say("Client asked to cancel", "warning", "Operations answers the client. The booking stands until then", 1);
+/**
+ * Only operations can cancel for the client. Past the free time OUTLYY may have to pay the difference
+ * (doc 32, rule 4a), so the Desk names that time, and says when it is over. It promises no refund.
+ */
+function clientAsked(s: DeskStage, c: DeskLabelContext): DeskLabel {
+  const next = !s.freeUntil
+    ? "Operations answers the client. The booking stands until then"
+    : c.now < ms(s.freeUntil)
+      ? `Free cancellation ends ${dubaiDayTime(s.freeUntil)}. Ask operations to cancel it before then. The booking stands until they do`
+      : "Free cancellation has ended, but the client asked in time. Call operations now. The booking stands until they cancel it";
+  return say("Client asked to cancel", "warning", next, 1);
+}
 
 const cancelRefused = (next: string) => say("Cancellation refused, booking stands", "warning", next, 1);
 
@@ -379,13 +401,13 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
         ? say("Waiting for the operator", "warning", "Over 30 minutes. Call operations, do not book again", 1)
         : say("Waiting for the operator", "info", "Wait up to 30 minutes. Do not book again", 4);
     case "confirmed":
-      if (s.twist === "client_asked") return CLIENT_ASKED;
+      if (s.twist === "client_asked") return clientAsked(s, c);
       if (s.twist === "cancel_refused") return cancelRefused("Tell the client. The ticket is not here yet");
       if (s.twist === "partial") return say(`${partly(s)} booked, ticket pending`, "warning", "The rest is being refunded. Tell the client", 1);
       return s.twist === "overdue" ? say("Booked, ticket pending", "warning", "Over 5 minutes. Call operations", 1) : say("Booked, ticket pending", "info", "Wait for the ticket", 3);
     case "ticket_ready":
       if (s.twist === "cancel_refused") return cancelRefused("Tell the client they can still use the ticket. Print it or send it in the chat");
-      return s.twist === "client_asked" ? CLIENT_ASKED : ticketLabel(s, c);
+      return s.twist === "client_asked" ? clientAsked(s, c) : ticketLabel(s, c);
     case "cancel_waiting":
       // A full cancellation that was sent and did not show: TravelDesk may have made it, so the ticket is not offered.
       if (s.twist === "checking") return say("Cancellation being checked", "info", "Do not use the ticket. Operations checks with TravelDesk if it is cancelled", 3);

@@ -602,6 +602,10 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
             const asked = (await row(exception)).updatedAt;
             const stamp = () => queue.pageStamp(as("ops"), o.reference);
             const page = await stamp();
+            // The Desk names the same time, read from the facts this request stored.
+            const { DESK_ORDER_SELECT, orderFactsOf } = await import("@/server/staffdesk/desk-status.service");
+            const onDesk = orderFactsOf(await prisma.order.findUniqueOrThrow({ where: { id: o.id }, select: DESK_ORDER_SELECT })).items[0]!.cancel;
+            expect(onDesk).toMatchObject({ kind: "asked", free: { until: FREE_UNTIL, start: expect.stringMatching(/^2030-01-1\dT/) } });
             await run(-2.1);
             expect(await flags(exception)).toEqual({ ...before, flaggedAt: null });
             await run(-2);

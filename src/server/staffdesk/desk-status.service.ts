@@ -154,13 +154,15 @@ export const DESK_ORDER_SELECT = {
         where: { OR: [{ closedAt: null }, { status: "refunded" }] },
         orderBy: { createdAt: "desc" },
         take: 2,
-        select: { kind: true, status: true, requestedVia: true, eligibility: true, attentionRequiredAt: true, createdAt: true },
+        select: { kind: true, status: true, requestedVia: true, supplierBookingId: true, eligibility: true, attentionRequiredAt: true, createdAt: true },
       },
       supplierBookings: {
         orderBy: { attempt: "desc" },
         take: 1,
         select: {
+          id: true,
           state: true,
+          bookingKind: true,
           attentionRequiredAt: true,
           errorCode: true,
           confirmedAt: true,
@@ -192,17 +194,29 @@ export function ticketReady(documents: readonly Pick<DocumentRow, "kind" | "stat
   return { ready: false, at: null };
 }
 
+/**
+ * The free time the client asked our team in, from the facts stored with the request: the ones the staff flag
+ * reads (`warnClientAsks`). Null when they asked later, when the ticket could never be cancelled, or when the
+ * request is about an earlier booking of the item.
+ */
+function askedFree(r: DeskOrderRow["items"][number]["cancellationRequests"][number], b: DeskOrderRow["items"][number]["supplierBookings"][number] | undefined): DeskCancelFacts["free"] {
+  if (!b || r.supplierBookingId !== b.id || b.bookingKind === "ticket_only") return null;
+  const { freeCancellationUntilUtc: until, serviceStartUtc: start, nonRefundableAfterConfirm } = (r.eligibility ?? {}) as Record<string, unknown>;
+  if (typeof until !== "string" || typeof start !== "string" || nonRefundableAfterConfirm === true) return null;
+  return r.createdAt.getTime() < Date.parse(until) && Number.isFinite(Date.parse(start)) ? { until, start } : null;
+}
+
 /** The item's open request, as far as the Desk tells it: one TravelDesk has to answer, or the client's question to our team. */
 function cancelOf(i: DeskOrderRow["items"][number]): DeskCancelFacts | null {
   const r = i.cancellationRequests[0];
   if (!r) return null;
   const at = r.createdAt.toISOString();
-  if (r.kind === "exception") return r.requestedVia === "staff" ? null : { kind: "asked", manual: false, checking: false, late: false, percent: null, refundMinor: null, at };
+  if (r.kind === "exception") return r.requestedVia === "staff" ? null : { kind: "asked", manual: false, checking: false, late: false, percent: null, refundMinor: null, free: askedFree(r, i.supplierBookings[0]), at };
   if (!CANCEL_WAITING.includes(r.status)) return null;
   const lock = readManualLock(r.eligibility);
   const refund = lock && requestRefundMinor(r.eligibility, itemPayableMinor(i));
   // A manual request is flagged for our team from the start, so its flag says nothing about time.
-  return { kind: "waiting", manual: lock !== null, checking: cancelMayHaveLanded(r.eligibility), late: lock === null && r.attentionRequiredAt !== null, percent: lock?.percent ?? null, refundMinor: refund ? Number(refund) : null, at };
+  return { kind: "waiting", manual: lock !== null, checking: cancelMayHaveLanded(r.eligibility), late: lock === null && r.attentionRequiredAt !== null, percent: lock?.percent ?? null, refundMinor: refund ? Number(refund) : null, free: null, at };
 }
 
 const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "unknown"]);
