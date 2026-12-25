@@ -102,6 +102,11 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     // The agent may not close it. The manager can, on the Desk file: the Bookings page is closed to them.
     await expect(service.close(seller(), { id: opened.id, outcome: "withdrawn" })).rejects.toMatchObject({ status: 403 });
     expect((await service.forOrder(boss(), s.id))[0]).toMatchObject({ open: { id: opened.id, mine: false }, canAsk: false, canAnswer: true, answerHref: null });
+    // Desk roles are given on top of others. Read-only takes nothing away from the seller, or from a manager who has to answer.
+    for (const actor of [seller(), boss()]) {
+      const both = { ...actor, roles: [...actor.roles, "readonly" as const], permissions: new Set([...actor.permissions, ...as(agent, "readonly").permissions]) };
+      expect((await service.forOrder(both, s.id))[0]!.open!.details).toBe(opened.details);
+    }
     expect((await service.forOrder(ops(), s.id))[0]).toMatchObject({ canAsk: false, canAnswer: true, answerHref: `/admin/bookings/${s.reference}#change-${s.itemId}` });
 
     const closed = await service.close(boss(), { id: opened.id, outcome: "refused", reason: ` ${REASON} `, newReference: "zz-dropped", evidenceRef: "zz-dropped" });
@@ -136,6 +141,9 @@ describe.skipIf(!dbEnabled)("change requests", () => {
     // Changing an order, or sending refunds, is not enough. A Desk manager cannot open a website order.
     for (const actor of [as(lead, "agent"), as(lead, "finance"), boss()]) await expect(service.close(actor, { id: opened.id, outcome: "withdrawn" })).rejects.toMatchObject({ status: 403 });
     expect((await service.close(ops(), { id: opened.id, outcome: "rebooked", newReference: " OUT-ZZ-2 " })).closed).toMatchObject({ outcome: "rebooked", newReference: "OUT-ZZ-2", reason: null });
+    const hidden = (await service.forOrder(as(lead, "readonly"), o.id))[0]!.last!;
+    expect(hidden.details).toBe("Hidden for your role");
+    expect(JSON.stringify(hidden)).not.toContain("OUT-ZZ-2");
     expect((await audits(o.id)).map((a) => [a.action, a.entityType])).toEqual([
       ["booking.change_requested", "order"],
       ["booking.change_closed", "order"],

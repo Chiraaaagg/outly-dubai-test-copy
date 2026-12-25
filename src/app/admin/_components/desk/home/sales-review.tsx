@@ -202,7 +202,7 @@ export function SalesReview({ sales, tab, address = "", filters, pager, children
         ) : (
           <ErrorState title="The sales did not load" body={refusalText(sales)} onRetry={() => router.refresh()} />
         )}
-        {pager && rows.some((s) => marked.has(s.orderId)) ? (
+        {pager && rows.some((s) => !s.reviewed && marked.has(s.orderId)) ? (
           // Marked sales left the list behind this page, so "Next" would pass over as many that nobody looked at.
           <div className="mt-4 flex justify-end">
             <Button variant="outline" onClick={() => router.refresh()}>

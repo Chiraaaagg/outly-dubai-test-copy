@@ -109,7 +109,12 @@ describe.skipIf(!dbEnabled)("Notes for the team", () => {
     const { leadPhone } = await prisma.inquiry.findUniqueOrThrow({ where: { id }, select: { leadPhone: true } });
     await prisma.inquiry.update({ where: { id }, data: { leadPhone: "[deleted-0123456789ab]" } });
     expect(await notesOf(id)).toEqual([]);
+    // Nor does the lead page, which draws the same rows.
+    const { inquiryRepo } = await import("@/server/repositories/inquiry.repo");
+    const written = async () => (await inquiryRepo.findById(id))!.events.filter((e) => e.kind === "note").map((e) => e.note ?? null);
+    expect(await written()).toEqual([null]);
     await prisma.inquiry.update({ where: { id }, data: { leadPhone } });
+    expect(await written()).toEqual(["Zz paid by a relative"]);
     expect(await notesOf(id)).toHaveLength(1);
   });
 

@@ -48,6 +48,7 @@ export function MessagesForm({ line }: { line: string }) {
             id="after-ticket"
             name="line"
             rows={2}
+            readOnly={pending}
             maxLength={AFTER_TICKET_LINE_MAX}
             defaultValue={line}
             onChange={() => setTyping(true)}

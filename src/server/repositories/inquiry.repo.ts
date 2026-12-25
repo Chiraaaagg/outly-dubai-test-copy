@@ -261,7 +261,8 @@ export const inquiryRepo = {
       attribution: (r.attribution as Record<string, unknown> | null) ?? undefined,
       spamSignals: (r.spamSignals as Record<string, unknown> | null) ?? undefined,
       items: r.items.map(toItem),
-      events: r.events.map((e) => toEvent(e, names)),
+      // The rows are append-only, so once the client's data was deleted what staff wrote is left out here instead.
+      events: r.events.map((e) => toEvent(r.leadPhone.startsWith("[deleted-") && e.kind !== "system" ? { ...e, note: null } : e, names)),
       notifications: r.notifications.map(toNotification),
       history: history.map(toSummary),
     };

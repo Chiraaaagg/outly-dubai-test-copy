@@ -49,6 +49,8 @@ const seesAll = (actor: Actor): boolean => hasPermission(actor, "orders.view_all
 /** On an order that is no Desk sale. Reading orders alone, as Read-only and Finance do, writes nothing. */
 const mayAmend = (actor: Actor): boolean => seesAll(actor) && hasPermission(actor, "orders.amend");
 const mayAnswer = (actor: Actor): boolean => hasPermission(actor, "desk.approve") || (hasPermission(actor, "orders.cancel") && hasPermission(actor, "refunds.initiate"));
+/** Someone who has to answer reads what was asked. */
+const seesWords = (actor: Actor): boolean => hasPermission(actor, "customers.view_pii") || mayAnswer(actor);
 /** The answer form is at the top of the page, not at the activity (change-panel.tsx). */
 const bookingPage = (reference: string, itemId: string): string => `/admin/bookings/${encodeURIComponent(reference)}#change-${itemId}`;
 
@@ -324,8 +326,8 @@ export const changeRequestService: ChangeRequestService = {
     ]);
     const today = dubaiToday(new Date());
     const canAnswer = mayAnswer(actor);
-    // Whoever got here without `orders.view_all` has opened the Desk file, and sees the client there.
-    const readsWords = !seesAll(actor) || hasPermission(actor, "customers.view_pii") || (fileId !== null && hasPermission(actor, "desk.approve"));
+    // Whoever got here without `orders.view_all`, or may act on the Desk file, sees the client there.
+    const readsWords = !seesAll(actor) || mayAsk || seesWords(actor);
     return order.items.map((item): ChangeSlot => {
       const own = requests.filter((r) => r.orderItemId === item.id).map((r) => (readsWords ? viewOf(actor, r) : withoutWords(viewOf(actor, r))));
       const open = own.find((r) => !r.closed) ?? null;

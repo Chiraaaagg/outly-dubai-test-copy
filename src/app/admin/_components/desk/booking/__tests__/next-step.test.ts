@@ -149,6 +149,14 @@ describe("a booking that is done", () => {
   });
 });
 
+describe("an open change request", () => {
+  it("keeps the screen asking in every phase, so the answer appears by itself", () => {
+    const change = { open: { id: "c1" } } as unknown as ReturnType<typeof viewOf>["change"];
+    for (const phase of ALL_PHASES) expect(nextAskMs({ ...viewOf(phase), change }, false, 3_600_000, NOW), phase).toBe(30_000);
+    expect(nextAskMs({ ...viewOf("not_booked_refunded"), change: null }, false, 0, NOW)).toBeNull();
+  });
+});
+
 describe("a refused approval", () => {
   const refused = (code: string) => approvalRefused({ ok: false as const, code, message: "You are over the limit" });
 

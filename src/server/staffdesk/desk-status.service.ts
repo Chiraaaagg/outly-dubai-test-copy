@@ -229,7 +229,11 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
     sagaFlagged: Boolean(saga?.attentionRequiredAt),
     captured: payment !== null && payment.capturedMinor > 0n && payment.capturedMinor >= payment.amountMinor,
     refundStarted: payment !== null && (payment.refundedMinor > 0n || payment.refunds.some((r) => r.status !== "failed")),
-    refundDone: payment !== null && payment.refunds.at(-1)?.status === "succeeded" && !payment.refunds.some((r) => REFUND_MOVING.has(r.status)),
+    // Money that went back although every refund of ours failed was sent at the provider by hand.
+    refundDone:
+      payment !== null &&
+      !payment.refunds.some((r) => REFUND_MOVING.has(r.status)) &&
+      (payment.refunds.at(-1)?.status === "succeeded" || (payment.refundedMinor > 0n && payment.refunds.every((r) => r.status === "failed"))),
     remedy: o.remedies[0]?.reason ?? null,
     items,
     changedAt: (changed ?? o.placedAt).toISOString(),

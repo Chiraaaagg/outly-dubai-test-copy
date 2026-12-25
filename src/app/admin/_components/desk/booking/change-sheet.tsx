@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
 import { openChangeRequest } from "@/app/admin/_actions/change-requests";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,7 @@ const PHONE_FULL = "max-sm:m-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none m
 
 /** What the client wants changed (doc 34 section 3.3). It records the wish and promises nothing. */
 export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot, "orderItemId" | "what">; onClose: () => void; onSaved: (request: ChangeRequestView) => void }) {
+  const router = useRouter();
   const [kind, setKind] = useState<ChangeKind | "">("");
   const [wantedDate, setWantedDate] = useState("");
   const [details, setDetails] = useState("");
@@ -29,7 +31,8 @@ export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot,
   const lock = useRef(false);
   const arrow = useRef(false);
   const short = details.trim().length < CHANGE_DETAILS_MIN;
-  const formId = `change-${slot.orderItemId}`;
+  // Not `change-<id>`: that is the panel's place on the booking page (change-panel.tsx), and a button finds its form by the id.
+  const formId = `change-form-${slot.orderItemId}`;
 
   const save = async () => {
     setTried(true);
@@ -47,7 +50,8 @@ export function ChangeSheet({ slot, onClose, onSaved }: { slot: Pick<ChangeSlot,
     if (result.ok && result.data.mine) return onSaved(result.data);
     // One request at a time: a colleague was first, and what was typed here is not in theirs.
     setProblem(result.ok ? `${result.data.askedBy} already recorded a change for this booking, so yours was not recorded. Copy your text into a note for the team.` : failText(result, "The request was not recorded."));
-    if (!result.ok) setDateProblem(result.fields?.wantedDate);
+    if (result.ok) router.refresh();
+    else setDateProblem(result.fields?.wantedDate);
     giveBackFocus();
   };
 
