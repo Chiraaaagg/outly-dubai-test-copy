@@ -632,8 +632,8 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   refund_provider_unreadable: "Refund waits: the payment provider cannot be read",
   [REFUND_MISMATCH_REASON]: "This payment does not match our payment account. Look it up in the provider's dashboard",
   [REFUND_REFERENCE_REASON]: "The payment provider shows this refund twice or with another amount. Check its dashboard",
-  handled_by_staff_cancel: "Our team cancelled it for the client",
-  handled_by_client_cancel: "The client cancelled it online",
+  handled_by_staff_cancel: "Our team started the cancellation for the client",
+  handled_by_client_cancel: "The client asked to cancel online",
   [MANUAL_CLOSED_REASON]: "Closed by our team without a clear answer from TravelDesk",
 };
 

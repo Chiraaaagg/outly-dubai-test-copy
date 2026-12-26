@@ -6,7 +6,7 @@ import { Panel } from "@/app/admin/_components/ui";
 import { PriceText } from "@/components/commerce/dirham-sign";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/primitives";
-import type { DeskFileView, DeskPhase } from "@/server/staffdesk/contracts";
+import { REFUND_STARTING_TEXT, type DeskFileView, type DeskPhase } from "@/server/staffdesk/contracts";
 import { fmtDayTime, fmtMinor } from "../format";
 import { refusalText } from "../home/reach";
 import { SellStop } from "../sell-stop";
@@ -308,8 +308,9 @@ function Share({ view }: { view: DeskFileView }) {
 
 /** A cancelled booking has no ready words for the client here: what they agreed with staff is not known. One cancelled by hand has its own (`cancelByHand`). */
 function Tell({ view, phase }: { view: DeskFileView; phase: DeskPhase }) {
-  const say = SAY[phase];
-  if (!say || view.status.label.text.startsWith("Cancel")) return null;
+  const { text } = view.status.label;
+  const say = text === REFUND_STARTING_TEXT ? "Your booking is cancelled. We're starting your refund." : text.startsWith("Cancel") ? null : SAY[phase];
+  if (!say) return null;
   return <p className="mt-1.5">You can tell the client: &quot;{say}&quot;</p>;
 }
 

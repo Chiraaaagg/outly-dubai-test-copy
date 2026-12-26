@@ -305,7 +305,7 @@ describe("an open cancellation (doc 32)", () => {
 
   it("covers every state of our own cancellation, and nothing after TravelDesk cancelled it", () => {
     for (const booking of ["cancelling", "cancel_unverified", "outcome_unknown"]) expect(text(sale(item({ booking, cancel: waiting() }))), booking).toBe("Cancellation waiting");
-    expect(text(sale(item({ booking: "cancelled", cancel: waiting() })))).toBe("Cancelled, no refund yet");
+    expect(text(sale(item({ booking: "cancelled", cancel: waiting() })))).toBe("Cancelled, refund starting");
     expect(text(sale(item({ booking: "manual_review", cancel: waiting() })))).toBe("Outcome unknown");
   });
 
@@ -321,7 +321,18 @@ describe("an open cancellation (doc 32)", () => {
     expect(next({ percent: 0, refundMinor: 0 })).toBe("No refund is due. The request closes by itself");
     // The most it can be cannot be read, so there is nothing to record against.
     expect(next({ percent: null, upTo: true })).toBe("Ask operations about the refund");
-    expect(next({ manual: false })).toBe("Ask operations about the refund");
+  });
+
+  it("cancelled through the API: the refund opens by itself, and operations are named only when it does not", () => {
+    const cancelled = (cancel: DeskCancelFacts | null, over: Partial<DeskOrderFacts> = {}) => paid({ saga: "fulfilled", status: "confirmed", items: [item({ booking: "cancelled", cancel })], ...over });
+    const f = cancelled(waiting());
+    const { stage, label } = read(f);
+    expect(stage).toMatchObject({ phase: "not_booked_refunding", twist: "refund_starting" });
+    expect(label).toEqual({ text: "Cancelled, refund starting", tone: "info", next: "The refund starts by itself. Wait", rank: 3 });
+    expect(isWaiting(stage, f.order)).toBe(true);
+    expect(text(cancelled(waiting(), { refundStarted: true }))).toBe("Cancelled, refund started");
+    // Flagged for our team, or no open request that starts one (also after `refund_failed`).
+    for (const cancel of [waiting({ late: true }), null]) expect(read(cancelled(cancel)).label).toMatchObject({ text: "Cancelled, no refund yet", next: "Ask operations about the refund" });
   });
 
   it("TravelDesk refused it: the booking and its ticket stand, and the label says why", () => {
@@ -428,7 +439,7 @@ describe("words and pace", () => {
     expect(historyText("desk.cancel_requested", { orderId: "o1" })).toBe("Cancellation requested");
     expect(historyText("desk.cancel_requested", null)).toBe("Cancellation requested");
     expect(historyText("desk.cancel_requested", { orderId: "o1", via: "staff" })).toBe("Cancellation requested");
-    for (const via of ["customer", "guest"]) expect(historyText("desk.cancel_requested", { orderId: "o1", via })).toBe("Client cancelled online");
+    for (const via of ["customer", "guest"]) expect(historyText("desk.cancel_requested", { orderId: "o1", via })).toBe("Client asked to cancel online");
     expect(historyText("desk.cancel_exception_requested", { orderId: "o1" })).toBe("Asked our team to cancel");
     expect(historyText("desk.refund_opened", { orderId: "o1" })).toBe("Refund started");
     expect(historyText("desk.cancel_handed_to_staff", { orderId: "o1" })).toBe("TravelDesk did not cancel it online. Our team asks them to cancel it by hand");

@@ -13,7 +13,7 @@
  */
 
 import type { Currency } from "@/lib/types";
-import { CLIENT_ASKED_TEXT, type DeskLabel, type DeskPhase, type DeskRefusalCode, type DeskSellStop, type DeskTone, type PayLinkCloseReason } from "./contracts";
+import { CLIENT_ASKED_TEXT, REFUND_STARTING_TEXT, type DeskLabel, type DeskPhase, type DeskRefusalCode, type DeskSellStop, type DeskTone, type PayLinkCloseReason } from "./contracts";
 
 /* ------------------------------------------------------------------- facts */
 
@@ -128,9 +128,11 @@ export type DeskTwist =
   | "refund_due"
   | "cancelling"
   | "cancelled"
-  /** No refund yet. */
+  /** Cancelled through the API a moment ago: our refund opens by itself. */
+  | "refund_starting"
+  /** No refund, and nothing that starts one. */
   | "cancelled_no_refund"
-  /** The same, cancelled by hand: nobody recorded what TravelDesk returns, or it is recorded and the refund follows. */
+  /** Cancelled by hand: nobody recorded what TravelDesk returns, or it is recorded and the refund follows. */
   | "record_return"
   | "return_recorded"
   /** No refund at all: TravelDesk returned nothing. */
@@ -280,7 +282,8 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
     if (o.items.length > 0 && failed.length === o.items.length) {
       if (o.status === "refunded" || o.refundDone) return stage("not_booked_refunded", "cancelled");
       if (o.noRefund) return stage("not_booked_refunded", "nothing_returned");
-      return o.refundStarted ? stage("not_booked_refunding", "cancelled") : stage("attention", returnTwist(cancelledByHand(o)));
+      if (o.refundStarted) return stage("not_booked_refunding", "cancelled");
+      return refundOpensNext(o) ? stage("not_booked_refunding", "refund_starting") : stage("attention", returnTwist(cancelledByHand(o)));
     }
     return stage("attention");
   }
@@ -304,6 +307,9 @@ export function cancelWaiting(o: Pick<DeskOrderFacts, "items">): DeskCancelFacts
 export function cancelledByHand(o: Pick<DeskOrderFacts, "items">): DeskCancelFacts | null {
   return o.items.find((i) => i.booking === "cancelled" && i.cancel?.kind === "waiting" && i.cancel.manual)?.cancel ?? null;
 }
+
+/** TravelDesk made our API cancel, and the open request has not opened its refund yet. A flagged one is for a person. */
+const refundOpensNext = (o: Pick<DeskOrderFacts, "items">): boolean => o.items.some((i) => i.booking === "cancelled" && i.cancel?.kind === "waiting" && !i.cancel.manual && !i.cancel.late);
 
 /** What a cancelled booking without a refund waits for. A share that cannot be read is for operations, as without a request. */
 function returnTwist(cancel: DeskCancelFacts | null): DeskTwist {
@@ -443,6 +449,7 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       return say("Not booked, card not charged", "warning", "Offer another time or activity", 1);
     case "not_booked_refunding":
       if (s.twist === "cancelling") return say("Cancelling with TravelDesk", "info", "Wait. Do not book again", 3);
+      if (s.twist === "refund_starting") return say(REFUND_STARTING_TEXT, "info", "The refund starts by itself. Wait", 3);
       if (s.twist === "cancelled") return say("Cancelled, refund started", "warning", "Give the client the amount", 1);
       if (s.twist === "late") return say("Paid too late, refund started", "warning", "Nothing booked. Give the client the amount", 1);
       if (s.twist === "refund_due") return say("Not booked, refund starting", "warning", "Tell the client the money comes back in full", 1);
@@ -584,8 +591,8 @@ const WITH_TOTAL: ReadonlySet<string> = new Set(["desk.price_checked", "desk.pay
 export function historyText(action: string, after: unknown): string {
   const spelled = action.replace(/^[a-z]+\./, "").replace(/_/g, " ");
   const text = HISTORY[action] ?? spelled.charAt(0).toUpperCase() + spelled.slice(1);
-  // The client pressed it on the booking page themselves.
-  if (action === "desk.cancel_requested" && ["customer", "guest"].includes((after as { via?: string } | null)?.via ?? "")) return "Client cancelled online";
+  // The client pressed it on the booking page. TravelDesk has not answered yet.
+  if (action === "desk.cancel_requested" && ["customer", "guest"].includes((after as { via?: string } | null)?.via ?? "")) return "Client asked to cancel online";
   if (action === "desk.sale_approved" && (after as { selfApproved?: unknown } | null)?.selfApproved === true) return withTotal(HISTORY["desk.sale_self_approved"] ?? text, after);
   return WITH_TOTAL.has(action) ? withTotal(text, after) : text;
 }

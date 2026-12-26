@@ -251,6 +251,109 @@ describe("CancellationPanel: between the press and the refreshed status", () => 
   });
 });
 
+describe("CancellationPanel: from the press to the answer", () => {
+  /** Runs the effects of the last draw and answers how often each empty ref got the focus. */
+  function focused(view: CancellationView): number {
+    draw(view);
+    const focus = vi.fn();
+    for (const ref of hooks.refs) if (ref.current === null) ref.current = { focus };
+    vi.stubGlobal("window", { setTimeout: () => 0, clearTimeout: () => {} });
+    try {
+      for (const run of hooks.effects) run();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    return focus.mock.calls.length;
+  }
+
+  it("one line takes the focus and no button is left, for a cancel, a step and a request to our team", async () => {
+    const pastDeadline: CancellationView = { kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true };
+    for (const [view, labels, line] of [
+      [FULL, ["Cancel this booking", "Yes, cancel this booking"], "Sending your cancellation…"],
+      [PARTIAL, ["Ask to cancel, up to 75% back", "Yes, ask to cancel"], "Sending your request…"],
+      [pastDeadline, ["Ask our team"], "Sending your request…"],
+      [requested({ status: "refused" }), ["Ask our team"], "Sending your request…"],
+    ] as const) {
+      hooks.cells = [];
+      hooks.refs = [];
+      let answer = (_: unknown) => {};
+      api.requestCancellation.mockReturnValue(new Promise((done) => (answer = done)));
+      for (const label of labels) await press(view, label);
+      const html = htmlOf(view);
+      expect(plain(html), line).toBe(line);
+      expect(html).toMatch(/<p tabindex="-1" aria-live="polite"/);
+      expect(buttons(draw(view))).toHaveLength(0);
+      expect(focused(view)).toBe(1);
+      // The answer changes the words of the same line, so the focus has nowhere to go.
+      answer({ kind: "accepted", status: "requested" });
+      await new Promise((done) => setTimeout(done, 0));
+      expect(plain(htmlOf(view))).toBe("We have your request. This page is updating.");
+    }
+  });
+
+  it("a call that failed brings the question back, with the focus on it", async () => {
+    api.requestCancellation.mockRejectedValue(new Error("offline"));
+    await press(FULL, "Cancel this booking");
+    await press(FULL, "Yes, cancel this booking");
+    expect(plain(htmlOf(FULL))).toContain("Nothing has changed on your booking.");
+    expect(buttons(draw(FULL)).map((b) => textOf(b.props.children))).toEqual(["Yes, cancel this booking", "Keep my booking"]);
+    expect(focused(FULL)).toBe(1);
+  });
+
+  it("a press without a question to go back to: the focus goes to the panel", async () => {
+    const pastDeadline: CancellationView = { kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true };
+    for (const fail of [() => api.requestCancellation.mockRejectedValue(new Error("offline")), () => api.requestCancellation.mockResolvedValue({ kind: "not_found" })]) {
+      hooks.cells = [];
+      hooks.refs = [];
+      fail();
+      draw(pastDeadline);
+      const focus = vi.fn();
+      hooks.refs[0]!.current = { focus };
+      await press(pastDeadline, "Ask our team");
+      expect(focus).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe("CancellationPanel: a refused late press", () => {
+  const TEXT = "The free cancellation deadline for this booking has passed, so it cannot be cancelled for a refund online.";
+  const late = async (view: CancellationView = FULL) => {
+    api.requestCancellation.mockResolvedValueOnce({ kind: "not_eligible", reason: "past_deadline" });
+    await press(view, "Cancel this booking");
+    await press(view, "Yes, cancel this booking");
+  };
+
+  it("the old offer and its button are gone while the page still shows the old status", async () => {
+    await late();
+    for (const view of [FULL, { ...FULL }]) {
+      expect(plain(htmlOf(view))).toBe(TEXT);
+      expect(buttons(draw(view))).toHaveLength(0);
+    }
+    // Another offer is the new status.
+    expect(plain(htmlOf(PARTIAL))).toContain("Ask to cancel, up to 75% back");
+  });
+
+  it("the reason is said once when the new status gives the same one, and our team can still be asked", async () => {
+    await late();
+    const html = htmlOf({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true });
+    expect(plain(html).split(TEXT)).toHaveLength(2);
+    expect(html).toMatch(/<div role="alert"/);
+    expect(plain(html)).toContain("Ask our team");
+    // Another reason is news.
+    expect(plain(htmlOf({ kind: "not_eligible", reason: "activity_started", exceptionAllowed: false })).length).toBeGreaterThan(TEXT.length);
+    // Without a press the panel says it itself.
+    hooks.cells = [];
+    expect(plain(htmlOf({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: false }))).toBe(TEXT);
+  });
+
+  it("an amount that changed keeps its offer: the client is asked to try again", async () => {
+    api.requestCancellation.mockResolvedValueOnce({ kind: "not_eligible", reason: "step_passed" });
+    await press(FULL, "Cancel this booking");
+    await press(FULL, "Yes, cancel this booking");
+    expect(buttons(draw(FULL))).toHaveLength(1);
+  });
+});
+
 describe("CancellationPanel: a client who asked our team and can still cancel for free", () => {
   const ASKED: CancellationView = { ...FULL, askedAt: "2030-01-11T05:00:00.000Z" };
 
@@ -268,18 +371,36 @@ describe("CancellationPanel: a client who asked our team and can still cancel fo
     expect(plain(htmlOf(requested({ status: "cancelling" })))).not.toContain("This page is updating");
   });
 
-  it("a question just sent, or a cancel answered with the open question, does not leave the panel waiting", async () => {
+  it("a question just sent does not leave the panel waiting, also when our team ended it before the page refreshed", async () => {
     api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "exception_open" });
     await press({ kind: "not_eligible", reason: "payment_not_refundable", exceptionAllowed: true }, "Ask our team");
     expect(plain(htmlOf(ASKED))).toContain("Our team has your request");
     expect(buttons(draw(ASKED))).toHaveLength(1);
+    for (const offer of [FULL, PARTIAL]) {
+      expect(plain(htmlOf(offer))).not.toContain("This page is updating");
+      expect(buttons(draw(offer))).toHaveLength(1);
+    }
+  });
 
-    hooks.cells = [];
+  it("a cancel just sent keeps waiting while an older answer still shows the offer, with or without the question", async () => {
+    api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "cancelling" });
+    await press(FULL, "Cancel this booking");
+    await press(FULL, "Yes, cancel this booking");
+    for (const view of [FULL, ASKED]) {
+      expect(buttons(draw(view))).toHaveLength(0);
+      expect(plain(htmlOf(view))).toContain("We have your request. This page is updating.");
+    }
+  });
+
+  it("pressed just after the free time: says that it was not cancelled and why, beside the open question", async () => {
+    api.requestCancellation.mockResolvedValueOnce({ kind: "not_eligible", reason: "past_deadline" });
     await press(ASKED, "Cancel this booking");
     await press(ASKED, "Yes, cancel this booking");
-    const late = plain(htmlOf(requested({ status: "exception_open", requestKind: "exception", requestedAt: "2030-01-11T05:00:00.000Z" })));
-    expect(late).toContain("Our team has your request and is looking at it.");
-    expect(late).not.toContain("This page is updating");
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    const html = htmlOf(requested({ status: "exception_open", requestKind: "exception", requestedAt: "2030-01-11T05:00:00.000Z" }));
+    expect(html).toMatch(/<div role="alert"[^>]*>The free cancellation deadline for this booking has passed, so it cannot be cancelled for a refund online\.<\/div>/);
+    expect(plain(html)).toContain("Our team has your request and is looking at it.");
+    expect(plain(html)).not.toContain("This page is updating");
   });
 });
 

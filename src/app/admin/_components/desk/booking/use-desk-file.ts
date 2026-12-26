@@ -6,6 +6,7 @@ import { deskStatus, updateDraft } from "@/app/admin/_actions/desk";
 import type { ActionResult } from "@/app/admin/_actions/result";
 import type { DeskDraft, DeskFileView } from "@/server/staffdesk/contracts";
 import { reach, refusalText } from "../home/reach";
+import { onTabReturn } from "../home/use-poll";
 import { nextAskMs, quietMinutes } from "./next-step";
 
 /**
@@ -147,8 +148,9 @@ export function useDraft(view: DeskFileView): DraftEditor {
 }
 
 /**
- * The light poll (plan 2.14): while the server says something is waited for, and rarely while a ticket is ready
- * (`nextAskMs`). Never in a hidden tab, slower the longer nothing changes. Coming back to the tab asks once in any case. A changed token reads the page again.
+ * The light poll (plan 2.14): while the server says something is waited for, and while a ticket is ready (`nextAskMs`).
+ * Never in a hidden tab, slower the longer nothing changes. Coming back to the tab or its window asks at once in any case.
+ * A changed token reads the page again.
  */
 export function useStatusPoll(view: DeskFileView): { quiet: number | null; offline: boolean } {
   const router = useRouter();
@@ -192,17 +194,17 @@ export function useStatusPoll(view: DeskFileView): { quiet: number | null; offli
       setQuiet(more ? quietMinutes(Date.now() - since) : null);
       plan();
     }
-    const onVisibility = () => {
-      window.clearTimeout(timer);
-      if (!document.hidden) void ask();
-    };
+    const stop = () => window.clearTimeout(timer);
     setQuiet(null);
     plan();
-    document.addEventListener("visibilitychange", onVisibility);
+    const unwatch = onTabReturn(document, window, () => {
+      stop();
+      void ask();
+    }, stop);
     return () => {
       over = true;
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
+      stop();
+      unwatch();
     };
   }, [fileId, token, waiting, pollAfterMs, router]);
 

@@ -713,11 +713,14 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * page opened before doc 32) it means the full one. When another percent is
    * due by now nothing is created (`step_passed`).
    *
-   * An open request is the answer, with one exception: a free cancel takes the
-   * place of the client's own question to our team about the same booking. The
-   * question is locked and closed in the transaction that makes the cancel, so
-   * a staff cancel at the same moment ends in one request, and a question is
-   * never left closed with nothing in its place.
+   * An open cancellation is the answer to every press, and an open question to
+   * our team is the answer to another question. A free cancel takes the place
+   * of the client's own question about the same booking: it is locked and
+   * closed in the transaction that makes the cancel, so a staff cancel at the
+   * same moment ends in one request, and a question is never left closed with
+   * nothing in its place. Any other cancel that meets an open question is
+   * refused with the reason, because nothing was cancelled, and the question
+   * stays open.
    */
   async function request(input: { orderId: string; orderItemId: string; kind: "cancel" | "exception"; via: "customer" | "guest"; expectedPercent?: number }): Promise<CancellationRequestResult> {
     const now = deps.now();
@@ -732,7 +735,12 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     if (!facts) return { ok: false, reason: "not_found" };
     const evaluation = evaluateCancellation(facts, now);
     const ask = open && evaluation.kind === "eligible" && isOpenClientAsk(open, facts.booking?.id) ? open : null;
-    if (open && !ask) return answer(open);
+    if (open && !ask) {
+      // Staff may have cancelled it since the question was read.
+      const latest = await openRequestFor(item.id);
+      if (latest?.kind === "supported") return answer(latest);
+      return { ok: false, reason: "not_eligible", ineligible: evaluation.kind === "not_eligible" ? evaluation.reason : evaluation.kind === "partial" ? "past_deadline" : "not_supported" };
+    }
 
     if (input.kind === "cancel") {
       const percent = offeredPercent(evaluation);
@@ -785,9 +793,9 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     if (inserted.count !== 1) {
       // The other request won; answer with it.
       const other = await openRequestFor(item.id);
-      if (other) return answer(other);
-      // Our team closed the question just now, and nothing else is open.
-      if (ask) throw changed();
+      if (other && (other.kind === "supported" || !supported)) return answer(other);
+      // A question was opened or closed just now, and nothing was cancelled.
+      if (supported) throw changed();
       throw new Error("cancellation request was neither inserted nor found");
     }
     emitEvent("cancellation.requested", { requestId: id, kind: supported ? "supported" : "exception", via: input.via });
@@ -1668,7 +1676,12 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
 
     if (state === "cancelled") return openItemRefund(row);
     if (state === "cancel_refused") {
-      await prisma.cancellationRequest.updateMany({ where: { id: row.id, status: row.status, closedAt: null }, data: { status: "refused", reasonCode: "cancel_refused", closedAt: now, updatedAt: now } });
+      await prisma.$transaction(async (tx) => {
+        const { count } = await tx.cancellationRequest.updateMany({ where: { id: row.id, status: row.status, closedAt: null }, data: { status: "refused", reasonCode: "cancel_refused", closedAt: now, updatedAt: now } });
+        if (count !== 1) return;
+        const item = await tx.orderItem.findUniqueOrThrow({ where: { id: row.orderItemId }, select: { fulfilmentOrigin: true } });
+        if (isDeskItem(item)) await auditDeskFile(tx, SYSTEM_ACTOR, "desk.supplier_refused_cancel", row.orderId, { orderItemId: row.orderItemId, requestId: row.id });
+      }, TX_OPTIONS);
       emitEvent("cancellation.refused", { requestId: row.id });
       return "refused";
     }

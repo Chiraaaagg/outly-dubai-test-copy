@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { startPoll } from "../use-poll";
+import { onTabReturn, startPoll } from "../use-poll";
 
 /** The quiet refresh: it runs while the tab is in front, never while it is hidden, and once on return. */
 
@@ -63,5 +63,26 @@ describe("startPoll", () => {
     vi.advanceTimersByTime(5000);
     expect(run).not.toHaveBeenCalled();
     expect(listeners.size).toBe(0);
+  });
+});
+
+describe("onTabReturn", () => {
+  it("says so when the tab is shown and when its window gets the focus, never for a hidden tab, and leaves no listener", () => {
+    const { page, turn, listeners } = tab();
+    const win = tab();
+    const back = vi.fn();
+    const away = vi.fn();
+    const stop = onTabReturn(page, win.page as unknown as Window, back, away);
+    const focus = () => win.listeners.forEach((l) => l());
+    expect(back).not.toHaveBeenCalled();
+    focus();
+    expect(back).toHaveBeenCalledTimes(1);
+    turn("hidden");
+    focus();
+    expect([back.mock.calls.length, away.mock.calls.length]).toEqual([1, 1]);
+    turn("visible");
+    expect([back.mock.calls.length, away.mock.calls.length]).toEqual([2, 1]);
+    stop();
+    expect([listeners.size, win.listeners.size]).toEqual([0, 0]);
   });
 });

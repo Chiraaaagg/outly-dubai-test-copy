@@ -183,6 +183,28 @@ describe("projectCustomerStatus: a Desk order", () => {
     expect(page({ request: { ...ask, kind: "supported", status: "cancelling", clientAsk: false } }).items[0].cancellation).toMatchObject({ kind: "requested", requestKind: "supported" });
   });
 
+  it("a question that has ended gives the free cancel back; after the free time its closing words show", () => {
+    // `declined` and `handled_offline` reach the page as the same closed status.
+    const closed = { kind: "exception" as const, status: "exception_closed" as const, createdAt: T0, updatedAt: T0, clientAsk: false };
+    const page = (over: Partial<Item>, now = NOW) =>
+      projectCustomerStatus(snap("fulfilled", { captured: 45_000n, order: { status: "confirmed" }, item: { status: "confirmed", booking: confirmedBooking, cancellation: facts(), request: closed, ...over } }), now).items[0]!.cancellation;
+    expect(page({})).toEqual({ kind: "eligible", refundMinor: "45000", currency: "AED", untilUtc: "2030-01-14T06:00:00.000Z" });
+    const ended = { kind: "requested", requestKind: "exception", status: "exception_closed" };
+    expect(page({}, new Date("2030-01-14T06:00:00.000Z"))).toMatchObject(ended);
+    expect(page({ cancellation: facts({ ticketsStored: true }) })).toMatchObject(ended);
+    // A website client in a refund step gets that step back; a Desk client has no such offer.
+    const step = new Date("2030-01-14T06:00:00.000Z");
+    const refundSteps = { v: 1 as const, basis: "slot_start" as const, startUtc: "2030-01-15T06:00:00.000Z", steps: [{ percent: 75, moreThanHours: 12, untilUtc: "2030-01-14T18:00:00.000Z" }] };
+    const policy = { freeCancellationUntilUtc: step.toISOString(), nonRefundableAfterConfirm: false, refundSteps };
+    const website = { desk: false, instant: true, cancellation: facts({ rail: "self_serve", fulfilmentOrigin: "instant_checkout", policy }) };
+    expect(page(website, step)).toEqual({ kind: "partial", percent: 75, refundMinor: "33750", currency: "AED", untilUtc: "2030-01-14T18:00:00.000Z" });
+    expect(page({ ...website, request: { ...closed, status: "exception_open", clientAsk: true } }, step)).toMatchObject({ kind: "requested", status: "exception_open" });
+    expect(page(website, new Date("2030-01-14T18:00:00.000Z"))).toMatchObject(ended);
+    expect(page({ cancellation: facts({ policy }) }, step)).toMatchObject(ended);
+    // A cancellation the operator refused is not a question.
+    expect(page({ request: { ...closed, kind: "supported", status: "refused" } })).toMatchObject({ kind: "requested", requestKind: "supported", status: "refused" });
+  });
+
   it("several items: each has its own deadline and its own offer", () => {
     const s = snap("fulfilled", { captured: 45_000n, order: { status: "confirmed" }, item: { status: "confirmed", booking: confirmedBooking, cancellation: facts() } });
     const over = facts({ policy: { freeCancellationUntilUtc: "2030-01-10T07:59:59.000Z", nonRefundableAfterConfirm: false } });

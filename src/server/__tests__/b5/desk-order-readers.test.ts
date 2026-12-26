@@ -269,7 +269,7 @@ describe.skipIf(!dbEnabled)("Desk orders in the existing readers", () => {
       }
     });
 
-    it("any other open request stays as it is and is the answer: about another booking, asked by staff, or past the free time", async () => {
+    it("a cancel that cannot take the place of an open question is refused with the reason, and the question stays: another booking, asked by staff, or past the free time", async () => {
       const other = await desk("ask-other-booking");
       await byClient(other, "exception");
       await prisma.cancellationRequest.updateMany({ where: { orderItemId: other.itemId }, data: { supplierBookingId: null } });
@@ -277,11 +277,53 @@ describe.skipIf(!dbEnabled)("Desk orders in the existing readers", () => {
       await cancel(staffs, as(ops, "ops"), "exception");
       const late = await desk("ask-late", { freeCancellationUntilUtc: "2020-01-01T00:00:00.000Z" });
       await byClient(late, "exception");
-      for (const o of [other, staffs, late]) {
+      const paid = await desk("ask-frozen", { capturedMinor: 0n });
+      await byClient(paid, "exception");
+      for (const [o, ineligible] of [[other, "not_supported"], [staffs, "not_supported"], [late, "past_deadline"], [paid, "payment_not_refundable"]] as const) {
         const [open] = await requests(o);
-        expect(await byClient(o, "cancel", 100), o.reference).toEqual({ ok: true, status: "exception_open", requestId: open!.id, created: false });
+        expect(await byClient(o, "cancel", 100), o.reference).toEqual({ ok: false, reason: "not_eligible", ineligible });
+        // Another question is still answered with the open one.
+        expect(await byClient(o, "exception"), o.reference).toEqual({ ok: true, status: "exception_open", requestId: open!.id, created: false });
         expect(await requests(o), o.reference).toMatchObject([{ id: open!.id, status: "exception_open", closedAt: null }]);
         expect(await prisma.supplierJob.count({ where: { supplierBookingId: o.bookingId! } }), o.reference).toBe(0);
+      }
+    });
+
+    it("asked in time and pressed after the free time: refused, and staff are still offered what the question fixed", async () => {
+      const until = "2030-01-11T06:00:00.000Z";
+      const now = () => new Date("2030-01-11T06:00:01.000Z");
+      const o = await desk("pressed-late", { freeCancellationUntilUtc: until });
+      await byClient(o, "exception");
+      const pressed = await cancellation.createCancellationService({ now }).request({ orderId: o.id, orderItemId: o.itemId, kind: "cancel", via: "guest", expectedPercent: 100 });
+      expect(pressed).toEqual({ ok: false, reason: "not_eligible", ineligible: "past_deadline" });
+      expect(await requests(o)).toMatchObject([{ kind: "exception", status: "exception_open", closedAt: null }]);
+      expect((await queue.opsQueueService.orderDetail(as(ops, "ops"), o.reference, { now: now() }))!.items[0]!.staffCancellation).toMatchObject({ allowed: true, percent: 100, byHand: true, fixedByClient: true });
+    });
+
+    it("two tabs, one cancels and one asks our team: the cancel is made or says that nothing changed, never answered with the question", async () => {
+      for (let i = 0; i < 5; i++) {
+        const o = i % 2 ? await confirmed(`tabs-${i}`) : await desk(`tabs-${i}`);
+        const [pressed, asked] = await Promise.all([byClient(o, "cancel", 100).catch((e: unknown) => e), byClient(o, "exception")]);
+        const made = (await requests(o)).filter((r) => r.kind === "supported");
+        if (made.length) expect(pressed, `${i}`).toMatchObject({ ok: true, requestId: made[0]!.id, created: true });
+        else expect(pressed, `${i}`).toMatchObject({ code: "CONFLICT" });
+        expect(asked, `${i}`).toMatchObject({ ok: true });
+        expect(await byClient(o, "cancel", 100), `${i}`).toMatchObject({ ok: true, created: made.length === 0 });
+        expect((await requests(o)).filter((r) => r.closedAt === null), `${i}`).toMatchObject([{ kind: "supported" }]);
+      }
+    });
+
+    it("TravelDesk refuses the cancel: the booking file says so once, for the client's cancel and for staff's", async () => {
+      for (const by of ["client", "staff"] as const) {
+        const { o, fileId } = await deskOnFile(`api-refused-${by}`);
+        await (by === "client" ? byClient(o, "cancel", 100) : cancel(o, as(ops, "ops")));
+        const [row] = await requests(o);
+        await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "cancel_refused", closedAt: new Date() } });
+        for (let i = 0; i < 2; i++) await cancellation.createCancellationService().advance(row as never);
+        expect(await prisma.cancellationRequest.findUniqueOrThrow({ where: { id: row!.id } }), by).toMatchObject({ status: "refused", reasonCode: "cancel_refused", closedAt: expect.any(Date), refundId: null });
+        const file = await history(fileId);
+        expect(file.map((h) => h.action), by).toEqual(["desk.cancel_requested", "desk.supplier_refused_cancel"]);
+        expect(file[1], by).toEqual({ action: "desk.supplier_refused_cancel", actorType: "system", actorId: null, after: { orderId: o.id, orderItemId: o.itemId, requestId: row!.id } });
       }
     });
 
@@ -350,8 +392,15 @@ describe.skipIf(!dbEnabled)("Desk orders in the existing readers", () => {
       const shown = async (o: InstantOrder) => projectCustomerStatus((await loadStatusSnapshot({ orderId: o.id, canDownload: true }))!, new Date()).items[0]!;
       const o = await desk("page");
       expect((await shown(o)).cancellation).not.toHaveProperty("askedAt");
+      for (const reasonCode of ["declined", "handled_offline"]) {
+        await byClient(o, "exception");
+        await prisma.cancellationRequest.updateMany({ where: { orderItemId: o.itemId, closedAt: null }, data: { status: "exception_closed", reasonCode, closedAt: new Date(), attentionRequiredAt: null } });
+        const { cancellation: offered } = await shown(o);
+        expect(offered, reasonCode).toMatchObject({ kind: "eligible" });
+        expect(offered, reasonCode).not.toHaveProperty("askedAt");
+      }
       await byClient(o, "exception");
-      const [ask] = await requests(o);
+      const ask = (await requests(o)).find((r) => r.closedAt === null);
       expect((await shown(o)).cancellation).toEqual({ kind: "eligible", refundMinor: "45000", currency: "AED", untilUtc: "2030-01-14T06:00:00.000Z", askedAt: ask!.createdAt.toISOString() });
       await byClient(o, "cancel", 100);
       expect((await shown(o)).cancellation).toMatchObject({ kind: "requested", requestKind: "supported", status: "cancelling" });

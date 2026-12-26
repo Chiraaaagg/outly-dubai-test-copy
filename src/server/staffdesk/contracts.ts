@@ -196,6 +196,8 @@ export interface DeskLabel {
 
 /** The label of a booking whose client asked our team to cancel. Shared, so the screen knows not to offer words that ignore it. */
 export const CLIENT_ASKED_TEXT = "Client asked to cancel";
+/** TravelDesk cancelled it a moment ago and our refund has not opened yet. Shared, because the screen has words for the client then. */
+export const REFUND_STARTING_TEXT = "Cancelled, refund starting";
 
 /** The light poll. No personal data. `token` changes whenever the screen must reload the file. */
 export interface DeskStatus {

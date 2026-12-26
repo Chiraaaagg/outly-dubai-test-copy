@@ -28,6 +28,23 @@ export function startPoll(page: Page, run: () => void, everyMs: number | null): 
   };
 }
 
+/**
+ * Calls `back` when the tab becomes visible or its window gets the focus, and `away` when the tab is hidden. A window
+ * beside another one stays visible, so only the focus tells that the person is back. Returns the stop function.
+ */
+export function onTabReturn(page: Page, win: Pick<Window, "addEventListener" | "removeEventListener">, back: () => void, away: () => void): () => void {
+  const onFocus = () => {
+    if (page.visibilityState !== "hidden") back();
+  };
+  const onChange = () => (page.visibilityState === "hidden" ? away() : back());
+  page.addEventListener("visibilitychange", onChange);
+  win.addEventListener("focus", onFocus);
+  return () => {
+    page.removeEventListener("visibilitychange", onChange);
+    win.removeEventListener("focus", onFocus);
+  };
+}
+
 export function usePoll(run: () => void, everyMs: number | null) {
   const latest = useRef(run);
   useEffect(() => {

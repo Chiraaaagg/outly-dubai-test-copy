@@ -133,11 +133,26 @@ export function pollDelay(unchangedMs: number, base = 5_000): number {
   return base;
 }
 
+/** The pace of the booking list. */
+const CLIENT_CAN_CANCEL_MS = 15_000;
+
+/** Until its free time ends, which is never after the start, the client can cancel online, and the ticket on the screen is dead at once. */
+function clientCanCancel({ status, check }: Pick<DeskFileView, "status" | "check">, now: number): boolean {
+  return status.phase === "ticket_ready" && check !== null && !check.nonRefundableAfterConfirm && check.freeCancellationUntil !== null && now < Date.parse(check.freeCancellationUntil);
+}
+
 /**
  * When the open screen asks again, or null for not by itself. A ticket that is ready waits for nothing, but the booking
- * may still be cancelled elsewhere: the screen then looks now and then until the activity is over.
+ * may still be cancelled elsewhere: every 15 s while the client can do it, then now and then until the activity is over.
  */
-export function nextAskMs(view: Pick<DeskFileView, "draft" | "pollAfterMs" | "status" | "change">, waiting: boolean, unchangedMs: number, now: number): number | null {
+export function nextAskMs(view: AskedView, waiting: boolean, unchangedMs: number, now: number): number | null {
+  const pace = usualAskMs(view, waiting, unchangedMs, now);
+  return clientCanCancel(view, now) ? Math.min(pace ?? CLIENT_CAN_CANCEL_MS, CLIENT_CAN_CANCEL_MS) : pace;
+}
+
+type AskedView = Pick<DeskFileView, "draft" | "pollAfterMs" | "status" | "change" | "check">;
+
+function usualAskMs(view: AskedView, waiting: boolean, unchangedMs: number, now: number): number | null {
   if (waiting) return pollDelay(unchangedMs, view.pollAfterMs || undefined);
   // Somebody waits for a manager's answer, whatever became of the booking.
   if (view.change?.open) return unchangedMs < 10 * MINUTE ? 30_000 : 2 * MINUTE;

@@ -4,7 +4,7 @@ import { createElement as h, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { QRCode } from "@/components/desk-imports/qr-code";
-import { CLIENT_ASKED_TEXT, type DeskFileView } from "@/server/staffdesk/contracts";
+import { CLIENT_ASKED_TEXT, REFUND_STARTING_TEXT, type DeskFileView } from "@/server/staffdesk/contracts";
 import { DeskBooking } from "../desk-booking";
 import { ALL_PHASES, approval, check, linkPayment, NOW, qrPayment, viewOf } from "./_view";
 
@@ -276,6 +276,13 @@ describe("after payment", () => {
     expect(refunding).not.toContain("Check price again");
     expect(text(viewOf("not_booked_refunding", { label: { text: "Cancelled, refund started" } }))).not.toContain("We couldn't confirm it");
     expect(text(viewOf("not_booked_refunded"))).toContain("Not booked, refunded");
+  });
+
+  it("cancelled a moment ago: the refund starts by itself, with true words for the client and no call to operations", () => {
+    const out = text(viewOf("not_booked_refunding", { label: { text: REFUND_STARTING_TEXT, tone: "info", next: "The refund starts by itself. Wait" } }));
+    expect(out).toContain("The refund starts by itself. Wait.");
+    expect(out).toContain("Your booking is cancelled. We're starting your refund.");
+    expect(out).not.toMatch(/Ask operations|couldn't confirm|Refund:|Print ticket/);
   });
 
   it("the refund is the money going back, never the payment, and no number when it is not known", () => {

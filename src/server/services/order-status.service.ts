@@ -588,8 +588,9 @@ function remedyFor(s: StatusSnapshot): { at: string | null; kind: "release" | "r
 function cancellationView(item: StatusItemSnapshot, state: CustomerOrderState, now: Date): CancellationView {
   const r = item.request;
   const offer = cancellationOffer(item, state, now);
-  // A client who asked our team can still cancel by themselves while that is free. They also read that we have their question.
+  // A question to our team does not take the free cancel away while it is the client's own and open, and no offer once it has ended.
   if (r?.clientAsk && offer.kind === "eligible") return { ...offer, askedAt: r.createdAt.toISOString() };
+  if (r?.status === "exception_closed" && (offer.kind === "eligible" || offer.kind === "partial")) return offer;
   if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(), ...(r.partial ? { partial: r.partial } : {}), ...(r.noRefund ? { noRefund: true as const } : {}), ...(cancelledByHand(item) ? { cancelled: true as const } : {}) };
   return offer;
 }

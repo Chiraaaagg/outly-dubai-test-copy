@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { checkIsLive, nextAskMs, nextSteps, pollDelay, quietMinutes, replaceStep, wayBack } from "../next-step";
 import { approvalRefused } from "../text";
-import { ALL_PHASES, approval, linkPayment, NOW, qrPayment, viewOf } from "./_view";
+import { ALL_PHASES, approval, check, linkPayment, NOW, qrPayment, viewOf } from "./_view";
 
 /** The one main button (plan 2.14): it follows what the server said, never a rule of its own. */
 
@@ -135,7 +135,7 @@ describe("a booking that is done", () => {
   const LAST_DAY = Date.parse("2026-12-26T00:00:00+04:00");
 
   it("is looked at now and then, slower when nothing happens, and not after the day that follows the activity", () => {
-    const ready = viewOf("ticket_ready");
+    const ready = viewOf("ticket_ready", { check: check({ freeCancellationUntil: new Date(NOW).toISOString() }) });
     expect([0, 10, 60, 600].map((m) => nextAskMs(ready, false, m * MIN, NOW))).toEqual([MIN, 2 * MIN, 5 * MIN, 5 * MIN]);
     expect(nextAskMs(ready, false, 0, LAST_DAY + 48 * 60 * MIN - 1)).toBe(MIN);
     expect(nextAskMs(ready, false, 0, LAST_DAY + 48 * 60 * MIN)).toBeNull();
@@ -149,11 +149,32 @@ describe("a booking that is done", () => {
   });
 });
 
+describe("a ready ticket the client can still cancel online", () => {
+  const MIN = 60_000;
+  const until = new Date(NOW + 60 * MIN).toISOString();
+  const ready = (over = {}) => ({ ...viewOf("ticket_ready"), check: check({ freeCancellationUntil: until, ...over }) });
+
+  it("is asked about every 15 seconds until the free time ends, then at the quiet pace", () => {
+    expect([0, 10, 59].map((m) => nextAskMs(ready(), false, m * MIN, NOW + m * MIN))).toEqual([15_000, 15_000, 15_000]);
+    expect(nextAskMs(ready(), false, 60 * MIN, NOW + 60 * MIN)).toBe(5 * MIN);
+    // Something else is waited for: never slower than that.
+    expect(nextAskMs(ready(), true, 0, NOW)).toBe(5_000);
+    expect(nextAskMs(ready(), true, 30 * MIN, NOW)).toBe(15_000);
+    const change = { open: { id: "c1" } } as unknown as ReturnType<typeof viewOf>["change"];
+    expect(nextAskMs({ ...ready(), change }, false, 0, NOW)).toBe(15_000);
+  });
+
+  it("keeps the quiet pace when it was never free, or the check is not there, and asks nothing more in other phases", () => {
+    for (const view of [ready({ freeCancellationUntil: null }), ready({ nonRefundableAfterConfirm: true }), { ...ready(), check: null }]) expect(nextAskMs(view, false, 0, NOW)).toBe(MIN);
+    for (const phase of ALL_PHASES.filter((p) => p !== "ticket_ready")) expect(nextAskMs({ ...viewOf(phase), check: check({ freeCancellationUntil: until }) }, false, 0, NOW), phase).toBeNull();
+  });
+});
+
 describe("an open change request", () => {
   it("keeps the screen asking in every phase, so the answer appears by itself", () => {
     const change = { open: { id: "c1" } } as unknown as ReturnType<typeof viewOf>["change"];
-    for (const phase of ALL_PHASES) expect(nextAskMs({ ...viewOf(phase), change }, false, 0, NOW), phase).toBe(30_000);
-    expect(nextAskMs({ ...viewOf("ticket_ready"), change }, false, 600_000, NOW)).toBe(120_000);
+    for (const phase of ALL_PHASES) expect(nextAskMs({ ...viewOf(phase), change, check: null }, false, 0, NOW), phase).toBe(30_000);
+    expect(nextAskMs({ ...viewOf("ticket_ready"), change, check: null }, false, 600_000, NOW)).toBe(120_000);
     expect(nextAskMs({ ...viewOf("not_booked_refunded"), change: null }, false, 0, NOW)).toBeNull();
   });
 });
