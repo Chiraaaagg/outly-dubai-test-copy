@@ -2,13 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** "TravelDesk returns N%" at the edge the browser calls: what reaches the service, and what staff read when it refuses. */
 
-const h = vi.hoisted(() => ({ recordReturned: vi.fn(), revalidatePath: vi.fn() }));
+const h = vi.hoisted(() => ({ recordReturned: vi.fn(), checkManual: vi.fn(), revalidatePath: vi.fn() }));
 vi.mock("@/server/wiring", () => ({}));
 vi.mock("next/cache", () => ({ revalidatePath: h.revalidatePath }));
 vi.mock("@/server/services/auth.service", () => ({ authService: { requireCookies: async () => ({ actor: { type: "admin", id: "zz-staff" } }) } }));
-vi.mock("@/server/services/cancellation.service", async (original) => ({ ...(await original<object>()), cancellationService: { recordReturned: h.recordReturned } }));
+vi.mock("@/server/services/cancellation.service", async (original) => ({ ...(await original<object>()), cancellationService: { recordReturned: h.recordReturned, checkManual: h.checkManual } }));
 
-const { recordReturnedAction } = await import("../bookings");
+const { checkManualCancelAction, recordReturnedAction } = await import("../bookings");
 const { EVIDENCE_MAX } = await import("@/server/services/ops-queue.service");
 
 const ORDER = "0190a000-0000-7000-8000-000000000001";
@@ -73,5 +73,25 @@ describe("recordReturnedAction", () => {
     expect(new Set(said).size).toBe(said.length);
     expect(said[1]).toContain("was started and failed");
     expect(said.join(" ")).not.toMatch(/[\u2013\u2014]/);
+  });
+});
+
+describe("checkManualCancelAction", () => {
+  const check = (outcome: string) => {
+    h.checkManual.mockResolvedValue({ ok: true, outcome, returnedPercent: null, maxPercent: 75, refundMinor: null, currency: "AED" });
+    const fd = new FormData();
+    for (const [k, v] of Object.entries({ orderId: ORDER, requestId: REQUEST, reference: "OUT-000001" })) fd.set(k, v);
+    return checkManualCancelAction(null, fd);
+  };
+
+  it("a request that has moved on is a refusal, and the page is still refreshed", async () => {
+    h.revalidatePath.mockClear();
+    expect(await check("not_open")).toMatchObject({ ok: false, code: "CONFLICT", message: "This request is not waiting for TravelDesk any more. Nothing changed." });
+    expect(h.revalidatePath).toHaveBeenCalled();
+  });
+
+  it("every other answer stays an answer", async () => {
+    expect(await check("still_booked")).toMatchObject({ ok: true, data: { ended: false, requestId: REQUEST } });
+    expect(await check("cancelled")).toMatchObject({ ok: true, data: { ended: true, requestId: REQUEST } });
   });
 });

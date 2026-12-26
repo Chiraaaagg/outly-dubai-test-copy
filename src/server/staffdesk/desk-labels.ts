@@ -130,6 +130,9 @@ export type DeskTwist =
   | "cancelled"
   /** No refund yet. */
   | "cancelled_no_refund"
+  /** The same, cancelled by hand: nobody recorded what TravelDesk returns, or it is recorded and the refund follows. */
+  | "record_return"
+  | "return_recorded"
   /** No refund at all: TravelDesk returned nothing. */
   | "nothing_returned"
   | "cancel_refused"
@@ -277,7 +280,7 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
     if (o.items.length > 0 && failed.length === o.items.length) {
       if (o.status === "refunded" || o.refundDone) return stage("not_booked_refunded", "cancelled");
       if (o.noRefund) return stage("not_booked_refunded", "nothing_returned");
-      return o.refundStarted ? stage("not_booked_refunding", "cancelled") : stage("attention", "cancelled_no_refund");
+      return o.refundStarted ? stage("not_booked_refunding", "cancelled") : stage("attention", returnTwist(cancelledByHand(o)));
     }
     return stage("attention");
   }
@@ -295,6 +298,18 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
 /** The open cancellation TravelDesk has not answered. Release 1 sells one line per order, so there is at most one. */
 export function cancelWaiting(o: Pick<DeskOrderFacts, "items">): DeskCancelFacts | null {
   return o.items.find((i) => i.cancel?.kind === "waiting" && i.booking !== null && CANCEL_UNANSWERED.has(i.booking))?.cancel ?? null;
+}
+
+/** The open request of a booking TravelDesk has already cancelled by hand: only what it returns, or the refund, is left. */
+export function cancelledByHand(o: Pick<DeskOrderFacts, "items">): DeskCancelFacts | null {
+  return o.items.find((i) => i.booking === "cancelled" && i.cancel?.kind === "waiting" && i.cancel.manual)?.cancel ?? null;
+}
+
+/** What a cancelled booking without a refund waits for. A share that cannot be read is for operations, as without a request. */
+function returnTwist(cancel: DeskCancelFacts | null): DeskTwist {
+  if (!cancel || cancel.percent === null) return "cancelled_no_refund";
+  if (cancel.upTo) return "record_return";
+  return cancel.percent === 0 ? "nothing_returned" : "return_recorded";
 }
 
 /** The free time a waiting client asked in, while acting on it still helps: TravelDesk has not refused, and the activity has not started. */
@@ -435,6 +450,9 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       if (s.twist === "nothing_returned") return say("Cancelled, no refund", "neutral", "TravelDesk returned nothing. Done", 9);
       return s.twist === "cancelled" ? say("Cancelled, refunded", "neutral", "Done", 9) : say("Not booked, refunded", "neutral", "Offer another time or activity", 5);
     case "attention":
+      if (s.twist === "record_return") return say("Cancelled, no refund yet", "warning", "Ask operations to record what TravelDesk returns", 1);
+      if (s.twist === "return_recorded") return say("Cancelled, no refund yet", "warning", "The refund starts by itself. Wait", 1);
+      if (s.twist === "nothing_returned") return say("Cancelled, no refund yet", "warning", "No refund is due. The request closes by itself", 1);
       if (s.twist === "cancelled_no_refund") return say("Cancelled, no refund yet", "warning", "Ask operations about the refund", 1);
       if (s.twist === "stopped") return say("Payment stopped", "danger", c.manager ? "Open the booking and check it. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);
       return say("Outcome unknown", "danger", c.manager ? "Check with operations. Do not book again" : "Call a manager. Do not book again", c.manager ? 0 : 1);

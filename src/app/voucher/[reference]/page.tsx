@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { FindYourBooking, SupportLink } from "@/components/commerce/order-status/support";
 import { StatePill } from "@/components/commerce/order-status/state-pill";
 import { TicketList } from "@/components/commerce/order-status/ticket-list";
-import { toneForState } from "@/components/commerce/order-status/presenters";
+import { shownState, toneForState } from "@/components/commerce/order-status/presenters";
 import { ButtonLink } from "@/components/ui/button";
 import { Breadcrumbs, Card } from "@/components/ui/primitives";
 import { isValidReference, normaliseReference } from "@/lib/reference";
@@ -63,13 +63,13 @@ export default async function VoucherPage({ params }: { params: Promise<{ refere
                   <h2 id={headingId} className="min-w-0 text-lg leading-snug">
                     {item.title}
                   </h2>
-                  <StatePill state={item.state} tone={toneForState(item.state)} size="sm" />
+                  <StatePill state={shownState(item)} tone={toneForState(shownState(item))} size="sm" />
                 </div>
                 <p className="mt-1 text-sm text-ink-600">
                   {formatDateLong(item.serviceDate)}
                   {item.timeslot ? ` · ${item.timeslot}` : ""} · {item.paxLabel}
                 </p>
-                <TicketList tickets={item.tickets} itemState={item.state} headingId={headingId} className="mt-3" />
+                <TicketList tickets={item.tickets} itemState={shownState(item)} headingId={headingId} className="mt-3" />
               </Card>
             );
           })}

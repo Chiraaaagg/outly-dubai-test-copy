@@ -31,5 +31,16 @@ export function isLast(answer: { turn: number } | null, others: readonly ({ turn
   return answer !== null && others.every((o) => o === null || o.turn < answer.turn);
 }
 
-/** Whether the record dialog closes because what it sent was just saved. `sent`: null since it was opened again. */
-export const justRecorded = (result: { ok: boolean } | null, sent: object | null): boolean => result?.ok === true && sent !== null;
+type RecordAnswer = { ok: boolean; code?: string };
+
+/** An answer refused because the request has moved on: the refund started, or it closed. The panel says it, because the refresh takes the form away. */
+export const isFinalRefusal = (result: RecordAnswer | null): boolean => result?.ok === false && (result.code === "CONFLICT" || result.code === "NOT_FOUND");
+
+/** Whether the record dialog closes on the answer to what it sent: saved, or refused for good. `sent`: null since it was opened again. */
+export const recordAnswered = (result: RecordAnswer | null, sent: object | null): boolean => sent !== null && (result?.ok === true || isFinalRefusal(result));
+
+/** The typed percent as a whole number from 0 to `max`. Null for anything else: the browser's own check can be off, and an empty field is not 0. */
+export function wholePercent(text: string, max: number): number | null {
+  const n = /^\d{1,3}$/.test(text) ? Number(text) : null;
+  return n !== null && n <= max ? n : null;
+}

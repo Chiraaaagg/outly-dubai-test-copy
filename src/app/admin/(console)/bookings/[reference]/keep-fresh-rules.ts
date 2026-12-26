@@ -15,9 +15,12 @@ export function freshDelayMs(waiting: boolean, unchangedMs: number, lastDay: str
   return unchangedMs < 10 * MINUTE ? 15_000 : MINUTE;
 }
 
-type Field = { type: string; value: string; checked?: boolean; defaultChecked?: boolean; options?: ArrayLike<{ defaultSelected: boolean }>; selectedIndex?: number };
+type Field = { type: string; value: string; dataset?: { prefilled?: string }; checked?: boolean; defaultChecked?: boolean; options?: ArrayLike<{ defaultSelected: boolean }>; selectedIndex?: number };
 
-/** Whether a person typed or chose something here. Every text field of the page starts empty. */
+/**
+ * Whether a person typed or chose something here. A text field starts empty, or with the value it names in
+ * `data-prefilled`. Not `defaultValue`: React keeps that equal to what is typed in a controlled field.
+ */
 export function changedByHand(f: Field): boolean {
   if (f.type === "hidden") return false;
   if (f.options) {
@@ -26,7 +29,7 @@ export function changedByHand(f: Field): boolean {
     return f.selectedIndex !== Math.max(first, 0);
   }
   if (f.type === "checkbox" || f.type === "radio") return f.checked !== f.defaultChecked;
-  return f.value !== "";
+  return f.value !== (f.dataset?.prefilled ?? "");
 }
 
 /** A field of the page someone is in or has typed in, or an open dialog (which is drawn outside the page). */

@@ -309,6 +309,21 @@ describe("an open cancellation (doc 32)", () => {
     expect(text(sale(item({ booking: "manual_review", cancel: waiting() })))).toBe("Outcome unknown");
   });
 
+  it("cancelled at TravelDesk by hand while the request is open: the next step is what is left", () => {
+    const next = (cancel: Partial<DeskCancelFacts>) => {
+      const { stage, label } = read(sale(item({ booking: "cancelled", cancel: waiting({ manual: true, ...cancel }) })));
+      expect(stage.phase).toBe("attention");
+      expect(label).toMatchObject({ text: "Cancelled, no refund yet", tone: "warning", rank: 1 });
+      return label.next;
+    };
+    expect(next({ percent: 75, refundMinor: 25_200, upTo: true })).toBe("Ask operations to record what TravelDesk returns");
+    expect(next({ percent: 40, refundMinor: 13_440 })).toBe("The refund starts by itself. Wait");
+    expect(next({ percent: 0, refundMinor: 0 })).toBe("No refund is due. The request closes by itself");
+    // The most it can be cannot be read, so there is nothing to record against.
+    expect(next({ percent: null, upTo: true })).toBe("Ask operations about the refund");
+    expect(next({ manual: false })).toBe("Ask operations about the refund");
+  });
+
   it("TravelDesk refused it: the booking and its ticket stand, and the label says why", () => {
     for (const cancel of [null, waiting()]) {
       for (const [i, phase, next] of [

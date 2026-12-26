@@ -97,6 +97,21 @@ describe("StaffCancelForm after the page refreshed itself", () => {
     expect(line(pressed(null, { ...sending, manual: true }))).toBe("This cancellation now needs our team. The next step is below.");
   });
 
+  it("once a share is recorded the older line goes: the panel below has the newer answer", () => {
+    const byHand = { ...sending, manual: true };
+    const saved = (request: OpenRequest) => {
+      last.result = { ok: true, data: { message: "Saved. Now ask TravelDesk operations", request: byHand } };
+      try {
+        return show(null, request);
+      } finally {
+        last.result = null;
+      }
+    };
+    expect(line(saved({ ...byHand, recorded: false }))).toBe("Saved. Now ask TravelDesk operations");
+    expect(line(saved({ ...byHand, recorded: true }))).toBe("");
+    expect(line(pressed(null, { ...byHand, recorded: true }))).toBe("");
+  });
+
   it("after an ordinary refusal the status line says it, once", () => {
     const html = pressed(refused, null);
     expect(line(html)).toBe(refused.message);
@@ -141,6 +156,9 @@ describe("ManualCancelPanel", () => {
     // Before the check and after it: the refund waits for the record either way.
     expect(field(panel({ ...open, supplierCancelled: true }))).toContain('max="75"');
     expect(field(panel({ ...open, returnedPercent: 0, returnedMinor: "0" }))).toContain('value="0"');
+    // What the page put there is named, so an untouched field does not stop the refresh.
+    expect(field(html)).toContain('data-prefilled=""');
+    expect(field(panel({ ...open, returnedPercent: 40, returnedMinor: "9160" }))).toContain('data-prefilled="40"');
   });
 
   it("once it is recorded it says what the client gets, and what is left to do", () => {
@@ -207,6 +225,53 @@ describe("ManualCancelPanel", () => {
     expect(answered(failed(1), said("Noted", 2), null)).not.toContain("Check failed");
     expect(answered(failed(3), said("Noted", 2), null)).toContain("Check failed");
     expect(line(answered(said("Checked", 1), { ...failed(2), message: "Too high" }, null))).toBe("");
+  });
+
+  it("a record refused for good is said in the status line, also when the form or the whole request is gone", () => {
+    const refusedRecord = (code: string, request: Request, latestId: string | null) => {
+      last.inTurn = [null, { ok: false, code, message: "This request is not open any more. Nothing changed.", turn: 1, about: "req-1" }, null];
+      try {
+        return renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId, mayAct: true, evidenceMax: 120 }));
+      } finally {
+        last.inTurn = null;
+      }
+    };
+    const line = (html: string) => /<p tabindex="-1" role="status"[^>]*>([^<]*)<\/p>/.exec(html)?.[1];
+    expect(line(refusedRecord("CONFLICT", null, "req-1"))).toBe("This request is not open any more. Nothing changed.");
+    expect(line(refusedRecord("CONFLICT", open, "req-1"))).toBe("This request is not open any more. Nothing changed.");
+    // Asked again in the meantime: the sentence is not about the request on the screen.
+    expect(line(refusedRecord("CONFLICT", { ...open, requestId: "req-2" }, "req-2"))).toBe("Nothing changed. That request is closed. This is a newer one.");
+    // One that can be corrected stays in the dialog, and is not said twice.
+    expect(line(refusedRecord("VALIDATION_FAILED", open, "req-1"))).toBe("");
+    expect(refusedRecord("VALIDATION_FAILED", null, "req-1")).toBe("");
+  });
+
+  it("a check or a noted refusal that comes too late is said in the same line, once its buttons are gone", () => {
+    const gone = "This request is not open any more. Nothing changed.";
+    const late = (which: "check" | "refuse", request: Request, latestId: string, code = "CONFLICT") => {
+      const answer = { ok: false, code, message: gone, turn: 1, about: "req-1" };
+      last.inTurn = which === "check" ? [answer, null, null] : [null, null, answer];
+      try {
+        return renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId, mayAct: true, evidenceMax: 120 }));
+      } finally {
+        last.inTurn = null;
+      }
+    };
+    const line = (html: string) => /<p tabindex="-1" role="status"[^>]*>([^<]*)<\/p>/.exec(html)?.[1];
+    for (const which of ["check", "refuse"] as const) {
+      expect(line(late(which, null, "req-1")), which).toBe(gone);
+      expect(line(late(which, { ...open, supplierCancelled: true }, "req-1")), which).toBe(gone);
+      expect(line(late(which, { ...open, requestId: "req-2" }, "req-2")), which).toBe("Nothing changed. That request is closed. This is a newer one.");
+      expect(late(which, null, "req-1", "unreachable"), which).toBe("");
+    }
+    // Said once: the check has no alert beside it, and the refusal can be tried again in its dialog while that is there.
+    expect(late("check", open, "req-1").split(gone)).toHaveLength(2);
+    expect(line(late("refuse", open, "req-1"))).toBe("");
+  });
+
+  it("source: the dialog of a noted refusal belongs to one request, and never opens for a newer one", () => {
+    expect(src).toContain("<AlertDialog key={request.requestId} open={askedFor === request.requestId}");
+    expect(src).toContain("refused && !refused.ok && refused.about === request.requestId && <Problem");
   });
 
   it("its refund was refused here: the record can be corrected, and nobody reads that a refund starts", () => {
@@ -285,14 +350,30 @@ describe("answers and typed fields", () => {
   });
 });
 
+describe("the record form and the page's own refresh", () => {
+  it("source: a new recorded share is shown only in an untouched field, and saved evidence does not stay typed", () => {
+    expect(src).toContain("if (field.current?.value === shown.current) field.current.value = prefilled;");
+    expect(src).toContain('if (result?.ok && evidence.current) evidence.current.value = "";');
+  });
+
+  it("source: the dialog's amount is worked out only for a whole number from 0 to the most", () => {
+    expect(src).toContain("const percent = draft && wholePercent(draft.percent, max);");
+    expect(src).toContain("const amount = percent && request.payableMinor ?");
+    expect(src).toContain("`Enter a whole number from 0 to ${max}.`");
+  });
+});
+
 describe("keyboard focus", () => {
   it("source: a refresh that takes the focused button away moves the focus to the cancellation without scrolling, never on the first load", () => {
     expect(src).toContain("if (seen.current === step) return;");
     expect(src).toContain("if (step) focusIfLost(panel.current, { preventScroll: true });");
   });
 
-  it("source: the record dialog gives the focus to the answer only after its own record was saved", () => {
-    expect(src).toContain("finalFocus={justRecorded(result, sent) ? answer : undefined}");
+  it("source: the record dialog gives the focus to the answer only after its own record was saved or refused for good", () => {
+    expect(src).toContain("finalFocus={recordAnswered(result, sent) ? answer : undefined}");
+    expect(src).toContain("if (result?.ok || isFinalRefusal(result)) setDraft(null);");
+    // Also when the refresh takes the form away with its dialog open. After the dialog's own return of the focus.
+    expect(src).toContain("if (noted || stopped) queueMicrotask(() => answer.current?.focus());");
     expect(src).toMatch(/const ask = \(fd: FormData\) => \{[\s\S]{0,200}setSent\(null\);/);
   });
 

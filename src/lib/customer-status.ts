@@ -129,6 +129,8 @@ export type CancellationView =
       partial?: { percent: number; refundMinor: string | null; currency: "INR" | "AED"; upTo: boolean } | null;
       /** `status` is `refused`, but the booking is cancelled: the operator returned nothing, so there is no refund. */
       noRefund?: true;
+      /** The operator has cancelled the booking by hand, and the request still waits for what comes back. */
+      cancelled?: true;
     };
 
 export interface CustomerItemStatus {

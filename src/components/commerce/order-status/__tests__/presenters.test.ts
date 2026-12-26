@@ -15,6 +15,7 @@ import {
   announcementFor,
   cancellationIsOpen,
   cancellationProgressText,
+  shownState,
   documentLinkText,
   downloadableItems,
   formatMinor,
@@ -266,6 +267,20 @@ describe("cancellation text", () => {
     // Recorded as nothing while our team still has to close it: no refund that failed, and none to wait for.
     expect(cancellationProgressText("refund_failed", "supported", nothing)).toBe("The operator has cancelled this booking and returned nothing to us, so no refund is due for it.");
     expect(cancellationProgressText("refund_failed", "supported", partial)).toContain("the refund did not go through");
+  });
+
+  it("cancelled at the operator while the request waits: never 'being cancelled', and no refund promised", () => {
+    const partial = { percent: 75, refundMinor: "17175", currency: "AED" as const, upTo: true };
+    const text = (p: Parameters<typeof cancellationProgressText>[2]) => cancellationProgressText("requested", "supported", p, false, true);
+    expect(text(partial)).toBe("The operator has cancelled this booking. Our team is checking if a refund is due. You get back what the operator returns to us, at most 75%, AED 171.75.");
+    expect(text(null)).toBe("The operator has cancelled this booking. Our team is checking if a refund is due.");
+    expect(text({ ...partial, percent: 40, refundMinor: "9160", upTo: false })).toBe("The operator has cancelled this booking and returns 40%, AED 91.60. You get that back.");
+    expect(text({ ...partial, percent: 0, refundMinor: "0", upTo: false })).toBe("The operator has cancelled this booking and returned nothing to us, so no refund is due for it.");
+
+    const view = { kind: "requested" as const, status: "requested" as const, requestKind: "supported" as const, requestedAt: "2030-01-01T10:00:00.000Z", updatedAt: "2030-01-01T10:00:00.000Z" };
+    expect(shownState({ state: "cancellation_processing", cancellation: { ...view, cancelled: true } })).toBe("cancelled");
+    expect(shownState({ state: "cancellation_processing", cancellation: view })).toBe("cancellation_processing");
+    expect(shownState({ state: "confirmed", cancellation: { kind: "none" } })).toBe("confirmed");
   });
 
   it("without a partial refund, and for a request to our team, every sentence stays as it was", () => {

@@ -261,6 +261,36 @@ describe("projectCustomerStatus: one honest state per saga state", () => {
     expect(next(false)).toContain("your refund starts automatically");
   });
 
+  it("cancelled at the operator while the request waits: the page says it is cancelled, and what is known about the refund", () => {
+    const cancelled = { ...confirmedBooking, state: "cancelled" };
+    const at = { createdAt: T0, updatedAt: T0 };
+    const share = (percent: number, upTo: boolean) => ({ percent, refundMinor: "0", currency: "AED" as const, upTo });
+    const waiting = (partial: ReturnType<typeof share> | null, over: Partial<Item> = {}) => ({
+      booking: cancelled,
+      tickets: { fulfilment: "not_applicable" as const, documents: [] },
+      request: { kind: "supported" as const, status: "requested" as const, ...at, byHand: true, partial },
+      ...over,
+    });
+    const page = (over: Partial<Item>) => projectCustomerStatus(snap("fulfilled", { captured: true, item: over }), NOW);
+
+    for (const partial of [share(75, true), null]) {
+      const out = page(waiting(partial));
+      expect(out).toMatchObject({ state: "cancellation_processing", headline: "Your booking is cancelled." });
+      expect(out.nextStep).toBe("If you have a ticket for it, please don't use it. Our team is checking if a refund is due. This page updates by itself.");
+      expect(out.pollAfterMs).not.toBeNull();
+      expect(out.steps.tickets).toMatchObject({ status: "not_applicable" });
+      expect(out.items[0].cancellation).toMatchObject({ kind: "requested", status: "requested", cancelled: true });
+    }
+    expect(page(waiting(share(40, false))).nextStep).toBe("You get back what the operator returns to us. This page updates by itself.");
+    expect(page(waiting(share(0, false)))).toMatchObject({ headline: "Your booking is cancelled.", nextStep: "The operator returns nothing to us, so there is no refund. This page updates by itself." });
+
+    // Still booked at the operator, or not made by hand: as before.
+    const standing = page(waiting(share(0, false), { booking: confirmedBooking }));
+    expect(standing.headline).toBe("We are cancelling your booking with the operator.");
+    expect(standing.items[0].cancellation).not.toHaveProperty("cancelled");
+    expect(page(waiting(null, { request: { kind: "supported", status: "cancelling", ...at } })).headline).toBe("We are cancelling your booking with the operator.");
+  });
+
   it("cancelled with nothing returned: the booking is cancelled, there is no refund, and nothing says one is coming", () => {
     const cancelled = { ...confirmedBooking, state: "cancelled" };
     const request = { kind: "supported" as const, status: "refused" as const, createdAt: T0, updatedAt: T0, byHand: true, noRefund: true, partial: { percent: 0, refundMinor: "0", currency: "AED" as const, upTo: false } };

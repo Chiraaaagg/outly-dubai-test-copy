@@ -155,7 +155,7 @@ export async function cancelDeskBookingAction(_prev: CancelDeskBookingResult | n
 /** `ended`: nothing waits on TravelDesk any more, so the page takes the buttons away. `requestId`: the request the message is about. */
 export type ManualCancelResult = ActionResult<{ message: string; ended: boolean; requestId: string }>;
 
-const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled">, string> = {
+const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled" | "not_open">, string> = {
   still_booked: "TravelDesk still shows it booked. Nothing changed. Ask their operations team, then check again.",
   not_cancelled: "TravelDesk does not show it cancelled yet. Nothing changed. Ask their operations team, then check again.",
   unknown: "TravelDesk gave no clear answer. Nothing changed. Try again in a few minutes.",
@@ -163,7 +163,6 @@ const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled">, string
   busy: "Another TravelDesk request is running. Nothing changed. Try again in a minute.",
   other_account: "This booking is on another TravelDesk account, so it cannot be checked here. Nothing changed.",
   payment_open: "The payment for this order is not finished yet. Nothing changed. Try again later.",
-  not_open: "This request is not waiting for TravelDesk any more. Nothing changed.",
   not_configured: "TravelDesk is not connected here. Nothing changed.",
 };
 
@@ -190,7 +189,9 @@ export async function checkManualCancelAction(_prev: ManualCancelResult | null, 
     const r = await cancellationService.checkManual(actor, { orderId: input.orderId, requestId: input.requestId });
     if (!r.ok) throw Errors.notFound("Cancellation");
     refreshPaths(input.reference);
-    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome], ended: r.outcome === "cancelled" || r.outcome === "not_open", requestId: input.requestId };
+    // A refusal, as for the record: the refresh can take the request away, or bring a newer one.
+    if (r.outcome === "not_open") throw Errors.conflict("This request is not waiting for TravelDesk any more. Nothing changed.");
+    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome], ended: r.outcome === "cancelled", requestId: input.requestId };
   });
 }
 

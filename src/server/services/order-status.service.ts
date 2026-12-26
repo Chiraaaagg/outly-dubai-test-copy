@@ -365,6 +365,12 @@ function multiItem(s: StatusSnapshot): boolean {
   return s.items.filter((i) => sagaCovers(s, i)).length > 1;
 }
 
+/** Cancelled by hand and already so at the operator, while the request still waits: our team has yet to say what comes back, or the refund has yet to start. */
+function cancelledByHand(item: StatusItemSnapshot): boolean {
+  const r = item.request;
+  return r?.kind === "supported" && r.byHand === true && ["requested", "cancelling", "cancel_unverified"].includes(r.status) && item.booking?.state === "cancelled";
+}
+
 /** The customer state of one item. */
 function itemState(s: StatusSnapshot, item: StatusItemSnapshot, now: Date): ItemProjection {
   const saga = sagaCovers(s, item) ? s.saga : null;
@@ -541,6 +547,7 @@ function ticketsStepOf(item: StatusItemSnapshot | undefined, state: CustomerOrde
   }
   if (f === "ticket_pending") return step("in_progress", `${Noun} being prepared`);
   if (f === "attention") return step("in_progress", `Our team is getting your ${noun}`);
+  if (item && cancelledByHand(item)) return step("not_applicable", "Not needed");
   // The operator may have cancelled already: a voucher, if there was one, is not offered any more.
   if (state === "cancellation_processing") return step("in_progress", "Cancellation being checked");
   if (item?.booking && BOOKING_HELD.includes(item.booking.state)) return step("done", "No voucher needed");
@@ -578,7 +585,7 @@ function remedyFor(s: StatusSnapshot): { at: string | null; kind: "release" | "r
 
 function cancellationView(item: StatusItemSnapshot, state: CustomerOrderState, now: Date): CancellationView {
   const r = item.request;
-  if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(), ...(r.partial ? { partial: r.partial } : {}), ...(r.noRefund ? { noRefund: true as const } : {}) };
+  if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(), ...(r.partial ? { partial: r.partial } : {}), ...(r.noRefund ? { noRefund: true as const } : {}), ...(cancelledByHand(item) ? { cancelled: true as const } : {}) };
   if (!item.cancellation) return { kind: "none" };
   if (["refunded", "payment_released", "payment_failed", "refund_processing", "cancelled", "awaiting_payment", "completed"].includes(state)) return { kind: "none" };
   return evaluateCancellation(item.cancellation, now);
@@ -740,7 +747,15 @@ function words(
     case "payment_failed":
       return { headline: "Your payment did not go through. Nothing was taken.", nextStep: "You can try again with another card, or message us on WhatsApp and our team will help." };
     case "cancellation_processing": {
-      const open = s.items.flatMap((i) => (i.request?.kind === "supported" && ["requested", "cancelling", "cancel_unverified"].includes(i.request.status) ? [i.request] : []));
+      const waiting = s.items.filter((i) => i.request?.kind === "supported" && ["requested", "cancelling", "cancel_unverified"].includes(i.request.status));
+      const open = waiting.flatMap((i) => (i.request ? [i.request] : []));
+      // The operator has cancelled every one: nothing is "being cancelled" any more, only the refund is open.
+      if (waiting.length && waiting.every(cancelledByHand)) {
+        const headline = waiting.length === s.items.length ? "Your booking is cancelled." : "Part of your order is cancelled.";
+        if (open.some((r) => !r.partial || r.partial.upTo)) return { headline, nextStep: "If you have a ticket for it, please don't use it. Our team is checking if a refund is due. This page updates by itself." };
+        if (open.every((r) => r.partial?.percent === 0)) return { headline, nextStep: "The operator returns nothing to us, so there is no refund. This page updates by itself." };
+        return { headline, nextStep: "You get back what the operator returns to us. This page updates by itself." };
+      }
       // Recorded as nothing on every one: no word of money coming back.
       if (open.length && open.every((r) => r.byHand && r.partial?.percent === 0)) {
         return { headline: "We are cancelling your booking with the operator.", nextStep: "The operator returns nothing to us, so there is no refund. This page updates by itself." };

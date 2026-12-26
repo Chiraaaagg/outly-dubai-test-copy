@@ -46,6 +46,7 @@ import {
   pollDelay,
   progressMilestones,
   remedyText,
+  shownState,
   stateLabel,
   statusSignature,
   STEP_STATUS_TEXT,
@@ -266,7 +267,7 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
   };
   // Single item: the projection's own steps, in the contract's words. Several: one row per activity.
   const trackerRows = multi
-    ? status.items.map((i) => ({ label: i.title, value: stateLabel(i.state) }))
+    ? status.items.map((i) => ({ label: i.title, value: stateLabel(shownState(i)) }))
     : // Neutral row names ("Payment", "Booking with the operator", "Voucher") with the state in words, so a
       // row never reads as done when it is not (review fix 3). B4-1: a done row carries its time, and only a done row.
       timelineRows(status.steps, word).map((row) => {
@@ -499,7 +500,7 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
                 <div data-testid="order-item" data-item-state={item.state}>
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <h3 className="min-w-0 text-lg leading-snug">{item.title}</h3>
-                    <StatePill state={item.state} tone={toneForState(item.state)} size="sm" />
+                    <StatePill state={shownState(item)} tone={toneForState(shownState(item))} size="sm" />
                   </div>
                   <dl className="mt-3 grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
                     <div>
@@ -566,7 +567,7 @@ export function OrderStatusView({ initial, returnHint = null }: { initial: Custo
                     )}
                     <TicketList
                       tickets={item.tickets}
-                      itemState={item.state}
+                      itemState={shownState(item)}
                       canDownload={status.canDownload !== false}
                       headingId={ticketsHeading}
                       className="mt-1.5"

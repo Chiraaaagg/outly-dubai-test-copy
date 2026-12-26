@@ -292,7 +292,7 @@ function requestOf(view: CancellationView): string | null {
 
 /** The progress sentence, with a partial refund's amount shown as every other price. */
 function ProgressText({ view }: { view: Extract<CancellationView, { kind: "requested" }> }) {
-  const text = cancellationProgressText(view.status, view.requestKind, view.partial, view.noRefund);
+  const text = cancellationProgressText(view.status, view.requestKind, view.partial, view.noRefund, view.cancelled);
   const amount = view.partial?.refundMinor ? formatMinor(view.partial.refundMinor, view.partial.currency) : "";
   const at = amount ? text.indexOf(amount) : -1;
   if (at < 0) return <>{text}</>;

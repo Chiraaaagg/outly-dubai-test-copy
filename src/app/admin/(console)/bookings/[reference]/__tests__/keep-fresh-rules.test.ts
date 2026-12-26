@@ -27,6 +27,19 @@ describe("a field someone has used stops the refresh", () => {
     expect(changedByHand({ type: "radio", value: "handled_offline", checked: true, defaultChecked: false })).toBe(true);
   });
 
+  it("a prefilled field counts only once it differs from what the page put there", () => {
+    const percent = (value: string, prefilled: string) => changedByHand({ type: "number", value, dataset: { prefilled } });
+    expect(percent("40", "40")).toBe(false);
+    expect(percent("0", "0")).toBe(false);
+    expect(percent("", "")).toBe(false);
+    expect(percent("30", "40")).toBe(true);
+    expect(percent("40", "")).toBe(true);
+    // Emptied to type another one.
+    expect(percent("", "40")).toBe(true);
+    // Any other field, also one that React controls, says nothing about itself: typed text counts.
+    expect(changedByHand({ type: "text", value: "call 12", dataset: {} })).toBe(true);
+  });
+
   it("not a hidden value, nor a field as the page drew it", () => {
     expect(changedByHand({ type: "hidden", value: "order-1" })).toBe(false);
     expect(changedByHand({ type: "text", value: "" })).toBe(false);

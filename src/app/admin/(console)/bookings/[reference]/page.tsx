@@ -260,7 +260,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     booking={bookingText}
                     offer={item.staffCancellation}
                     // Cancelled at TravelDesk while the request still waits for its refund: never "being cancelled" again.
-                    request={open ? { id: open.id, status: manual?.requestId === open.id && manual.supplierCancelled && !manual.refundRefused ? "refund_pending" : open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
+                    request={open ? { id: open.id, status: manual?.requestId === open.id && manual.supplierCancelled && !manual.refundRefused ? "refund_pending" : open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled, recorded: manual?.requestId === open.id && manual.returnedPercent !== null } : null}
                   />
                 )}
                 <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={cancellations.at(-1)?.id ?? null} mayAct={mayCancel} evidenceMax={EVIDENCE_MAX} />

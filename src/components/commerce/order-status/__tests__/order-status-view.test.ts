@@ -156,6 +156,20 @@ describe("OrderStatusView: while the operator is asked to cancel", () => {
     expect(html).toContain("We&#x27;re checking your cancellation with the operator.");
   });
 
+  it("the operator has cancelled it already: the item reads cancelled, not in progress", () => {
+    const html = page({
+      headline: "Your booking is cancelled.",
+      items: [
+        cancelling({
+          tickets: { fulfilment: "not_applicable", documents: [] },
+          cancellation: { kind: "requested", status: "requested", requestKind: "supported", requestedAt: "2030-01-02T10:00:00.000Z", updatedAt: "2030-01-02T10:00:00.000Z", cancelled: true },
+        }),
+      ],
+    });
+    expect(html).toContain("Our team is checking if a refund is due.");
+    expect(html).not.toMatch(/Cancellation in progress|checking your cancellation with the operator|We are cancelling/);
+  });
+
   it("another booked activity keeps the main button, and the code is offered once", () => {
     const html = page({ items: [cancelling(), item({ orderItemId: "0190a000-0000-7000-8000-0000000000a2", title: "Museum" })] });
     expect(html.match(/Send me a code/g)).toHaveLength(1);

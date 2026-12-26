@@ -29,7 +29,7 @@ import { historyFor } from "./desk-history";
 import { notesOf } from "./desk-notes.service";
 import { deskOfferVerdict, unitNeedsAges } from "./desk-search.service";
 import {
-  cancelWaiting,
+  cancelledByHand, cancelWaiting,
   dubaiDayTime,
   historyText,
   isUnsettled,
@@ -749,9 +749,11 @@ function abilities(actor: DeskActor, l: LoadedFile, r: Read, holderId: string, n
   };
 }
 
-/** Whether our team makes the waiting cancellation by hand, and what it then pays back, or the most it can be. */
+/** Whether our team makes the open cancellation by hand, also once TravelDesk has cancelled it, and what it then pays back, or the most it can be. */
 function handCancel(l: LoadedFile, stage: DeskStage): Pick<DeskFileView, "promisedRefund" | "cancelByHand"> {
-  const cancel = stage.phase === "cancel_waiting" && l.facts.order ? cancelWaiting(l.facts.order) : null;
+  const o = l.facts.order;
+  const cancelled = stage.phase === "attention" && stage.twist !== null && stage.twist !== "stopped";
+  const cancel = !o ? null : stage.phase === "cancel_waiting" ? cancelWaiting(o) : cancelled ? cancelledByHand(o) : null;
   return {
     promisedRefund: cancel && cancel.percent !== null && l.order ? { percent: cancel.percent, refundMinor: cancel.refundMinor, currency: l.order.currency as Currency, upTo: cancel.upTo } : null,
     cancelByHand: cancel?.manual === true,

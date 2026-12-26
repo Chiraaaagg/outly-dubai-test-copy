@@ -315,6 +315,25 @@ describe("after payment", () => {
     expect(text(viewOf("cancel_waiting"))).toContain("Your refund starts once they confirm it.");
   });
 
+  it("cancelled by hand at TravelDesk already: the client is told that it is cancelled, and only what is known about the refund", () => {
+    const label = { text: "Cancelled, no refund yet", tone: "warning", next: "Ask operations to record what TravelDesk returns" } as const;
+    const said = (promisedRefund: { percent: number; refundMinor: number; currency: "AED"; upTo: boolean } | null) => text(viewOf("attention", { label, cancelByHand: true, promisedRefund }));
+    const unknown = said({ percent: 75, refundMinor: 25_200, currency: "AED", upTo: true });
+    expect(unknown).toContain("Ask operations to record what TravelDesk returns.");
+    expect(unknown).toMatch(/at most 75% ?, AED 252\.00/);
+    expect(unknown).toContain("Your booking is cancelled. Our team is checking if a refund is due.");
+    expect(said(null)).toContain("Your booking is cancelled. Our team is checking if a refund is due.");
+    const some = said({ percent: 40, refundMinor: 13_440, currency: "AED", upTo: false });
+    expect(some).toMatch(/TravelDesk returns 40% ?, AED 134\.40/);
+    expect(some).toContain("Your booking is cancelled. You get back what the operator returns to us.");
+    const nothing = said({ percent: 0, refundMinor: 0, currency: "AED", upTo: false });
+    expect(nothing).toContain("TravelDesk returns nothing, so the client gets no refund.");
+    expect(nothing).toContain("Your booking is cancelled. The operator returns nothing to us, so there is no refund.");
+    for (const out of [unknown, some, nothing]) expect(out).not.toMatch(/cancelling your booking|once they confirm|[\u2013\u2014]/);
+    // Not made by hand: no ready words, as before.
+    expect(text(viewOf("attention", { label }))).not.toContain("You can tell the client");
+  });
+
   it("a client who asked to cancel: said above the ticket, which stays", () => {
     const out = text(viewOf("ticket_ready", { label: { text: "Client asked to cancel", tone: "warning", next: "Operations answers the client. The booking stands until then" } }));
     expect(out).toContain("Operations answers the client. The booking stands until then");

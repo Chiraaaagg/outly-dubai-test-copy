@@ -260,6 +260,11 @@ export function isCancelling(item: Pick<CustomerItemStatus, "state">): boolean {
   return item.state === "cancellation_processing";
 }
 
+/** The item's state as the page words it: once the operator has cancelled it, it is cancelled, also while our team checks what comes back. */
+export function shownState(item: Pick<CustomerItemStatus, "state" | "cancellation">): CustomerOrderState {
+  return isCancelling(item) && item.cancellation.kind === "requested" && item.cancellation.cancelled ? "cancelled" : item.state;
+}
+
 /** The items with a voucher this viewer can download now, in page order. */
 export function downloadableItems(status: Pick<CustomerOrderStatus, "items">): CustomerItemStatus[] {
   return status.items.filter((i) => i.tickets.documents.length > 0);
@@ -318,11 +323,18 @@ function partialProgressText(status: CancellationRequestStatus, partial: Partial
   }
 }
 
+/** The operator has cancelled it, and the refund has not started: our team still checks what comes back, or it is known. */
+function cancelledText(partial: PartialRefund | null): string {
+  if (partial && !partial.upTo) return partial.percent === 0 ? NO_REFUND_TEXT : `The operator has cancelled this booking and returns ${partialShare(partial)}. You get that back.`;
+  return `The operator has cancelled this booking. Our team is checking if a refund is due.${partial ? ` You get back what the operator returns to us, at most ${partialShare(partial)}.` : ""}`;
+}
+
 const NO_REFUND_TEXT = "The operator has cancelled this booking and returned nothing to us, so no refund is due for it.";
 
 /** Plain progress sentence for an existing request. Promises nothing beyond what the status says. */
-export function cancellationProgressText(status: CancellationRequestStatus, requestKind: "supported" | "exception", partial: PartialRefund | null = null, noRefund = false): string {
+export function cancellationProgressText(status: CancellationRequestStatus, requestKind: "supported" | "exception", partial: PartialRefund | null = null, noRefund = false, cancelled = false): string {
   if (noRefund) return NO_REFUND_TEXT;
+  if (cancelled) return cancelledText(partial);
   const partialText = partial && requestKind === "supported" ? partialProgressText(status, partial) : null;
   if (partialText) return partialText;
   switch (status) {

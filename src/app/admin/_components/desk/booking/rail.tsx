@@ -197,21 +197,7 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
         <>
           <Alert tone={status.label.tone === "warning" ? "warning" : "info"} title={status.label.text} action={<BookingPageLink href={view.bookingHref} />}>
             <p>{sentence(status.label.next)}</p>
-            {view.promisedRefund && recordedNothing(view) ? (
-              <p className="mt-1.5">TravelDesk returns nothing, so the client gets no refund.</p>
-            ) : view.promisedRefund ? (
-              <p className="mt-1.5">
-                {view.promisedRefund.upTo ? "The client gets what TravelDesk returns, at most" : "TravelDesk returns"} <b className="tnum">{view.promisedRefund.percent}%</b>
-                {view.promisedRefund.refundMinor !== null ? (
-                  <>
-                    ,{" "}
-                    <b className="tnum">
-                      <PriceText text={fmtMinor(view.promisedRefund.refundMinor, view.promisedRefund.currency)} />
-                    </b>
-                  </>
-                ) : null}
-              </p>
-            ) : null}
+            <Share view={view} />
             <p className="mt-1.5">
               You can tell the client: &quot;We&apos;re cancelling your booking with the operator.{" "}
               {recordedNothing(view)
@@ -255,7 +241,19 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
             action={<BookingPageLink href={view.bookingHref} />}
           >
             <p>{sentence(status.label.next)}</p>
+            {view.cancelByHand ? <Share view={view} /> : null}
             <p className="mt-1.5 font-semibold">Do not book again and do not take another payment.</p>
+            {view.cancelByHand ? (
+              <p className="mt-1.5">
+                You can tell the client: &quot;Your booking is cancelled.{" "}
+                {recordedNothing(view)
+                  ? "The operator returns nothing to us, so there is no refund."
+                  : view.promisedRefund && !view.promisedRefund.upTo
+                    ? "You get back what the operator returns to us."
+                    : "Our team is checking if a refund is due."}
+                &quot;
+              </p>
+            ) : null}
             <Tell view={view} phase={phase} />
           </Alert>
           {change}
@@ -288,7 +286,27 @@ function BookingPageLink({ href }: { href: string | null }) {
   );
 }
 
-/** A cancelled booking has no ready words for the client: what they agreed with staff is not known here. */
+/** What comes back for a cancellation made by hand: the recorded share, or the most it can be. */
+function Share({ view }: { view: DeskFileView }) {
+  const refund = view.promisedRefund;
+  if (!refund) return null;
+  if (recordedNothing(view)) return <p className="mt-1.5">TravelDesk returns nothing, so the client gets no refund.</p>;
+  return (
+    <p className="mt-1.5">
+      {refund.upTo ? "The client gets what TravelDesk returns, at most" : "TravelDesk returns"} <b className="tnum">{refund.percent}%</b>
+      {refund.refundMinor !== null ? (
+        <>
+          ,{" "}
+          <b className="tnum">
+            <PriceText text={fmtMinor(refund.refundMinor, refund.currency)} />
+          </b>
+        </>
+      ) : null}
+    </p>
+  );
+}
+
+/** A cancelled booking has no ready words for the client here: what they agreed with staff is not known. One cancelled by hand has its own (`cancelByHand`). */
 function Tell({ view, phase }: { view: DeskFileView; phase: DeskPhase }) {
   const say = SAY[phase];
   if (!say || view.status.label.text.startsWith("Cancel")) return null;

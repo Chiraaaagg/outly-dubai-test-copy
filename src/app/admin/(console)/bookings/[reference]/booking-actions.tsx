@@ -34,7 +34,7 @@ import {
   type ResolutionActionResult,
 } from "../../../_actions/bookings";
 import { INPUT_CLASS } from "../../../_components/ui";
-import { isLast, justRecorded, refundNowText, type Turned } from "./answers";
+import { isFinalRefusal, isLast, recordAnswered, refundNowText, wholePercent, type Turned } from "./answers";
 
 /**
  * Staff actions on the order detail (doc 22 §23 B5, R-B4-5), as small forms
@@ -159,11 +159,11 @@ function CodeField({ id }: { id: string }) {
   );
 }
 
-function EvidenceField({ id, max }: { id: string; max: number }) {
+function EvidenceField({ id, max, inputRef }: { id: string; max: number; inputRef?: RefObject<HTMLInputElement | null> }) {
   return (
     <label htmlFor={id} className="block text-xs font-semibold text-ink-800">
       Evidence reference
-      <input id={id} name="evidence" required minLength={3} maxLength={max} placeholder="Ticket or call reference" className={`${INPUT_CLASS} mt-1 min-h-10 text-sm font-normal`} />
+      <input ref={inputRef} id={id} name="evidence" required minLength={3} maxLength={max} placeholder="Ticket or call reference" className={`${INPUT_CLASS} mt-1 min-h-10 text-sm font-normal`} />
       <span className="mt-1 block text-2xs font-normal text-ink-500">A reference only, no customer details. Only a keyed hash of it is kept.</span>
     </label>
   );
@@ -394,7 +394,8 @@ export function ApproveResolutionForm({ approvalId, reference }: { approvalId: s
 }
 
 type StaffCancellation = OrderOpsDetail["items"][number]["staffCancellation"];
-type OpenRequest = { id: string; status: string; manual: boolean };
+/** `recorded`: what TravelDesk returns is recorded, so the panel below says what is left. */
+type OpenRequest = { id: string; status: string; manual: boolean; recorded?: boolean };
 
 /** How far a request is, as the staff messages tell it: waiting for our team, being sent to TravelDesk, or its own status. */
 function phaseOf(r: OpenRequest): string {
@@ -422,7 +423,8 @@ function phaseOf(r: OpenRequest): string {
  *
  * The page refreshes by itself. For someone who saw the cancel on its way, the
  * status line stays and says how it went on: it needs our team, or TravelDesk
- * refused. Its place in the page holds the focus.
+ * refused. Its place in the page holds the focus. Once a share is recorded, the
+ * panel below has the newer answer, so this line is empty.
  */
 export function StaffCancelForm({ orderId, orderItemId, reference, booking, offer, request }: { orderId: string; orderItemId: string; reference: string; booking: string; offer: StaffCancellation; request: OpenRequest | null }) {
   const [result, action, pending] = useActionState<CancelDeskBookingResult | null, FormData>((prev, fd) => reach(() => cancelDeskBookingAction(prev, fd)), null);
@@ -455,7 +457,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
   const byHand = offer?.allowed === true && offer.byHand;
   // Nothing left to do here, for example after a refusal: the status line says it, so it is not said twice.
   const over = following && !done && offer?.allowed === false && !offer.canAskManager ? offer.message : null;
-  const message = done && result?.ok ? result.data.message : phase === "by_hand" && following ? "This cancellation now needs our team. The next step is below." : (over ?? "");
+  const message = phase === "by_hand" && request?.recorded ? "" : done && result?.ok ? result.data.message : phase === "by_hand" && following ? "This cancellation now needs our team. The next step is below." : (over ?? "");
   const refund = offer?.allowed ? fmtMinor(Number(offer.refundMinor), offer.currency as Currency) : null;
 
   return (
@@ -529,6 +531,9 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
 
 type ManualCancellation = OrderOpsDetail["items"][number]["manualCancellation"];
 
+/** An answer of the panel, with the request it was asked about. */
+type PanelAnswer = Turned<ManualCancelResult> & { about: string };
+
 /** What was typed, waiting for the yes in the dialog. */
 type ReturnDraft = { percent: string; evidence: string };
 
@@ -552,17 +557,29 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
   // A refusal is about the values that were sent, not about corrected ones.
   const [sent, setSent] = useState<ReturnDraft | null>(null);
   const id = `returned-${request.requestId}`;
+  const evidence = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (result?.ok) setDraft(null);
+    if (result?.ok || isFinalRefusal(result)) setDraft(null);
+    // Saved, so it is not typed text any more: left there it would stop the page from refreshing itself.
+    if (result?.ok && evidence.current) evidence.current.value = "";
   }, [result]);
+
+  // A refresh can bring another recorded share. The field shows it, unless someone typed in it.
+  const prefilled = request.returnedPercent === null ? "" : String(request.returnedPercent);
+  const field = useRef<HTMLInputElement>(null);
+  const shown = useRef(prefilled);
+  useEffect(() => {
+    if (field.current?.value === shown.current) field.current.value = prefilled;
+    shown.current = prefilled;
+  }, [prefilled]);
 
   const ask = (fd: FormData) => {
     // Nothing sent from this dialog yet: leaving it goes back to the form, also after an earlier record.
     setSent(null);
     setDraft({ percent: String(fd.get("percent") ?? "").trim(), evidence: String(fd.get("evidence") ?? "") });
   };
-  const percent = Number(draft?.percent);
-  const amount = draft && percent > 0 && percent <= max && request.payableMinor ? fmtMinor(Number(partialRefundMinor(BigInt(request.payableMinor), percent)), request.currency as Currency) : null;
+  const percent = draft && wholePercent(draft.percent, max);
+  const amount = percent && request.payableMinor ? fmtMinor(Number(partialRefundMinor(BigInt(request.payableMinor), percent)), request.currency as Currency) : null;
   return (
     <>
       <form
@@ -585,22 +602,26 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
             min={0}
             max={max}
             step={1}
+            ref={field}
             defaultValue={request.returnedPercent ?? undefined}
+            data-prefilled={prefilled}
             className={`${INPUT_CLASS} mt-1 min-h-10 w-32 text-sm font-normal`}
           />
           <span className="mt-1 block text-2xs font-normal text-ink-500">The share of the booking TravelDesk gives back, 0 to {max}. Enter 0 if they return nothing.</span>
         </label>
-        <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
+        <EvidenceField id={`${id}-evidence`} max={evidenceMax} inputRef={evidence} />
         <SubmitButton size="sm" variant="secondary" pending={recording} pendingLabel="Recording…" disabled={busy}>
           Record
         </SubmitButton>
       </form>
       <AlertDialog open={draft !== null} onOpenChange={(next) => !next && !recording && setDraft(null)}>
-        <AlertDialogContent finalFocus={justRecorded(result, sent) ? answer : undefined}>
+        <AlertDialogContent finalFocus={recordAnswered(result, sent) ? answer : undefined}>
           <AlertDialogHeader>
             <AlertDialogTitle>Record what TravelDesk returns?</AlertDialogTitle>
             <AlertDialogDescription>
-              {percent === 0
+              {draft && percent === null
+                ? `Enter a whole number from 0 to ${max}.`
+                : percent === 0
                 ? `TravelDesk returns nothing. The client gets no refund, and ${request.refundRefused ? "this request closes if the payment provider shows that no money went back" : request.supplierCancelled ? "this request closes" : "the booking is cancelled once TravelDesk shows it so"}.`
                 : `TravelDesk returns ${draft?.percent ?? ""}%. ${amount ? `The client gets ${amount} back. ` : ""}${request.refundRefused ? "No refund starts by itself: it is made at the payment provider." : "You can change this until the refund starts."}`}
             </AlertDialogDescription>
@@ -649,23 +670,30 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
  * no refund was opened and none will be, so staff refund at the payment
  * provider, and only the record can still be corrected here.
  *
- * Three buttons can answer. Only the newest answer is shown.
+ * Three buttons can answer. Only the newest answer is shown. One that was
+ * refused for good is said here too, also when the refresh took its form or the
+ * whole request away.
  */
 export function ManualCancelPanel({ orderId, reference, booking, request, latestId, mayAct, evidenceMax }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; mayAct: boolean; evidenceMax: number }) {
   const turns = useRef(0);
-  const turned = async (call: () => Promise<ManualCancelResult>): Promise<Turned<ManualCancelResult>> => {
+  const turned = async (fd: FormData, call: () => Promise<ManualCancelResult>): Promise<PanelAnswer> => {
     const result = await reach(call);
-    return { ...result, turn: ++turns.current };
+    return { ...result, turn: ++turns.current, about: String(fd.get("requestId")) };
   };
-  const [checked, check, checking] = useActionState<Turned<ManualCancelResult> | null, FormData>((prev, fd) => turned(() => checkManualCancelAction(prev, fd)), null);
-  const [recorded, record, recording] = useActionState<Turned<ManualCancelResult> | null, FormData>((prev, fd) => turned(() => recordReturnedAction(prev, fd)), null);
-  const [refused, refuse, refusing] = useActionState<Turned<ManualCancelResult> | null, FormData>((prev, fd) => turned(() => refuseManualCancelAction(prev, fd)), null);
-  const [open, setOpen] = useState(false);
+  const [checked, check, checking] = useActionState<PanelAnswer | null, FormData>((prev, fd) => turned(fd, () => checkManualCancelAction(prev, fd)), null);
+  const [recorded, record, recording] = useActionState<PanelAnswer | null, FormData>((prev, fd) => turned(fd, () => recordReturnedAction(prev, fd)), null);
+  const [refused, refuse, refusing] = useActionState<PanelAnswer | null, FormData>((prev, fd) => turned(fd, () => refuseManualCancelAction(prev, fd)), null);
+  // The request whose refusal is being confirmed: the dialog never stays open for a newer one.
+  const [askedFor, setAskedFor] = useState<string | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   const answer = useRef<HTMLParagraphElement>(null);
   const refusal = refused?.ok && refused.data.requestId === latestId ? refused.data : null;
   const found = checked?.ok && checked.data.requestId === latestId ? checked.data : null;
   const noted = recorded?.ok && recorded.data.requestId === latestId ? recorded.data : null;
+  const newest = isLast(refused, [checked, recorded]) ? refused : isLast(recorded, [checked, refused]) ? recorded : checked;
+  // "TravelDesk refused" can often be tried again, so it is said in its dialog for as long as that is there.
+  const inDialog = newest === refused && mayAct && request !== null && !request.supplierCancelled && !request.late && refused?.about === request.requestId;
+  const stopped = newest && !newest.ok && isFinalRefusal(newest) && !inDialog ? newest : null;
   const closed = refusal !== null;
   const ended = found?.ended === true;
   // After a check that ended the wait, the refresh takes the pressed button away.
@@ -673,15 +701,15 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
 
   useEffect(() => {
     if (!closed) return;
-    setOpen(false);
+    setAskedFor(null);
     // The pressed button and its dialog are gone after the refresh: the answer takes the focus.
     answer.current?.focus();
   }, [closed]);
 
   useEffect(() => {
-    // Its dialog is closed: the answer takes the focus, as above.
-    if (noted) answer.current?.focus();
-  }, [noted]);
+    // Its dialog is closed: the answer takes the focus, as above. After the dialog's own return of the focus, which can point at a button that is gone.
+    if (noted || stopped) queueMicrotask(() => answer.current?.focus());
+  }, [noted, stopped]);
 
   useEffect(() => {
     if (buttonsGone) focusIfLost(answer.current);
@@ -696,7 +724,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
     if (step) focusIfLost(panel.current, { preventScroll: true });
   }, [step]);
 
-  if (!request && !closed && !ended && !noted) return null;
+  if (!request && !closed && !ended && !noted && !stopped) return null;
 
   const amount = request?.maxMinor ? fmtMinor(Number(request.maxMinor), request.currency as Currency) : null;
   const max = amount && request?.percent ? request.percent : null;
@@ -714,8 +742,10 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   // "Still booked" says nothing any more once the request ended another way, for example closed below.
   const waiting = request !== null && !request.supplierCancelled;
   const checkedLast = isLast(checked, [recorded, refused]);
+  // The client may have asked again in the meantime: then the refusal is not about the request on the screen.
+  const stoppedText = stopped && (latestId && stopped.about !== latestId ? "Nothing changed. That request is closed. This is a newer one." : stopped.message);
   const message =
-    (isLast(refused, [checked, recorded]) ? refusal?.message : isLast(recorded, [checked, refused]) ? noted?.message : checkedLast && (ended || waiting) ? found?.message : null) ?? "";
+    (stopped ? stoppedText : isLast(refused, [checked, recorded]) ? refusal?.message : isLast(recorded, [checked, refused]) ? noted?.message : checkedLast && (ended || waiting) ? found?.message : null) ?? "";
   const recordText = returned === null ? null : returned === 0 ? "Recorded: TravelDesk returns nothing, so the client gets no refund." : `Recorded: TravelDesk returns ${returned}%${gets ? `, so the client gets ${gets}` : ""}.`;
 
   return (
@@ -783,7 +813,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                     </SubmitButton>
                   </form>
                   {!request.late && (
-                    <AlertDialog open={open} onOpenChange={(next) => !refusing && setOpen(next)}>
+                    <AlertDialog key={request.requestId} open={askedFor === request.requestId} onOpenChange={(next) => !refusing && setAskedFor(next ? request.requestId : null)}>
                       <AlertDialogTrigger
                         render={
                           <Button type="button" size="sm" variant="outline" disabled={checking}>
@@ -800,7 +830,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                         </AlertDialogHeader>
                         <form action={refuse} className="grid gap-3">
                           {hidden}
-                          {refused && !refused.ok && <Problem result={refused} />}
+                          {refused && !refused.ok && refused.about === request.requestId && <Problem result={refused} />}
                           <AlertDialogFooter>
                             <AlertDialogCancel disabled={refusing}>Go back</AlertDialogCancel>
                             <SubmitButton variant="danger" pending={refusing} pendingLabel="Saving…">
@@ -813,7 +843,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                   )}
                 </div>
               )}
-              {checkedLast && checked && !checked.ok && <Problem result={checked} />}
+              {checkedLast && checked && !checked.ok && !stopped && <Problem result={checked} />}
             </>
           )}
         </>

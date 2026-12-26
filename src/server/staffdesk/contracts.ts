@@ -287,7 +287,7 @@ export interface DeskFileView {
   payment: DeskPayment | null;
   /** What a cancellation our team makes by hand pays back once TravelDesk confirms it: what TravelDesk returns, or the most it can be (`upTo`). Null otherwise. */
   promisedRefund: { percent: number; refundMinor: number | null; currency: Currency; upTo: boolean } | null;
-  /** Our team has TravelDesk cancel it by hand, also when `promisedRefund` cannot be told: no refund starts by itself. */
+  /** Our team has TravelDesk cancel it by hand, also when `promisedRefund` cannot be told: no refund starts without a record. In `attention`: TravelDesk has cancelled it already. */
   cancelByHand: boolean;
   /** True when the last payment of the file was a link: the screen then offers a new link first. */
   linkFirst: boolean;
