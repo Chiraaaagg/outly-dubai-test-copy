@@ -441,6 +441,13 @@ describe("CancellationPanel: a client who asked our team and can still cancel fo
 });
 
 describe("CancellationPanel: the other states", () => {
+  it("every line that takes the focus clears the sticky header, also at 200% zoom", () => {
+    for (const html of [htmlOf(FULL), htmlOf(requested({ status: "cancelling" }))]) {
+      for (const tag of html.match(/<[^>]*tabindex="-1"[^>]*>/gi) ?? []) expect(tag).toContain("scroll-mt-(--header-offset)");
+    }
+    expect(htmlOf(requested({ status: "cancelling" })).match(/tabindex="-1"/gi)).toHaveLength(2);
+  });
+
   it("a full refund reads as before", async () => {
     expect(plain(htmlOf(FULL))).toContain(
       "You can cancel this booking for a refund of AED 229.00 until Sat 12 Jan 2030, 10:00 Dubai time (06:00 UTC). The operator is asked to cancel first, and the refund starts once they confirm it.",

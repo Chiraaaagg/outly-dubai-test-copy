@@ -150,7 +150,7 @@ export function CancellationPanel({
   if (view.kind === "none") return null;
 
   return (
-    <div ref={panelRef} tabIndex={-1} className="space-y-3 outline-none" data-testid="cancellation-panel" data-cancellation={view.kind}>
+    <div ref={panelRef} tabIndex={-1} className="scroll-mt-(--header-offset) space-y-3 outline-none" data-testid="cancellation-panel" data-cancellation={view.kind}>
       {/* "Ask again" only while there is something to ask for. */}
       {refused && (refused.reason !== "step_passed" || offer) && (
         <div role="alert" className="text-sm font-semibold text-[var(--color-danger)]">
@@ -207,7 +207,7 @@ export function CancellationPanel({
             </Button>
           ) : (
             <div className="rounded-[var(--radius-control)] border border-ink-200 bg-shell p-4" role="group" aria-labelledby={`${id}-confirm`} aria-describedby={offer.kind === "partial" ? `${id}-note` : undefined}>
-              <p id={`${id}-confirm`} ref={confirmRef} tabIndex={-1} className="text-sm font-bold text-ink-900 outline-none">
+              <p id={`${id}-confirm`} ref={confirmRef} tabIndex={-1} className="scroll-mt-(--header-offset) text-sm font-bold text-ink-900 outline-none">
                 {offer.kind === "partial" ? (
                   <>
                     Ask to cancel {itemTitle}? You get back what the operator returns to us: at most {offer.percent}%,{" "}
@@ -272,7 +272,7 @@ export function CancellationPanel({
       {/* One element from the press to the new status, so the focus stays on it. The page announces the new status itself. */}
       {(sending || waiting || view.kind === "requested") && (
         <div>
-          <p ref={progressRef} tabIndex={-1} aria-live={sending || waiting ? "polite" : undefined} className="text-sm font-semibold leading-relaxed text-ink-900 outline-none">
+          <p ref={progressRef} tabIndex={-1} aria-live={sending || waiting ? "polite" : undefined} className="scroll-mt-(--header-offset) text-sm font-semibold leading-relaxed text-ink-900 outline-none">
             {sending ? (
               step === "sending_cancel" ? "Sending your cancellation…" : "Sending your request…"
             ) : waiting ? (
