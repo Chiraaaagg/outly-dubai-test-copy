@@ -158,6 +158,16 @@ it("a cancellation that is being checked says so, and not to use the ticket", ()
   expect(isPayLinkView(view("cancel_checking", { summary: SUMMARY }))).toBe(true);
 });
 
+it("cancelled with a share recorded: the client gets that back, with no amount and no promise of all of it", () => {
+  const html = render(view("cancelled_returning", { summary: SUMMARY }));
+  const t = text(html);
+  expect(t).toContain("Your booking is cancelled");
+  expect(t).toContain("You get back what the operator returns to us. If you have a ticket, please don't use it.");
+  expect(t).not.toMatch(/checking|You're booked|started your|TravelDesk|[\u2013\u2014]/i);
+  expect(html).not.toContain("<button");
+  expect(isPayLinkView(view("cancelled_returning", { summary: SUMMARY }))).toBe(true);
+});
+
 it("cancelled with nothing returned: says there is no refund, and not to use the ticket", () => {
   const html = render(view("cancelled_no_refund", { summary: SUMMARY }));
   const t = text(html);

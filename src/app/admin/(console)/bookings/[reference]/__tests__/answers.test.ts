@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isFinalRefusal, isLast, recordAnswered, recordedText, refundNowText, wholePercent } from "../answers";
+import { isFinalRefusal, isLast, percentToShow, recordAnswered, recordedText, refundNowText, stillTrue, wholePercent, type RequestState } from "../answers";
 
 const share = { percent: 40, minor: "18000", currency: "AED", recorded: true };
 
@@ -44,9 +44,74 @@ describe("which answer is shown", () => {
 
   it("a refusal is final when no other value can be saved", () => {
     for (const code of ["CONFLICT", "NOT_FOUND"]) expect(isFinalRefusal({ ok: false, code }), code).toBe(true);
-    for (const code of ["VALIDATION_FAILED", "unreachable", "error"]) expect(isFinalRefusal({ ok: false, code }), code).toBe(false);
+    for (const code of ["VALIDATION_FAILED", "UNAVAILABLE", "unreachable", "error"]) expect(isFinalRefusal({ ok: false, code }), code).toBe(false);
     expect(isFinalRefusal({ ok: true })).toBe(false);
     expect(isFinalRefusal(null)).toBe(false);
+  });
+});
+
+describe("how long a saved answer stands", () => {
+  const at = (status: string, returned: number | null): RequestState => ({ status, returned });
+  const recorded40 = { statuses: ["requested", "refund_failed", "refund_pending", "refunded"], returned: 40 };
+  const startsByItself = { statuses: ["requested"], returned: 40 };
+
+  it("it waits for the page to show what it names, and then stays with it", () => {
+    expect(stillTrue([at("requested", null)], recorded40)).toBe(true);
+    expect(stillTrue([at("requested", null), at("requested", 40)], recorded40)).toBe(true);
+    expect(stillTrue([at("requested", 40)], startsByItself)).toBe(true);
+    expect(stillTrue([at("requested", 40), at("refused", 40)], { statuses: ["refused"] })).toBe(true);
+    // A 0 recorded again closes the request at once.
+    expect(stillTrue([at("refund_failed", 0), at("refused", 0)], { statuses: ["requested", "refund_failed", "refused"], returned: 0 })).toBe(true);
+  });
+
+  it("another tab's record takes it away for good, also when it is the share from before or lands before the refresh", () => {
+    expect(stillTrue([at("requested", null), at("requested", 40), at("requested", 60)], recorded40)).toBe(false);
+    expect(stillTrue([at("requested", 60), at("requested", 40), at("requested", 60)], recorded40)).toBe(false);
+    expect(stillTrue([at("requested", 60), at("requested", 40), at("requested", 60), at("requested", 40)], recorded40)).toBe(false);
+    expect(stillTrue([at("requested", null), at("requested", 60)], recorded40)).toBe(false);
+  });
+
+  it("it goes once the request has moved on: closed with no refund, refund started, or gone", () => {
+    expect(stillTrue([at("requested", null), at("requested", 40), at("refused", 0)], recorded40)).toBe(false);
+    expect(stillTrue([at("requested", 40), at("refund_pending", 40)], startsByItself)).toBe(false);
+    expect(stillTrue([at("requested", 40), at("refunded", 40)], startsByItself)).toBe(false);
+    expect(stillTrue([at("requested", 40), null], startsByItself)).toBe(false);
+  });
+});
+
+describe("the percent field after a save or a refresh", () => {
+  /** The field through a row of page updates, as the form's effect does it. */
+  const after = (typed: string, first: string, steps: { recorded: string; saved?: boolean }[]) => {
+    let value = typed;
+    let shown = first;
+    for (const { recorded, saved = false } of steps) {
+      value = percentToShow({ value, shown, recorded, saved });
+      shown = recorded;
+    }
+    return { value, typed: value !== shown };
+  };
+
+  it("untouched it follows the record, typed it stays", () => {
+    expect(after("40", "40", [{ recorded: "50" }])).toEqual({ value: "50", typed: false });
+    expect(after("30", "40", [{ recorded: "50" }])).toEqual({ value: "30", typed: true });
+  });
+
+  it("'07' saved as 7 ends as 7, whichever comes first, and does not count as typed", () => {
+    for (const steps of [
+      [{ recorded: "7", saved: true }],
+      [{ recorded: "", saved: true }, { recorded: "7" }],
+      [{ recorded: "7" }, { recorded: "7", saved: true }],
+    ]) expect(after("07", "", steps)).toEqual({ value: "7", typed: false });
+  });
+
+  it("a colleague's record between the save and the refresh wins, also when it is the value from before", () => {
+    for (const theirs of ["50", "40"]) {
+      for (const steps of [
+        [{ recorded: theirs, saved: true }],
+        [{ recorded: "40", saved: true }, { recorded: theirs }],
+        [{ recorded: theirs }, { recorded: theirs, saved: true }],
+      ]) expect(after("07", "40", steps), theirs).toEqual({ value: theirs, typed: false });
+    }
   });
 });
 

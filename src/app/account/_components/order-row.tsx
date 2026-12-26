@@ -3,6 +3,7 @@ import { PrivateButtonLink } from "@/components/ui/button";
 import { Card } from "@/components/ui/primitives";
 import { WhatsAppButton } from "@/components/commerce/whatsapp";
 import { PriceText } from "@/components/commerce/dirham-sign";
+import { shownOrderState, toneForState } from "@/components/commerce/order-status/presenters";
 import { StatePill } from "@/components/commerce/order-status/state-pill";
 import type { CustomerOrderStatus } from "@/lib/customer-status";
 import type { Currency, Money, PaxCount } from "@/lib/types";
@@ -32,6 +33,12 @@ export interface CustomerOrderLike {
 
 /** The parts of the B5 status projection a trips row shows. */
 export type OrderRowStatus = Pick<CustomerOrderStatus, "state" | "tone" | "headline">;
+
+/** The row's part of a projection, with the state as the booking page words it. */
+export function orderRowStatus(s: CustomerOrderStatus): OrderRowStatus {
+  const state = shownOrderState(s);
+  return { state, tone: state === s.state ? s.tone : toneForState(state), headline: s.headline };
+}
 
 export function orderTotal(order: CustomerOrderLike): Money | undefined {
   return order.total ?? order.totals?.total;

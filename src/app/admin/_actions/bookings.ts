@@ -3,7 +3,7 @@
 import "@/server/wiring";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { Errors } from "@/server/lib/errors";
+import { AppError, Errors } from "@/server/lib/errors";
 import { parseWith } from "@/server/lib/http";
 import { authService } from "@/server/services/auth.service";
 import { fmtMinor } from "@/app/admin/_components/desk/format";
@@ -152,8 +152,11 @@ export async function cancelDeskBookingAction(_prev: CancelDeskBookingResult | n
   });
 }
 
-/** `ended`: nothing waits on TravelDesk any more, so the page takes the buttons away. `requestId`: the request the message is about. */
-export type ManualCancelResult = ActionResult<{ message: string; ended: boolean; requestId: string }>;
+/**
+ * `ended`: nothing waits on TravelDesk any more, so the page takes the buttons away. `requestId`: the request the message is
+ * about. `speaksOf`: the states of it in which the message is true (`stillTrue`); in any other the page drops it.
+ */
+export type ManualCancelResult = ActionResult<{ message: string; ended: boolean; requestId: string; speaksOf: { statuses: string[]; returned?: number | null } }>;
 
 const MANUAL_CHECK_TEXT: Record<Exclude<ManualCheckOutcome, "cancelled" | "not_open">, string> = {
   still_booked: "TravelDesk still shows it booked. Nothing changed. Ask their operations team, then check again.",
@@ -175,10 +178,19 @@ function manualInput(fd: FormData) {
 }
 
 function cancelledText(r: ManualReturn): string {
-  if (r.maxPercent !== null && r.returnedPercent === null) return "TravelDesk shows it cancelled. No refund starts until someone records what TravelDesk returns.";
+  // Not whether it has arrived: true while it is on its way and once it is made.
+  if (r.refund === "started") return `TravelDesk shows it cancelled. The refund${r.refundMinor === null ? "" : ` of ${fmtMinor(Number(r.refundMinor), r.currency)}, ${r.returnedPercent}%,`} has already started.`;
   if (r.returnedPercent === 0) return "TravelDesk shows it cancelled. TravelDesk returns nothing, so there is no refund.";
+  if (r.refund === "not_here") return "TravelDesk shows it cancelled. The refund was not made here and does not start by itself.";
+  if (r.maxPercent !== null && r.returnedPercent === null) return "TravelDesk shows it cancelled. No refund starts until someone records what TravelDesk returns.";
   if (r.returnedPercent === null || r.refundMinor === null) return "TravelDesk shows it cancelled. The refund amount could not be read, so a manager must handle it.";
   return `TravelDesk shows it cancelled. The refund of ${fmtMinor(Number(r.refundMinor), r.currency)}, ${r.returnedPercent}%, starts by itself.`;
+}
+
+/** The states `cancelledText` is true in. */
+function cancelledIn(r: ManualReturn) {
+  const waits = r.returnedPercent === 0 ? ["requested", "refund_failed", "refused"] : ["requested"];
+  return { statuses: r.refund === "started" ? ["refund_pending", "refunded"] : r.refund === "not_here" ? ["refund_failed", "refused"] : waits, returned: r.returnedPercent };
 }
 
 /** "Check with TravelDesk": one read. The refund follows by itself, once TravelDesk shows the booking cancelled and what it returns is recorded. */
@@ -191,7 +203,8 @@ export async function checkManualCancelAction(_prev: ManualCancelResult | null, 
     refreshPaths(input.reference);
     // A refusal, as for the record: the refresh can take the request away, or bring a newer one.
     if (r.outcome === "not_open") throw Errors.conflict("This request is not waiting for TravelDesk any more. Nothing changed.");
-    return { message: r.outcome === "cancelled" ? cancelledText(r) : MANUAL_CHECK_TEXT[r.outcome], ended: r.outcome === "cancelled", requestId: input.requestId };
+    if (r.outcome === "cancelled") return { message: cancelledText(r), ended: true, requestId: input.requestId, speaksOf: cancelledIn(r) };
+    return { message: MANUAL_CHECK_TEXT[r.outcome], ended: false, requestId: input.requestId, speaksOf: { statuses: ["requested"] } };
   });
 }
 
@@ -215,10 +228,12 @@ export async function refuseManualCancelAction(_prev: ManualCancelResult | null,
     refreshPaths(input.reference);
     if (!r.ok) {
       if (r.reason === "not_found") throw Errors.notFound("Cancellation");
-      throw Errors.conflict(r.reason === "unclear" ? REFUSAL_UNCLEAR_TEXT[r.check] : "This request is not open any more. Nothing changed.");
+      // Not a conflict: the request is as it was, so its dialog says this and can ask again.
+      if (r.reason === "unclear") throw new AppError({ status: 503, code: "UNAVAILABLE", message: REFUSAL_UNCLEAR_TEXT[r.check] });
+      throw Errors.conflict("This request is not open any more. Nothing changed.");
     }
-    if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}`, ended: true, requestId: input.requestId };
-    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused.", ended: true, requestId: input.requestId };
+    if (r.outcome === "cancelled") return { message: `Not saved as refused. ${cancelledText(r)}`, ended: true, requestId: input.requestId, speaksOf: cancelledIn(r) };
+    return { message: r.created ? "Saved. The booking stays as it is and nothing is refunded. Tell the client." : "Already saved as refused.", ended: true, requestId: input.requestId, speaksOf: { statuses: ["refused"] } };
   });
 }
 
@@ -237,13 +252,16 @@ const ZERO_HELD_TEXT: Record<ZeroHeldBy, string> = {
   money_back: "Not closed yet: money already went back on this payment. Check what it was for, then have this request closed with no refund.",
 };
 
+/** No numbers: the dialog above it names the range of this request. */
+const PERCENT_TEXT = "Enter a whole number in the allowed range";
+
 /** "TravelDesk returns N%": what the client gets back. The refund itself waits until TravelDesk shows the booking cancelled. */
 export async function recordReturnedAction(_prev: ManualCancelResult | null, fd: FormData): Promise<ManualCancelResult> {
   return runAction(async () => {
     const { actor } = await authService.requireCookies("orders.cancel");
     const input = manualInput(fd);
     // As text first: an empty field must never count as 0, which means no refund.
-    const { percent, evidence } = parseWith(z.object({ percent: z.string().trim().regex(/^\d{1,3}$/, "Enter a whole number from 0 to 100").transform(Number).refine((n) => n <= 100, "Enter a whole number from 0 to 100"), evidence: evidenceField }).strict(), {
+    const { percent, evidence } = parseWith(z.object({ percent: z.string().trim().regex(/^\d{1,3}$/, PERCENT_TEXT).transform(Number).refine((n) => n <= 100, PERCENT_TEXT), evidence: evidenceField }).strict(), {
       percent: form.str(fd, "percent") ?? "",
       evidence: form.str(fd, "evidence") ?? "",
     });
@@ -254,6 +272,8 @@ export async function recordReturnedAction(_prev: ManualCancelResult | null, fd:
       throw r.reason === "too_high" ? Errors.validation({ percent: `The client can get at most ${r.max}%` }) : Errors.conflict(RETURN_REFUSED_TEXT[r.reason]);
     }
     const gets = r.refundMinor === null ? "" : ` The client gets ${fmtMinor(Number(r.refundMinor), r.currency)}.`;
-    return { message: r.returnedPercent === 0 ? `Recorded: TravelDesk returns nothing. ${r.heldBy ? ZERO_HELD_TEXT[r.heldBy] : "No refund."}` : `Recorded: TravelDesk returns ${r.returnedPercent}%.${gets}`, ended: false, requestId: input.requestId };
+    // "Not closed yet" ends with the close. A share of a request that TravelDesk refused in the end is nobody's money.
+    const statuses = r.heldBy ? ["refund_failed"] : ["requested", "refund_failed", ...(r.returnedPercent === 0 ? ["refused"] : ["refund_pending", "refunded"])];
+    return { message: r.returnedPercent === 0 ? `Recorded: TravelDesk returns nothing. ${r.heldBy ? ZERO_HELD_TEXT[r.heldBy] : "No refund."}` : `Recorded: TravelDesk returns ${r.returnedPercent}%.${gets}`, ended: false, requestId: input.requestId, speaksOf: { statuses, returned: r.returnedPercent } };
   });
 }

@@ -237,6 +237,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
         // At most one request per item is open.
         const open = cancellations.find((c) => !c.closedAt);
         const manual = item.manualCancellation;
+        const newest = cancellations.at(-1);
         const change = changes.find((c) => c.orderItemId === item.id);
         const bookingText = `${item.titleSnapshot}, ${fmtDate(item.serviceDate.slice(0, 10))}${item.timeslot ? `, ${customerTimeslot(item.timeslot)}` : ""}`;
         return (
@@ -263,7 +264,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     request={open ? { id: open.id, status: manual?.requestId === open.id && manual.supplierCancelled && !manual.refundRefused ? "refund_pending" : open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled, recorded: manual?.requestId === open.id && manual.returnedPercent !== null } : null}
                   />
                 )}
-                <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={cancellations.at(-1)?.id ?? null} mayAct={mayCancel} evidenceMax={EVIDENCE_MAX} />
+                <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={newest?.id ?? null} state={newest ? { status: newest.status, returned: manual?.requestId === newest.id ? manual.returnedPercent : newest.share?.recorded ? newest.share.percent : null } : null} mayAct={mayCancel} evidenceMax={EVIDENCE_MAX} />
                 {change && (change.open || change.last || change.canAsk) && (
                   <Sub title="Change">
                     {/* This is the page the link would open, and the form is at its top. */}

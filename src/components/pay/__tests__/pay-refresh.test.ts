@@ -25,7 +25,7 @@ afterEach(() => void vi.useRealTimers());
 
 describe("which states ask again", () => {
   it("only paying, paid, booked and a cancellation in progress", () => {
-    const all: PayLinkState[] = ["open", "paying", "paid", "booked", "ticket_ready", "cancelling", "cancel_checking", "not_booked_released", "not_booked_refunded", "cancelled_refunding", "cancelled", "ended", "replaced", "changed", "unavailable"];
+    const all: PayLinkState[] = ["open", "paying", "paid", "booked", "ticket_ready", "cancelling", "cancel_checking", "not_booked_released", "not_booked_refunded", "cancelled_refunding", "cancelled", "cancelled_returning", "ended", "replaced", "changed", "unavailable"];
     expect(all.filter(refreshesItself)).toEqual(["paying", "paid", "booked", "cancelling", "cancel_checking"]);
   });
 

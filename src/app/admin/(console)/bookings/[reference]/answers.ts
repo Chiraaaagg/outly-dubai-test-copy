@@ -23,6 +23,23 @@ export function recordedText(share: RefundShare | null, status: string): string 
   return `Recorded: TravelDesk returns ${share.percent}%${status === "refused" ? "" : `${amountOf(share)} for the client`}`;
 }
 
+/** What the page shows of the item's newest request. `returned`: the recorded percent. */
+export type RequestState = { status: string; returned: number | null };
+
+/** The states a saved answer is true in. `returned` absent: it says nothing about the share. */
+export type SpeaksOf = { statuses: readonly string[]; returned?: number | null };
+
+/**
+ * Whether a saved answer still stands. `states`: every state the page has shown since the button was pressed, the one at
+ * that moment first. Until the page shows a state the answer speaks of, it stands only while nothing has changed yet.
+ * After that it goes with the first state it does not speak of, and does not come back.
+ */
+export function stillTrue(states: readonly (RequestState | null)[], of: SpeaksOf): boolean {
+  const speaks = (s: RequestState | null) => s !== null && of.statuses.includes(s.status) && (of.returned === undefined || of.returned === s.returned);
+  const at = states.findIndex(speaks);
+  return at < 0 ? states.length === 1 : states.slice(at).every(speaks);
+}
+
 /** An answer with its turn: which one came last. */
 export type Turned<T> = T & { turn: number };
 
@@ -43,4 +60,13 @@ export const recordAnswered = (result: RecordAnswer | null, sent: object | null)
 export function wholePercent(text: string, max: number): number | null {
   const n = /^\d{1,3}$/.test(text) ? Number(text) : null;
   return n !== null && n <= max ? n : null;
+}
+
+/**
+ * What the percent field shows after a save or a refresh. `shown`: what the page last put there; `recorded`: what it has
+ * recorded now. A typed value stays until it is saved. Then the page's own value counts, never the typed one ("07" is
+ * saved as 7, and a colleague's record can be newer).
+ */
+export function percentToShow({ value, shown, recorded, saved }: { value: string; shown: string; recorded: string; saved: boolean }): string {
+  return saved || value === shown ? recorded : value;
 }

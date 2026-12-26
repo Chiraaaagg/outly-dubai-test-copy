@@ -1197,7 +1197,10 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       expect(await refuse(o, id)).toEqual(GOES_AHEAD);
       await record(o, id, 75);
       await service().advanceOpen(EVERY);
-      expect(await refuse(o, id)).toEqual(cancelledThere(75, 75));
+      // Both buttons of an old tab: the refund has started, so nobody reads that it will.
+      const started = { ...cancelledThere(75, 75), refund: "started" };
+      expect(await refuse(o, id)).toEqual(started);
+      expect(await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides)).toEqual(started);
       expect(await refunds(o)).toMatchObject([{ amountMinor: P75 }]);
     });
 

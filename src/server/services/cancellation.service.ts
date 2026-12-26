@@ -510,8 +510,12 @@ export type StaffCancellationResult =
 
 /** What `checkManual` found; `not_configured`: this deployment has no TravelDesk connection. */
 export type ManualCheckOutcome = HandCancelCheck | "not_configured";
-/** What a manual request pays back: the percent TravelDesk returns and its amount, both null until a staff member recorded it. `maxPercent`: the most, null when the lock cannot be read. */
-export type ManualReturn = { maxPercent: number | null; returnedPercent: number | null; refundMinor: string | null; currency: Currency };
+/**
+ * What a manual request pays back: the percent TravelDesk returns and its amount, both null until a staff member recorded it.
+ * `maxPercent`: the most, null when the lock cannot be read. `refund`: absent while the request still waits for it; `started`:
+ * it is open or made; `not_here`: the request is past that without one, so none starts by itself.
+ */
+export type ManualReturn = { maxPercent: number | null; returnedPercent: number | null; refundMinor: string | null; currency: Currency; refund?: "started" | "not_here" };
 export type ManualCheckResult = ({ ok: true; outcome: ManualCheckOutcome } & ManualReturn) | { ok: false; reason: "not_found" };
 
 /**
@@ -912,7 +916,14 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       ? await supplierBookingService.checkCancelledByHand(row.id, { now: deps.now, ...engine }, (tx) => auditManual(tx, actor, "order.cancel_supplier_cancelled", row, ["attentionRequiredAt"]))
       : "not_configured";
     emitEvent("cancellation.manual_checked", { requestId: row.id, outcome });
-    return { ok: true, outcome, maxPercent: readManualLock(row.eligibility)?.percent ?? null, returnedPercent: readReturned(row.eligibility), refundMinor: requestRefundMinor(row.eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency };
+    return { ok: true, outcome, ...(await manualReturn(row.id, facts)) };
+  }
+
+  /** Read after TravelDesk has answered: the share can be recorded, or the refund started, in the meantime. */
+  async function manualReturn(requestId: string, facts: { payableMinor: bigint | null; currency: Currency }): Promise<ManualReturn> {
+    const { status, eligibility } = await prisma.cancellationRequest.findUniqueOrThrow({ where: { id: requestId }, select: { status: true, eligibility: true } });
+    const refund = status === "requested" ? null : ["refund_pending", "refunded"].includes(status) ? "started" : "not_here";
+    return { maxPercent: readManualLock(eligibility)?.percent ?? null, returnedPercent: readReturned(eligibility), refundMinor: requestRefundMinor(eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency, ...(refund ? { refund } : {}) };
   }
 
   /**
@@ -1075,7 +1086,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     if (row && (await refusedBefore())) return already;
     const read = await readManual(actor, row);
     if (!row || !read.ok) return { ok: false, reason: "not_found" };
-    const goesAhead: ManualRefusalResult = { ok: true, outcome: "cancelled", maxPercent: read.maxPercent, returnedPercent: read.returnedPercent, refundMinor: read.refundMinor, currency: read.currency };
+    const goesAhead: ManualRefusalResult = { ...read, outcome: "cancelled" };
     if (read.outcome === "cancelled") return goesAhead;
     // Another press may have ended it while this one was reading.
     if (read.outcome === "not_open") return (await refusedBefore()) ? already : { ok: false, reason: "not_open" };
@@ -1094,7 +1105,9 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       return { ok: true, outcome: "refused", created: true };
     }, TX_OPTIONS);
     if (result.ok && result.outcome === "refused" && result.created) emitEvent("cancellation.refused", { requestId: row.id });
-    return result;
+    // It moved on while this press was reading, so what it pays back is read again.
+    const facts = result === goesAhead ? (await loadCancellationFacts(row.orderId)).get(row.orderItemId) : undefined;
+    return facts ? { ...goesAhead, ...(await manualReturn(row.id, facts)) } : result;
   }
 
   type Row = {

@@ -130,7 +130,8 @@ describe("StaffCancelForm after the page refreshed itself", () => {
 describe("ManualCancelPanel", () => {
   type Request = Parameters<typeof ManualCancelPanel>[0]["request"];
   const open = { requestId: "req-1", percent: 75, maxMinor: "17175", payableMinor: "22900", returnedPercent: null, returnedMinor: null, currency: "AED", stepUntilUtc: "2026-12-25T11:00:00.000Z", supplierRef: "900123", supplierCancelled: false, late: false, refundRefused: false };
-  const panel = (request: Request, mayAct = true) => renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId: request?.requestId ?? null, mayAct, evidenceMax: 120 }));
+  const stateOf = (request: Request) => request && { status: request.refundRefused ? "refund_failed" : "requested", returned: request.returnedPercent };
+  const panel = (request: Request, mayAct = true) => renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId: request?.requestId ?? null, state: stateOf(request), mayAct, evidenceMax: 120 }));
 
   it("draws nothing without an open request", () => {
     expect(panel(null)).toBe("");
@@ -213,7 +214,7 @@ describe("ManualCancelPanel", () => {
         last.inTurn = null;
       }
     };
-    const said = (message: string, turn: number) => ({ ok: true, data: { message, ended: false, requestId: "req-1" }, turn });
+    const said = (message: string, turn: number) => ({ ok: true, data: { message, ended: false, requestId: "req-1", speaksOf: { statuses: ["requested"] } }, turn, since: 1 });
     const line = (html: string) => /<p tabindex="-1" role="status"[^>]*>([^<]*)<\/p>/.exec(html)?.[1];
     expect(line(answered(said("Checked", 1), said("Noted", 2), null))).toBe("Noted");
     expect(line(answered(said("Checked", 3), said("Noted", 2), null))).toBe("Checked");
@@ -227,11 +228,20 @@ describe("ManualCancelPanel", () => {
     expect(line(answered(said("Checked", 1), { ...failed(2), message: "Too high" }, null))).toBe("");
   });
 
+  it("source: a saved answer that is no longer true loses its words only: the line stays, and nothing takes the focus", () => {
+    expect(src).toContain("stillTrue(states.slice(newest.since - 1), saved.speaksOf) ? saved.message : null");
+    // Taken when the button is pressed, before the answer and the refresh it brings.
+    expect(src).toMatch(/const since = shownCount\.current;\s+const result = await reach\(call\);/);
+    // What moves the focus, and what keeps the line in place, does not look at it.
+    expect(src).toContain("if (!request && !closed && !ended && !noted && !stopped) return null;");
+    expect(src.match(/stillTrue\(/g)).toHaveLength(1);
+  });
+
   it("a record refused for good is said in the status line, also when the form or the whole request is gone", () => {
     const refusedRecord = (code: string, request: Request, latestId: string | null) => {
       last.inTurn = [null, { ok: false, code, message: "This request is not open any more. Nothing changed.", turn: 1, about: "req-1" }, null];
       try {
-        return renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId, mayAct: true, evidenceMax: 120 }));
+        return renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId, state: stateOf(request), mayAct: true, evidenceMax: 120 }));
       } finally {
         last.inTurn = null;
       }
@@ -246,13 +256,13 @@ describe("ManualCancelPanel", () => {
     expect(refusedRecord("VALIDATION_FAILED", null, "req-1")).toBe("");
   });
 
-  it("a check or a noted refusal that comes too late is said in the same line, once its buttons are gone", () => {
+  it("a check or a noted refusal that comes too late is said in the same line; an unclear answer never is", () => {
     const gone = "This request is not open any more. Nothing changed.";
     const late = (which: "check" | "refuse", request: Request, latestId: string, code = "CONFLICT") => {
       const answer = { ok: false, code, message: gone, turn: 1, about: "req-1" };
       last.inTurn = which === "check" ? [answer, null, null] : [null, null, answer];
       try {
-        return renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId, mayAct: true, evidenceMax: 120 }));
+        return renderToStaticMarkup(h(ManualCancelPanel, { orderId: "order-1", reference: "OUT-000001", booking: "Test activity, 25 Dec 2026", request, latestId, state: stateOf(request), mayAct: true, evidenceMax: 120 }));
       } finally {
         last.inTurn = null;
       }
@@ -262,9 +272,13 @@ describe("ManualCancelPanel", () => {
       expect(line(late(which, null, "req-1")), which).toBe(gone);
       expect(line(late(which, { ...open, supplierCancelled: true }, "req-1")), which).toBe(gone);
       expect(line(late(which, { ...open, requestId: "req-2" }, "req-2")), which).toBe("Nothing changed. That request is closed. This is a newer one.");
-      expect(late(which, null, "req-1", "unreachable"), which).toBe("");
+      // An unclear answer is no end: never in this line, not even later, when the request is gone.
+      for (const code of ["UNAVAILABLE", "unreachable"]) {
+        expect(late(which, null, "req-1", code), which).toBe("");
+        expect(line(late(which, { ...open, supplierCancelled: true }, "req-1", code)), which).toBe("");
+      }
     }
-    // Said once: the check has no alert beside it, and the refusal can be tried again in its dialog while that is there.
+    // Said once: the check has no alert beside it, and the refusal is in its dialog while that is there.
     expect(late("check", open, "req-1").split(gone)).toHaveLength(2);
     expect(line(late("refuse", open, "req-1"))).toBe("");
   });
@@ -352,8 +366,9 @@ describe("answers and typed fields", () => {
 
 describe("the record form and the page's own refresh", () => {
   it("source: a new recorded share is shown only in an untouched field, and saved evidence does not stay typed", () => {
-    expect(src).toContain("if (field.current?.value === shown.current) field.current.value = prefilled;");
-    expect(src).toContain('if (result?.ok && evidence.current) evidence.current.value = "";');
+    expect(src).toContain("percentToShow({ value: field.current.value, shown: shown.current, recorded: prefilled, saved })");
+    expect(src).toMatch(/shown\.current = prefilled;\s+\}, \[result, prefilled\]\);/);
+    expect(src).toContain('if (saved && evidence.current) evidence.current.value = "";');
   });
 
   it("source: the dialog's amount is worked out only for a whole number from 0 to the most", () => {

@@ -27,6 +27,8 @@ export type PayLinkState =
   | "cancelled_refunding"
   /** It was booked, then cancelled, and no refund has started: our team decides what goes back. */
   | "cancelled"
+  /** The same, and our team knows that the operator returns a share of it: the client gets that back. */
+  | "cancelled_returning"
   /** It was booked, then cancelled, and the operator returned nothing: there is no refund. */
   | "cancelled_no_refund"
   | "ended"

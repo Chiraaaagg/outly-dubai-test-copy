@@ -38,6 +38,10 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
     title: "Your booking is cancelled",
     body: "If you have a ticket, please don't use it. Our team is checking if a refund is due. Message us if you have a question.",
   },
+  cancelled_returning: {
+    title: "Your booking is cancelled",
+    body: "You get back what the operator returns to us. If you have a ticket, please don't use it. Message us if you have a question.",
+  },
   cancelled_no_refund: {
     title: "Your booking is cancelled",
     body: "The operator returned nothing to us, so no refund is due for this booking. If you have a ticket, please don't use it. Message us if you have a question.",

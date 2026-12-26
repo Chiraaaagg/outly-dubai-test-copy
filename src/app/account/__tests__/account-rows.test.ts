@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { RowSkeleton, ROW_SKELETON_BLOCKS } from "@/components/ui/skeleton";
 import { InquiryRow, inquiryRowStage } from "../_components/inquiry-row";
-import { OrderRow, orderGuestsLabel, orderMetaLine, type CustomerOrderLike } from "../_components/order-row";
+import { OrderRow, orderGuestsLabel, orderMetaLine, orderRowStatus, type CustomerOrderLike } from "../_components/order-row";
 
 /**
  * Account rows (owner pick 30, kept as built with the planned fixes of
@@ -59,6 +59,18 @@ describe("OrderRow", () => {
     expect(withStatus).toContain('<span class="sr-only">: Desert safari with dinner, OUT-TEST-4821</span>');
     expect(text(withStatus)).not.toContain("Get help with this trip");
     expect(withStatus).toContain("w-full sm:w-auto");
+  });
+
+  it("cancelled at the operator while the refund is checked: the pill agrees with the headline, for all items or none", () => {
+    const item = (cancelled: boolean) => ({ state: "cancellation_processing", cancellation: { kind: "requested", status: "requested", requestKind: "supported", ...(cancelled ? { cancelled: true } : {}) } });
+    const projection = (...items: object[]) => ({ state: "cancellation_processing", tone: "progress", headline: "Your booking is cancelled.", items }) as unknown as Parameters<typeof orderRowStatus>[0];
+    const row = (p: ReturnType<typeof projection>) => text(renderToStaticMarkup(h(OrderRow, { order: ORDER, placement: "account_bookings", status: orderRowStatus(p) })));
+    expect(orderRowStatus(projection(item(true)))).toEqual({ state: "cancelled", tone: "neutral", headline: "Your booking is cancelled." });
+    expect(row(projection(item(true), item(true)))).not.toContain("Cancellation in progress");
+    for (const p of [projection(item(false)), projection(item(true), item(false)), projection(item(true), { state: "confirmed", cancellation: { kind: "none" } })]) {
+      expect(orderRowStatus(p)).toMatchObject({ state: "cancellation_processing", tone: "progress" });
+      expect(row(p)).toContain("Cancellation in progress");
+    }
   });
 
   it("without a projection: the stored status in words and the WhatsApp follow-up, no status-page link", () => {

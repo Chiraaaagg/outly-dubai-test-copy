@@ -265,6 +265,11 @@ export function shownState(item: Pick<CustomerItemStatus, "state" | "cancellatio
   return isCancelling(item) && item.cancellation.kind === "requested" && item.cancellation.cancelled ? "cancelled" : item.state;
 }
 
+/** The order's state in the same words: cancelled once every item reads so. Polling follows the raw state. */
+export function shownOrderState(status: Pick<CustomerOrderStatus, "state" | "items">): CustomerOrderState {
+  return status.state === "cancellation_processing" && status.items.every((i) => shownState(i) === "cancelled") ? "cancelled" : status.state;
+}
+
 /** The items with a voucher this viewer can download now, in page order. */
 export function downloadableItems(status: Pick<CustomerOrderStatus, "items">): CustomerItemStatus[] {
   return status.items.filter((i) => i.tickets.documents.length > 0);

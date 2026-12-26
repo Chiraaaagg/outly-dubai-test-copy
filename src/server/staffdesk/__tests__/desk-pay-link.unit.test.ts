@@ -69,6 +69,25 @@ describe("a cancelled booking on the payment page (doc 32)", () => {
     expect(paidStateOf(api, true)).toBe("cancelling");
   });
 
+  it("by hand, once a share above 0 is recorded: the client gets back what the operator returns", () => {
+    const recorded = (...percents: (number | null)[]) => {
+      const o = order("fulfilled", percents.map(() => ({ state: "cancelled", confirmed: true, request: true, percent: 75 })));
+      percents.forEach((p, i) => p !== null && Object.assign(o.items[i].cancellationRequests[0].eligibility as object, returnedSnapshot(p, "staff-1", new Date())));
+      o.paymentSaga!.payment!.refunds = [];
+      return o;
+    };
+    expect(paidStateOf(recorded(40), true)).toBe("cancelled_returning");
+    expect(PAY_STATE_TEXT.cancelled_returning.body).toMatch(/^You get back what the operator returns to us\./);
+    expect(PAY_STATE_TEXT.cancelled_returning.body).not.toMatch(/checking|TravelDesk|full|[\u2013\u2014]/);
+    // Not while one of the order's shares is unknown.
+    expect(paidStateOf(recorded(40, null), true)).toBe("cancelled");
+    expect(paidStateOf(recorded(0), true)).toBe("cancelled");
+    // Once the refund is open its own words take over.
+    const open = recorded(40);
+    open.paymentSaga!.payment!.refunds = [{ status: "pending" }] as never;
+    expect(paidStateOf(open, true)).not.toBe("cancelled_returning");
+  });
+
   it("with nothing returned: there is no refund, and it says so; a refund made by hand since then wins", () => {
     const o = order("fulfilled", [{ state: "cancelled", confirmed: true }]);
     o.items[0].cancellationRequests = [{ status: "refused", eligibility: { ...manualLockSnapshot(75, null), ...returnedSnapshot(0, "staff-1", new Date()) } }];

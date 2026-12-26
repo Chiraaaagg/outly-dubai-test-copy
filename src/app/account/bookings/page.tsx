@@ -5,7 +5,7 @@ import { ButtonLink } from "@/components/ui/button";
 import { toDateKey } from "@/lib/utils";
 import { customerService } from "@/server/services/customer.service";
 import { loadCustomerOrderStatusFromCookies } from "@/server/services/order-status.service";
-import { OrderRow, orderFirstDate, type OrderRowStatus } from "../_components/order-row";
+import { OrderRow, orderFirstDate, orderRowStatus, type OrderRowStatus } from "../_components/order-row";
 import { requireCustomer } from "../_lib/session";
 
 export const metadata: Metadata = {
@@ -118,7 +118,7 @@ async function projections(references: string[]): Promise<Map<string, OrderRowSt
   const loaded = await Promise.all(wanted.map((ref) => loadCustomerOrderStatusFromCookies(ref).catch(() => null)));
   for (const [i, ref] of wanted.entries()) {
     const s = loaded[i];
-    if (s) out.set(ref, { state: s.state, tone: s.tone, headline: s.headline });
+    if (s) out.set(ref, orderRowStatus(s));
   }
   return out;
 }

@@ -8,7 +8,7 @@ import { toDateKey } from "@/lib/utils";
 import { customerService } from "@/server/services/customer.service";
 import { loadCustomerOrderStatusFromCookies } from "@/server/services/order-status.service";
 import { InquiryRow } from "./_components/inquiry-row";
-import { OrderRow, orderFirstDate } from "./_components/order-row";
+import { OrderRow, orderFirstDate, orderRowStatus } from "./_components/order-row";
 import { requireCustomer } from "./_lib/session";
 
 export const metadata: Metadata = {
@@ -71,7 +71,7 @@ export default async function AccountPage() {
               <h2 id="dash-trip" className="mb-3 text-xl">
                 Next trip
               </h2>
-              <OrderRow order={nextTrip} placement="account_dashboard" status={nextTripStatus ?? undefined} />
+              <OrderRow order={nextTrip} placement="account_dashboard" status={nextTripStatus && orderRowStatus(nextTripStatus)} />
             </section>
           )}
 

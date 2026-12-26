@@ -20,7 +20,7 @@ import { cancelRequested, PAYMENT_CANCELLED } from "../payments/staff-authorisat
 import type { UnitDefinition } from "../quotes/contracts";
 import { bookingStands, WAS_CONFIRMED } from "../services/booking-stands";
 import { documentService } from "../services/document.service";
-import { cancelMayHaveLanded, CANCELLED_NO_REFUND_REASON, readManualLock } from "../services/manual-cancellation";
+import { cancelMayHaveLanded, CANCELLED_NO_REFUND_REASON, readManualLock, readReturned } from "../services/manual-cancellation";
 import { FX_INR_PER_AED_SETTING_KEY, fxInputSchema } from "../services/margin.service";
 import { maskEmail, paxLabel } from "../services/order-status.service";
 import {
@@ -283,8 +283,9 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   const nothingBack = (r: { status: string }) => r.status === "refused";
   if (!refundStarted && o.items.length > 0 && o.items.every((i) => i.cancellationRequests.some(nothingBack))) return "cancelled_no_refund";
   const waiting = o.items.flatMap((i) => i.cancellationRequests.filter((r) => !nothingBack(r)).map((r) => ({ ...r, booking: i.supplierBookings[0]?.state })));
-  // Cancelled by hand: the refund waits until our team knows what the operator returns, so none is promised.
-  if (!refundStarted && wasBooked && waiting.some((r) => r.booking === "cancelled" && readManualLock(r.eligibility))) return "cancelled";
+  // Cancelled by hand: no refund is promised until our team knows what the operator returns. Then the client gets that back.
+  const byHand = waiting.filter((r) => r.booking === "cancelled" && readManualLock(r.eligibility));
+  if (!refundStarted && wasBooked && byHand.length > 0) return byHand.every((r) => (readReturned(r.eligibility) ?? 0) > 0) ? "cancelled_returning" : "cancelled";
 
   // Also while the operator's answer is unclear, or the refund has not started yet. A cancellation that was sent and did not
   // show may have been made already: the client must not use the ticket.

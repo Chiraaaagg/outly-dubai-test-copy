@@ -34,7 +34,7 @@ import {
   type ResolutionActionResult,
 } from "../../../_actions/bookings";
 import { INPUT_CLASS } from "../../../_components/ui";
-import { isFinalRefusal, isLast, recordAnswered, refundNowText, wholePercent, type Turned } from "./answers";
+import { isFinalRefusal, isLast, percentToShow, recordAnswered, refundNowText, stillTrue, wholePercent, type RequestState, type Turned } from "./answers";
 
 /**
  * Staff actions on the order detail (doc 22 §23 B5, R-B4-5), as small forms
@@ -531,8 +531,8 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
 
 type ManualCancellation = OrderOpsDetail["items"][number]["manualCancellation"];
 
-/** An answer of the panel, with the request it was asked about. */
-type PanelAnswer = Turned<ManualCancelResult> & { about: string };
+/** An answer of the panel, with the request it was asked about. `since`: how many states of it the page had shown when the button was pressed. */
+type PanelAnswer = Turned<ManualCancelResult> & { about: string; since: number };
 
 /** What was typed, waiting for the yes in the dialog. */
 type ReturnDraft = { percent: string; evidence: string };
@@ -560,18 +560,24 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
   const evidence = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (result?.ok || isFinalRefusal(result)) setDraft(null);
-    // Saved, so it is not typed text any more: left there it would stop the page from refreshing itself.
-    if (result?.ok && evidence.current) evidence.current.value = "";
   }, [result]);
 
-  // A refresh can bring another recorded share. The field shows it, unless someone typed in it.
+  // A refresh can bring another recorded share, also a colleague's. The field shows it, unless someone typed in it.
   const prefilled = request.returnedPercent === null ? "" : String(request.returnedPercent);
   const field = useRef<HTMLInputElement>(null);
   const shown = useRef(prefilled);
+  const seenResult = useRef(result);
   useEffect(() => {
-    if (field.current?.value === shown.current) field.current.value = prefilled;
+    // Saved, so it is not typed text any more: left there it would stop the page from refreshing itself.
+    const saved = result !== seenResult.current && result?.ok === true;
+    if (saved && evidence.current) evidence.current.value = "";
+    if (field.current) {
+      const next = percentToShow({ value: field.current.value, shown: shown.current, recorded: prefilled, saved });
+      if (next !== field.current.value) field.current.value = next;
+    }
+    seenResult.current = result;
     shown.current = prefilled;
-  }, [prefilled]);
+  }, [result, prefilled]);
 
   const ask = (fd: FormData) => {
     // Nothing sent from this dialog yet: leaving it goes back to the form, also after an earlier record.
@@ -670,15 +676,27 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
  * no refund was opened and none will be, so staff refund at the payment
  * provider, and only the record can still be corrected here.
  *
+ * `state`: what the page shows of that newest request. A saved answer goes, with
+ * no announcement, once the request is no longer in a state it speaks of.
+ *
  * Three buttons can answer. Only the newest answer is shown. One that was
  * refused for good is said here too, also when the refresh took its form or the
  * whole request away.
  */
-export function ManualCancelPanel({ orderId, reference, booking, request, latestId, mayAct, evidenceMax }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; mayAct: boolean; evidenceMax: number }) {
+export function ManualCancelPanel({ orderId, reference, booking, request, latestId, state, mayAct, evidenceMax }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; state: RequestState | null; mayAct: boolean; evidenceMax: number }) {
   const turns = useRef(0);
+  // Every state of the request this page has shown, oldest first.
+  const [states, setStates] = useState([state]);
+  const shownNow = states.at(-1);
+  if (shownNow?.status !== state?.status || shownNow?.returned !== state?.returned) setStates([...states, state]);
+  const shownCount = useRef(states.length);
+  useEffect(() => {
+    shownCount.current = states.length;
+  }, [states]);
   const turned = async (fd: FormData, call: () => Promise<ManualCancelResult>): Promise<PanelAnswer> => {
+    const since = shownCount.current;
     const result = await reach(call);
-    return { ...result, turn: ++turns.current, about: String(fd.get("requestId")) };
+    return { ...result, turn: ++turns.current, about: String(fd.get("requestId")), since };
   };
   const [checked, check, checking] = useActionState<PanelAnswer | null, FormData>((prev, fd) => turned(fd, () => checkManualCancelAction(prev, fd)), null);
   const [recorded, record, recording] = useActionState<PanelAnswer | null, FormData>((prev, fd) => turned(fd, () => recordReturnedAction(prev, fd)), null);
@@ -691,7 +709,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   const found = checked?.ok && checked.data.requestId === latestId ? checked.data : null;
   const noted = recorded?.ok && recorded.data.requestId === latestId ? recorded.data : null;
   const newest = isLast(refused, [checked, recorded]) ? refused : isLast(recorded, [checked, refused]) ? recorded : checked;
-  // "TravelDesk refused" can often be tried again, so it is said in its dialog for as long as that is there.
+  // "TravelDesk refused" has its answers in its dialog for as long as that is there. After that only a final one is said here.
   const inDialog = newest === refused && mayAct && request !== null && !request.supplierCancelled && !request.late && refused?.about === request.requestId;
   const stopped = newest && !newest.ok && isFinalRefusal(newest) && !inDialog ? newest : null;
   const closed = refusal !== null;
@@ -744,8 +762,9 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   const checkedLast = isLast(checked, [recorded, refused]);
   // The client may have asked again in the meantime: then the refusal is not about the request on the screen.
   const stoppedText = stopped && (latestId && stopped.about !== latestId ? "Nothing changed. That request is closed. This is a newer one." : stopped.message);
-  const message =
-    (stopped ? stoppedText : isLast(refused, [checked, recorded]) ? refusal?.message : isLast(recorded, [checked, refused]) ? noted?.message : checkedLast && (ended || waiting) ? found?.message : null) ?? "";
+  const saved = isLast(refused, [checked, recorded]) ? refusal : isLast(recorded, [checked, refused]) ? noted : checkedLast && (ended || waiting) ? found : null;
+  // Only the words go. The line stays in place, so a focus on it is not lost.
+  const message = (stopped ? stoppedText : saved && newest && stillTrue(states.slice(newest.since - 1), saved.speaksOf) ? saved.message : null) ?? "";
   const recordText = returned === null ? null : returned === 0 ? "Recorded: TravelDesk returns nothing, so the client gets no refund." : `Recorded: TravelDesk returns ${returned}%${gets ? `, so the client gets ${gets}` : ""}.`;
 
   return (
