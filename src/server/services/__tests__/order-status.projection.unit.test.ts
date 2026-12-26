@@ -252,8 +252,12 @@ describe("projectCustomerStatus: one honest state per saga state", () => {
     expect(projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, partial: null } } }), NOW).items[0].cancellation).not.toHaveProperty("partial");
 
     // By hand the refund depends on what the operator returns, so none is promised. An ordinary cancel keeps its words.
-    const next = (byHand: boolean) => projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, byHand } } }), NOW).nextStep;
+    const next = (byHand: boolean, percent?: number) =>
+      projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, byHand, ...(percent === undefined ? {} : { partial: { ...partial, percent, upTo: false } }) } } }), NOW).nextStep;
     expect(next(true)).toBe("You get back what the operator returns to us, once they confirm the cancellation. This page updates by itself.");
+    expect(next(true, 40)).toBe(next(true));
+    // Recorded as nothing while the booking still stands: no word of money coming back.
+    expect(next(true, 0)).toBe("The operator returns nothing to us, so there is no refund. This page updates by itself.");
     expect(next(false)).toContain("your refund starts automatically");
   });
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  bookingReasonText,
   cancellationReason,
   clearAttentionRefusal,
   detailHref,
@@ -10,6 +11,7 @@ import {
   QUEUE_MAX_PAGE,
   QUEUE_MAX_PAGE_SIZE,
   QUEUE_PAGE_SIZE,
+  refundShareOf,
   resolutionInputSchema,
   stateLabel,
   type QueueRow,
@@ -66,6 +68,27 @@ describe("ops queue helpers", () => {
     expect(cancellationReason({ status: "exception_open", reasonCode: "client_ask_deadline_passed" }, "confirmed")).toMatch(/^The client asked in time, and free cancellation is over now\. Have it cancelled by hand now\. The client gets only what TravelDesk returns/);
     for (const reasonCode of ["client_ask_near_deadline", "client_ask_deadline_passed"])
       for (const state of ["cancelled", "cancel_refused", undefined]) expect(cancellationReason({ status: "exception_open", reasonCode }, state)).toMatch(/the booking has changed since\. The client gets only what TravelDesk returns/);
+  });
+
+  it("the short refund names the recorded percent, on the request and on the booking", () => {
+    const short = { reasonCode: "refund_short_of_full_cancel", eligibility: { mode: "manual", lockedPercent: 75, lockedStepUntilUtc: null, returnedPercent: 40 } };
+    for (const status of ["refunded", "refund_failed"]) expect(cancellationReason({ ...short, status }, "cancelled")).toContain("If that is more than the recorded 40%, the client is owed the rest");
+    expect(cancellationReason({ ...short, status: "refunded", eligibility: {} }, "cancelled")).toContain("If that is more than the client got back, the client is owed the rest");
+    const flagged = { errorCode: "refund_short_of_full_cancel", attentionRequiredAt: new Date() };
+    expect(bookingReasonText(flagged, 0)).toContain("more than the recorded 0%");
+    expect(bookingReasonText(flagged, null)).toContain("more than the client got back");
+    expect(bookingReasonText({ ...flagged, attentionRequiredAt: null }, 40)).toBeNull();
+  });
+
+  it("the share of a manual request past its wait: recorded, or the most it can be; none for any other", () => {
+    const facts = { payableMinor: 45_000n, currency: "AED" };
+    const lock = { mode: "manual", lockedPercent: 75, lockedStepUntilUtc: null };
+    for (const status of ["refund_failed", "refunded"]) expect(refundShareOf({ status, eligibility: { ...lock, returnedPercent: 40 } }, facts)).toEqual({ percent: 40, minor: "18000", currency: "AED", recorded: true });
+    expect(refundShareOf({ status: "refund_failed", eligibility: lock }, facts)).toEqual({ percent: 75, minor: "33750", currency: "AED", recorded: false });
+    expect(refundShareOf({ status: "refused", eligibility: { ...lock, returnedPercent: 0 } }, facts)).toEqual({ percent: 0, minor: "0", currency: "AED", recorded: true });
+    expect(refundShareOf({ status: "refund_failed", eligibility: { mode: "manual" } }, facts)).toEqual({ percent: null, minor: null, currency: "AED", recorded: false });
+    expect(refundShareOf({ status: "requested", eligibility: lock }, facts)).toBeNull();
+    expect(refundShareOf({ status: "refund_failed", eligibility: {} }, facts)).toBeNull();
   });
 
   it("labels every state as text with a tone, and falls back to the code for an unknown one", () => {

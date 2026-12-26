@@ -289,8 +289,8 @@ describe("after payment", () => {
   });
 
   it("a waiting cancellation: who acts next and what goes back, with no ticket to print", () => {
-    const out = html(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED", upTo: true }, bookingHref: "/admin/bookings/OUT-TEST-1" }));
-    const said = text(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED", upTo: true } }));
+    const out = html(viewOf("cancel_waiting", { cancelByHand: true, promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED", upTo: true }, bookingHref: "/admin/bookings/OUT-TEST-1" }));
+    const said = text(viewOf("cancel_waiting", { cancelByHand: true, promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED", upTo: true } }));
     expect(said).toContain("Operations asks TravelDesk to cancel it. Wait for the answer.");
     expect(said).toMatch(/The client gets what TravelDesk returns, at most 75% ?, AED 252\.00/);
     // Nothing promised as a sure refund, not even in the words for the client.
@@ -301,9 +301,18 @@ describe("after payment", () => {
     // An ordinary one, or an amount nobody can tell: no number.
     expect(text(viewOf("cancel_waiting"))).not.toContain("at most");
     // Recorded: that share, no longer the most.
-    const recorded = text(viewOf("cancel_waiting", { promisedRefund: { percent: 40, refundMinor: 13_440, currency: "AED", upTo: false } }));
+    const recorded = text(viewOf("cancel_waiting", { cancelByHand: true, promisedRefund: { percent: 40, refundMinor: 13_440, currency: "AED", upTo: false } }));
     expect(recorded).toMatch(/TravelDesk returns 40% ?, AED 134\.40/);
     expect(recorded).not.toContain("at most");
+    // Recorded as nothing: no word of money, for staff or for the client.
+    const nothing = text(viewOf("cancel_waiting", { cancelByHand: true, promisedRefund: { percent: 0, refundMinor: 0, currency: "AED", upTo: false } }));
+    expect(nothing).toContain("TravelDesk returns nothing, so the client gets no refund.");
+    expect(nothing).toContain("They return nothing to us, so there is no refund.");
+    expect(nothing).not.toMatch(/You get back|Your refund starts|AED 0/);
+    // By hand with a percent nobody can read: still no refund that starts by itself. An ordinary one keeps its words.
+    expect(text(viewOf("cancel_waiting", { cancelByHand: true }))).toContain("You get back what they return to us, once they confirm it.");
+    expect(text(viewOf("cancel_waiting", { cancelByHand: true }))).not.toContain("Your refund starts");
+    expect(text(viewOf("cancel_waiting"))).toContain("Your refund starts once they confirm it.");
   });
 
   it("a client who asked to cancel: said above the ticket, which stays", () => {

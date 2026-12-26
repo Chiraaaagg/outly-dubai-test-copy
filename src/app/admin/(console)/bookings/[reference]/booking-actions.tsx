@@ -17,7 +17,7 @@ import {
 } from "@/components/ui/shadcn/alert-dialog";
 import { partialRefundMinor } from "@/lib/refund-steps";
 import type { Currency } from "@/lib/types";
-import type { OrderOpsDetail } from "@/server/services/ops-queue.service";
+import type { OrderOpsDetail, RefundShare } from "@/server/services/ops-queue.service";
 import {
   approveResolutionAction,
   cancelDeskBookingAction,
@@ -34,6 +34,7 @@ import {
   type ResolutionActionResult,
 } from "../../../_actions/bookings";
 import { INPUT_CLASS } from "../../../_components/ui";
+import { isLast, justRecorded, refundNowText, type Turned } from "./answers";
 
 /**
  * Staff actions on the order detail (doc 22 §23 B5, R-B4-5), as small forms
@@ -287,16 +288,18 @@ export function CloseExceptionForm({ targetId, reference, evidenceMax }: { targe
   );
 }
 
-/** R-B5-2: close a failed refund once the provider shows the item refunded another way. Moves no money. */
-export function CloseRefundFailedForm({ targetId, reference, evidenceMax }: { targetId: string; reference: string; evidenceMax: number }) {
+/** R-B5-2: close a failed refund once the provider shows the item refunded another way. Moves no money. `share`: what is due for one made by hand. */
+export function CloseRefundFailedForm({ targetId, reference, evidenceMax, share }: { targetId: string; reference: string; evidenceMax: number; share: RefundShare | null }) {
   const [result, action, pending] = useActionState<ResolutionActionResult | null, FormData>(requestResolutionAction, null);
   const id = `close-refund-${targetId}`;
+  const due = refundNowText(share);
   return (
     <form action={action} onSubmit={keepTyped(action)} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
       <p className="text-xs font-semibold text-ink-800">Close this failed refund</p>
+      {due && <p className="text-sm font-semibold text-ink-900">{due} Money that already went back counts too.</p>}
       <p className="text-2xs text-ink-500">
         Only when the payment provider already shows this item refunded (for example from its dashboard). No refund is made from here; the request is refused if
-        the provider&apos;s refunded total does not cover the item. When this payment does not match our payment account, that total cannot be read: check the
+        the provider&apos;s refunded total does not cover what this client is owed. When this payment does not match our payment account, that total cannot be read: check the
         provider&apos;s dashboard first, refund it there if it is not refunded, and give its reference.
       </p>
       <input type="hidden" name="action" value="close_refund_failed" />
@@ -531,12 +534,15 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
   // A refusal is about the values that were sent, not about corrected ones.
   const [sent, setSent] = useState<ReturnDraft | null>(null);
   const id = `returned-${request.requestId}`;
-  const recorded = result?.ok === true;
   useEffect(() => {
     if (result?.ok) setDraft(null);
   }, [result]);
 
-  const ask = (fd: FormData) => setDraft({ percent: String(fd.get("percent") ?? "").trim(), evidence: String(fd.get("evidence") ?? "") });
+  const ask = (fd: FormData) => {
+    // Nothing sent from this dialog yet: leaving it goes back to the form, also after an earlier record.
+    setSent(null);
+    setDraft({ percent: String(fd.get("percent") ?? "").trim(), evidence: String(fd.get("evidence") ?? "") });
+  };
   const percent = Number(draft?.percent);
   const amount = draft && percent > 0 && percent <= max && request.payableMinor ? fmtMinor(Number(partialRefundMinor(BigInt(request.payableMinor), percent)), request.currency as Currency) : null;
   return (
@@ -572,13 +578,13 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
         </SubmitButton>
       </form>
       <AlertDialog open={draft !== null} onOpenChange={(next) => !next && !recording && setDraft(null)}>
-        <AlertDialogContent finalFocus={recorded ? answer : undefined}>
+        <AlertDialogContent finalFocus={justRecorded(result, sent) ? answer : undefined}>
           <AlertDialogHeader>
             <AlertDialogTitle>Record what TravelDesk returns?</AlertDialogTitle>
             <AlertDialogDescription>
               {percent === 0
                 ? `TravelDesk returns nothing. The client gets no refund, and ${request.supplierCancelled ? "this request closes" : "the booking is cancelled once TravelDesk shows it so"}.`
-                : `TravelDesk returns ${draft?.percent ?? ""}%. ${amount ? `The client gets ${amount} back. ` : ""}You can change this until the refund starts.`}
+                : `TravelDesk returns ${draft?.percent ?? ""}%. ${amount ? `The client gets ${amount} back. ` : ""}${request.refundRefused ? "No refund starts by itself: it is made at the payment provider." : "You can change this until the refund starts."}`}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <form
@@ -621,20 +627,21 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
  * check are left.
  *
  * What they return can be recorded before and after the check, and changed
- * until the refund starts. The refund waits for both.
+ * until the refund starts. The refund waits for both. `request.refundRefused`:
+ * no refund was opened and none will be, so staff refund at the payment
+ * provider, and only the record can still be corrected here.
+ *
+ * Three buttons can answer. Only the newest answer is shown.
  */
 export function ManualCancelPanel({ orderId, reference, booking, request, latestId, mayAct, evidenceMax }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; mayAct: boolean; evidenceMax: number }) {
-  // Which answer is the newer one: that one is shown.
-  const [recordedLast, setRecordedLast] = useState(false);
-  const [checked, check, checking] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => {
-    setRecordedLast(false);
-    return reach(() => checkManualCancelAction(prev, fd));
-  }, null);
-  const [recorded, record, recording] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => {
-    setRecordedLast(true);
-    return reach(() => recordReturnedAction(prev, fd));
-  }, null);
-  const [refused, refuse, refusing] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => refuseManualCancelAction(prev, fd)), null);
+  const turns = useRef(0);
+  const turned = async (call: () => Promise<ManualCancelResult>): Promise<Turned<ManualCancelResult>> => {
+    const result = await reach(call);
+    return { ...result, turn: ++turns.current };
+  };
+  const [checked, check, checking] = useActionState<Turned<ManualCancelResult> | null, FormData>((prev, fd) => turned(() => checkManualCancelAction(prev, fd)), null);
+  const [recorded, record, recording] = useActionState<Turned<ManualCancelResult> | null, FormData>((prev, fd) => turned(() => recordReturnedAction(prev, fd)), null);
+  const [refused, refuse, refusing] = useActionState<Turned<ManualCancelResult> | null, FormData>((prev, fd) => turned(() => refuseManualCancelAction(prev, fd)), null);
   const [open, setOpen] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
   const answer = useRef<HTMLParagraphElement>(null);
@@ -688,7 +695,9 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   const what = request && `${which} by hand${request.stepUntilUtc ? `, before ${fmtDayTime(request.stepUntilUtc)}` : ""}`;
   // "Still booked" says nothing any more once the request ended another way, for example closed below.
   const waiting = request !== null && !request.supplierCancelled;
-  const message = refusal?.message ?? (recordedLast ? noted?.message : null) ?? (ended || waiting ? found?.message : null) ?? "";
+  const checkedLast = isLast(checked, [recorded, refused]);
+  const message =
+    (isLast(refused, [checked, recorded]) ? refusal?.message : isLast(recorded, [checked, refused]) ? noted?.message : checkedLast && (ended || waiting) ? found?.message : null) ?? "";
   const recordText = returned === null ? null : returned === 0 ? "Recorded: TravelDesk returns nothing, so the client gets no refund." : `Recorded: TravelDesk returns ${returned}%${gets ? `, so the client gets ${gets}` : ""}.`;
 
   return (
@@ -703,6 +712,8 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
               TravelDesk shows it cancelled.{" "}
               {!max
                 ? "No refund is made until a manager handles it."
+                : request.refundRefused
+                  ? `${recordText ?? "Nobody recorded what TravelDesk returns."} The refund was not made here and does not start by itself. ${mayAct ? "Is the recorded share wrong or missing? Record the right one before anybody refunds at the payment provider." : "Tell a manager or our operations team if that share is wrong or missing."}`
                 : recordText
                   ? `${recordText} ${returned === 0 ? "The request closes by itself." : "The refund starts by itself."}`
                   : `No refund starts until someone records what TravelDesk returns.${mayAct ? "" : " Tell a manager or our operations team."}`}
@@ -782,7 +793,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                   )}
                 </div>
               )}
-              {checked && !checked.ok && <Problem result={checked} />}
+              {checkedLast && checked && !checked.ok && <Problem result={checked} />}
             </>
           )}
         </>

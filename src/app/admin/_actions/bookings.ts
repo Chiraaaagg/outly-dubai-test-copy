@@ -223,8 +223,11 @@ export async function refuseManualCancelAction(_prev: ManualCancelResult | null,
 
 const RETURN_REFUSED_TEXT: Record<Exclude<Extract<RecordReturnedResult, { ok: false }>["reason"], "not_found" | "too_high">, string> = {
   started: "The refund has already started. Nothing changed.",
+  failed_refund: "The refund was started and failed, so the recorded share is final. Nothing changed. Check the payment provider.",
   ended: "This request is not open any more. Nothing changed.",
   lock_unreadable: "The most this client can get cannot be read. Nothing was recorded. Send this to a manager.",
+  money_back: "Money already went back to the client, so this cannot end with no refund. Nothing changed. Check the payment provider.",
+  provider_unread: "0 can be recorded now only when the payment provider shows that no money went back. That could not be read. Nothing changed. Try again later.",
 };
 
 /** "TravelDesk returns N%": what the client gets back. The refund itself waits until TravelDesk shows the booking cancelled. */
@@ -233,7 +236,7 @@ export async function recordReturnedAction(_prev: ManualCancelResult | null, fd:
     const { actor } = await authService.requireCookies("orders.cancel");
     const input = manualInput(fd);
     // As text first: an empty field must never count as 0, which means no refund.
-    const { percent, evidence } = parseWith(z.object({ percent: z.string().trim().regex(/^\d{1,3}$/, "Enter a whole number from 0 to 100").transform(Number), evidence: evidenceField }).strict(), {
+    const { percent, evidence } = parseWith(z.object({ percent: z.string().trim().regex(/^\d{1,3}$/, "Enter a whole number from 0 to 100").transform(Number).refine((n) => n <= 100, "Enter a whole number from 0 to 100"), evidence: evidenceField }).strict(), {
       percent: form.str(fd, "percent") ?? "",
       evidence: form.str(fd, "evidence") ?? "",
     });

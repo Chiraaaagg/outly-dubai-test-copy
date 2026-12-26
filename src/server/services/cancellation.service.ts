@@ -397,7 +397,8 @@ async function sagaPaymentForItem(db: Db, orderItemId: string): Promise<{ paymen
  * not evidence here. A manual request (doc 32) is owed the percent recorded
  * for it, not the whole allocation; one from before that record was kept, its
  * locked percent. One whose lock cannot be read is owed the whole allocation:
- * nobody can tell the percent, and more than that is never due.
+ * nobody can tell the percent, and more than that is never due. One recorded as
+ * 0 is never settled as refunded: it ends with nothing refunded (`recordReturned`).
  * Used by the privileged `close_refund_failed` resolution, which moves no
  * money. Pure read; pass the caller's transaction.
  */
@@ -423,7 +424,7 @@ export async function revokeCheckoutAccessIfOrderEnded(db: Db, orderId: string, 
 
 export async function refundSettledElsewhere(db: Db, requestId: string): Promise<boolean> {
   const req = await db.cancellationRequest.findUnique({ where: { id: requestId }, select: { id: true, orderId: true, orderItemId: true, eligibility: true } });
-  if (!req) return false;
+  if (!req || readReturned(req.eligibility) === 0) return false;
   const saga = await sagaPaymentForItem(db, req.orderItemId);
   if (!saga?.paymentId) return false;
   const payment = await db.payment.findUnique({ where: { id: saga.paymentId }, select: { currency: true } });
@@ -525,10 +526,15 @@ export type ManualRefusalResult =
   | { ok: false; reason: "not_found" | "not_open" }
   | { ok: false; reason: "unclear"; check: Exclude<ManualCheckOutcome, "cancelled" | "still_booked" | "not_open"> };
 
-/** What `recordReturned` did. `started`: the refund is open, so the percent is final. `ended`: the request is closed. `too_high`: more than `max`. */
+/**
+ * What `recordReturned` did. `started`: the refund is open or made, so the percent is final. `failed_refund`: it was opened and
+ * failed, so the percent is final too. `ended`: the request is closed. `too_high`: more than `max`. The last two are about a 0
+ * after a refused refund: `money_back`: money already went back, so "nothing refunded" is not true. `provider_unread`: nobody
+ * can tell now whether some did.
+ */
 export type RecordReturnedResult =
   | { ok: true; returnedPercent: number; refundMinor: string | null; currency: Currency }
-  | { ok: false; reason: "not_found" | "started" | "ended" | "lock_unreadable" }
+  | { ok: false; reason: "not_found" | "started" | "failed_refund" | "ended" | "lock_unreadable" | "money_back" | "provider_unread" }
   | { ok: false; reason: "too_high"; max: number };
 
 /** Staff evidence is kept only as this keyed hash, never as text. */
@@ -620,6 +626,9 @@ function staffRequester(row: { requestedVia: string; eligibility: unknown }): st
   const id = row.eligibility && typeof row.eligibility === "object" ? (row.eligibility as { requestedBy?: unknown }).requestedBy : null;
   return typeof id === "string" && STAFF_ID.test(id) ? id : null;
 }
+
+/** A request that pays less than a full cancel sent before it (`flagShortRefund`). */
+type ShortRefundRow = { id: string; orderId: string; orderItemId: string; supplierBookingId: string; eligibility: unknown };
 
 type DeskFileAction = "desk.cancel_requested" | "desk.cancel_exception_requested" | "desk.refund_opened" | "desk.supplier_cancelled" | "desk.supplier_refused_cancel" | "desk.cancel_handed_to_staff" | "desk.cancelled_after_end" | "desk.supplier_return_recorded" | "desk.cancel_closed_no_refund";
 
@@ -862,7 +871,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
 
   /** The manual request (doc 32) staff name by its order; null for any other row. */
   async function manualRequest(input: { orderId: string; requestId: string }) {
-    const row = await prisma.cancellationRequest.findFirst({ where: { id: input.requestId, orderId: input.orderId, kind: "supported" }, select: { id: true, orderId: true, orderItemId: true, supplierBookingId: true, eligibility: true } });
+    const row = await prisma.cancellationRequest.findFirst({ where: { id: input.requestId, orderId: input.orderId, kind: "supported" }, select: { id: true, orderId: true, orderItemId: true, supplierBookingId: true, status: true, eligibility: true } });
     if (!row?.supplierBookingId || !readManualLock(row.eligibility)) return null;
     return { ...row, supplierBookingId: row.supplierBookingId };
   }
@@ -906,6 +915,12 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * (`openItemRefund`, which locks the same row first, so the two never pass
    * each other), and until then the percent can be changed. It says nothing
    * about whether TravelDesk cancelled: that is `checkManual`.
+   *
+   * Also when the refund was refused before one was opened (`refund_failed` with
+   * no refund): staff then refund at the payment provider, and the record says how
+   * much. The status stays and nothing is sent. A 0 there ends the request as
+   * `openItemRefund` does. That says nothing was refunded, so it is taken only
+   * when the provider, read just now, shows that no money went back.
    */
   async function recordReturned(actor: Actor, input: { orderId: string; requestId: string; percent: number; evidence: string }): Promise<RecordReturnedResult> {
     const staffId = namedStaff(actor, true);
@@ -915,16 +930,31 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const facts = row ? (await loadCancellationFacts(row.orderId)).get(row.orderItemId) : undefined;
     if (!row || !facts) return { ok: false, reason: "not_found" };
     const now = deps.now();
-    return prisma.$transaction(async (tx): Promise<RecordReturnedResult> => {
-      const [locked] = await tx.$queryRaw<{ status: string; reason_code: string | null; eligibility: Prisma.JsonObject }[]>`SELECT "status", "reason_code", "eligibility" FROM "cancellation_requests" WHERE "id" = ${row.id}::uuid FOR UPDATE`;
-      if (locked?.status !== "requested") return { ok: false, reason: locked && ["refund_pending", "refund_failed", "refunded"].includes(locked.status) ? "started" : "ended" };
+    // Over the network, so before the transaction.
+    const providerRead = percent === 0 && row.status === "refund_failed" && (await manualRefundWait(row.orderItemId)) === null;
+    let ended = false;
+    const result = await prisma.$transaction(async (tx): Promise<RecordReturnedResult> => {
+      const [locked] = await tx.$queryRaw<{ status: string; reason_code: string | null; refund_id: string | null; eligibility: Prisma.JsonObject }[]>`SELECT "status", "reason_code", "refund_id", "eligibility" FROM "cancellation_requests" WHERE "id" = ${row.id}::uuid FOR UPDATE`;
+      const failed = locked?.status === "refund_failed";
+      if (failed && locked.refund_id) return { ok: false, reason: "failed_refund" };
+      if (!locked || !(failed || locked.status === "requested")) return { ok: false, reason: locked && ["refund_pending", "refunded"].includes(locked.status) ? "started" : "ended" };
       const max = readManualLock(locked.eligibility)?.percent;
       if (!max) return { ok: false, reason: "lock_unreadable" };
       if (percent > max) return { ok: false, reason: "too_high", max };
+      const ends = failed && percent === 0;
+      if (ends) {
+        const saga = await sagaPaymentForItem(tx, row.orderItemId);
+        if (!providerRead || !saga?.paymentId) return { ok: false, reason: "provider_unread" };
+        await lockPayment(tx, saga.paymentId);
+        if (await otherRefundOpen(tx, saga.paymentId)) return { ok: false, reason: "provider_unread" };
+        // Also a refund Outly made for this item that no other request names.
+        const own = await tx.refund.count({ where: { orderItemId: row.orderItemId, status: "succeeded", cancellationRequest: null } });
+        if (own > 0 || (await refundedOutsideOutlyMinor(tx, saga.paymentId)) > 0n) return { ok: false, reason: "money_back" };
+      }
       const eligibility = { ...locked.eligibility, ...returnedSnapshot(percent, staffId, now) };
       const recorded: RecordReturnedResult = { ok: true, returnedPercent: percent, refundMinor: requestRefundMinor(eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency };
       const previous = readReturned(locked.eligibility);
-      if (previous === percent) return recorded;
+      if (previous === percent && !ends) return recorded;
       // A flag that only asked for this record is over.
       const asked = locked.reason_code === RETURN_NOT_RECORDED_REASON;
       await tx.cancellationRequest.update({ where: { id: row.id }, data: { eligibility, updatedAt: now, ...(asked ? { attentionRequiredAt: null, reasonCode: null } : {}) } });
@@ -941,8 +971,23 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         tx,
       );
       if (isDeskItem(facts)) await auditDeskFile(tx, actor, "desk.supplier_return_recorded", row.orderId, { orderItemId: row.orderItemId, requestId: row.id, returnedPercent: String(percent) });
+      if (ends) {
+        await endWithNothing(tx, row, await sentInFullBefore(tx, row, eligibility), now);
+        ended = true;
+      }
       return recorded;
     }, TX_OPTIONS);
+    if (ended) emitEvent("cancellation.closed_no_refund", { requestId: row.id });
+    return result;
+  }
+
+  /** Ends a manual request whose record is 0: the booking is cancelled and nothing is refunded. Call with its row locked. `sentInFull`: `sentInFullBefore`. */
+  async function endWithNothing(tx: Tx, row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string | null }, sentInFull: ShortRefundRow | null, now: Date): Promise<void> {
+    await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refused", reasonCode: CANCELLED_NO_REFUND_REASON, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
+    await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_closed_no_refund", { type: "cancellation_request", id: row.id }, { fields: ["attentionRequiredAt", "closedAt", "reasonCode", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, codes: { reasonCode: CANCELLED_NO_REFUND_REASON } }, tx);
+    await auditDeskItem(tx, "desk.cancel_closed_no_refund", row);
+    await revokeCheckoutAccessIfOrderEnded(tx, row.orderId, now);
+    if (sentInFull) await flagShortRefund(tx, sentInFull, now, { onRequest: false });
   }
 
   /**
@@ -962,6 +1007,8 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    */
   async function refundCloseProof(requestId: string): Promise<"provider" | "evidence" | null> {
     const row = await prisma.cancellationRequest.findUnique({ where: { id: requestId }, select: { orderItemId: true, reasonCode: true, eligibility: true } });
+    // Nothing is due, so nothing can close it as refunded, whatever the evidence.
+    if (row && readReturned(row.eligibility) === 0) return null;
     if (row?.reasonCode === REFUND_MISMATCH_REASON && readManualLock(row.eligibility)) {
       const saga = await sagaPaymentForItem(prisma, row.orderItemId);
       // A process that never set its gateways up has none for any payment; that says nothing about this one.
@@ -1177,13 +1224,9 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       }
       // Recorded after this row was read: the provider was not asked yet, so the next run opens it.
       if (returned && !toRefund) return null;
-      const sentInFull = lock?.percent && lock.percent < 100 && row.supplierBookingId && (await fullCancelSentBefore(tx, row.supplierBookingId)) ? { ...row, supplierBookingId: row.supplierBookingId, eligibility: locked.eligibility } : null;
+      const sentInFull = await sentInFullBefore(tx, row, locked.eligibility);
       if (returned === 0) {
-        await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refused", reasonCode: CANCELLED_NO_REFUND_REASON, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
-        await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_closed_no_refund", { type: "cancellation_request", id: row.id }, { fields: ["attentionRequiredAt", "closedAt", "reasonCode", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, codes: { reasonCode: CANCELLED_NO_REFUND_REASON } }, tx);
-        await auditDeskItem(tx, "desk.cancel_closed_no_refund", row);
-        await revokeCheckoutAccessIfOrderEnded(tx, row.orderId, now);
-        if (sentInFull) await flagShortRefund(tx, sentInFull, now, { onRequest: false });
+        await endWithNothing(tx, row, sentInFull, now);
         return { nothing: true };
       }
       if (lock?.percent && saga?.paymentId) {
@@ -1282,7 +1325,10 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const waiting = { id: row.id, closedAt: null, status: { in: WAITING_ON_OPERATOR } } satisfies Prisma.CancellationRequestWhereInput;
     if (reason === REFUND_MISMATCH_REASON && row.reasonCode === reason && now.getTime() - row.updatedAt.getTime() >= REFUND_MISMATCH_ENDS_AFTER_MS) {
       const ended = await prisma.$transaction(async (tx) => {
-        const done = await tx.cancellationRequest.updateMany({ where: waiting, data: { status: "refund_failed", attentionRequiredAt: row.attentionRequiredAt ?? now, updatedAt: now } });
+        // Only the row as it was read: a new record of what TravelDesk returns starts the day again, and a 0 must end it as nothing refunded.
+        // The column keeps microseconds and a Date does not, so its millisecond is matched.
+        const asRead = { ...waiting, reasonCode: row.reasonCode, updatedAt: { gte: row.updatedAt, lt: new Date(row.updatedAt.getTime() + 1) } };
+        const done = await tx.cancellationRequest.updateMany({ where: asRead, data: { status: "refund_failed", attentionRequiredAt: row.attentionRequiredAt ?? now, updatedAt: now } });
         // Staff can now close it at its lower percent, so they learn of a full cancel sent before it, as in `openItemRefund`.
         // Only the booking says so: the request keeps the mismatch code, which is what lets it be closed (`refundCloseProof`).
         const percent = readManualLock(row.eligibility)?.percent;
@@ -1501,7 +1547,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * request says so, and the flag is on the booking: the request closes with
    * its refund, and then nobody could clear it there.
    */
-  async function flagShortRefund(tx: Tx, row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string; eligibility: unknown }, now: Date, { onRequest = true } = {}): Promise<void> {
+  async function flagShortRefund(tx: Tx, row: ShortRefundRow, now: Date, { onRequest = true } = {}): Promise<void> {
     if (onRequest) await tx.cancellationRequest.updateMany({ where: { id: row.id, closedAt: null }, data: { reasonCode: SHORT_REFUND_REASON } });
     await supplierBookingService.flagShortRefund(tx, row.supplierBookingId, now);
     await auditFieldChanges(
@@ -1511,6 +1557,13 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       { fields: onRequest ? ["reasonCode"] : ["attentionRequiredAt"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, counts: { refundPercent: readReturned(row.eligibility) ?? 0, fullPercent: 100 } },
       tx,
     );
+  }
+
+  /** The request as `flagShortRefund` takes it, when it can pay less than 100% and a full cancel was sent before it; null otherwise. */
+  async function sentInFullBefore(tx: Tx, row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string | null }, eligibility: unknown): Promise<ShortRefundRow | null> {
+    const percent = readManualLock(eligibility)?.percent;
+    if (!percent || percent >= 100 || !row.supplierBookingId || !(await fullCancelSentBefore(tx, row.supplierBookingId))) return null;
+    return { id: row.id, orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId, eligibility };
   }
 
   /** Whether our team ended an earlier request of this booking whose full cancel had been sent to TravelDesk. */

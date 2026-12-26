@@ -28,6 +28,7 @@ import {
 import { CANCELLED_NO_REFUND_REASON } from "@/server/services/manual-cancellation";
 import { changeRequestService } from "@/server/staffdesk/change-request.service";
 import { KeepFresh } from "./keep-fresh";
+import { recordedText } from "./answers";
 import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseManualRequestForm, CloseRefundFailedForm, DeliberateReadForm, ManualCancelPanel, RefetchForm, StaffCancelForm } from "./booking-actions";
 
 /**
@@ -259,7 +260,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     booking={bookingText}
                     offer={item.staffCancellation}
                     // Cancelled at TravelDesk while the request still waits for its refund: never "being cancelled" again.
-                    request={open ? { id: open.id, status: manual?.requestId === open.id && manual.supplierCancelled ? "refund_pending" : open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
+                    request={open ? { id: open.id, status: manual?.requestId === open.id && manual.supplierCancelled && !manual.refundRefused ? "refund_pending" : open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
                   />
                 )}
                 <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={cancellations.at(-1)?.id ?? null} mayAct={mayCancel} evidenceMax={EVIDENCE_MAX} />
@@ -338,12 +339,13 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                           <p>
                             <State source="cancellation_request" state={c.reasonCode === CANCELLED_NO_REFUND_REASON ? CANCELLED_NO_REFUND_REASON : c.status} attention={c.attentionRequiredAt} /> · {c.kind} via {c.requestedVia} · {fmtDateTime(c.createdAt)}
                             {c.reason ? <span className={c.reason === c.reasonCode ? "font-mono text-2xs" : undefined}> · {c.reason}</span> : null}
+                            {recordedText(c.share, c.status) ? ` · ${recordedText(c.share, c.status)}` : null}
                           </p>
                           {canResolve && c.kind === "exception" && c.status === "exception_open" && (
                             <CloseExceptionForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} />
                           )}
                           {canResolve && c.kind === "supported" && c.status === "refund_failed" && !c.closedAt && (
-                            <CloseRefundFailedForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} />
+                            <CloseRefundFailedForm targetId={c.id} reference={order.reference} evidenceMax={EVIDENCE_MAX} share={c.share} />
                           )}
                           {canResolve && c.kind === "supported" && (
                             <CloseManualRequestForm

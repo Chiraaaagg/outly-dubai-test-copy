@@ -749,10 +749,13 @@ function abilities(actor: DeskActor, l: LoadedFile, r: Read, holderId: string, n
   };
 }
 
-/** What a cancellation our team makes by hand pays back, or the most it can be. */
-function promisedRefund(l: LoadedFile, stage: DeskStage): DeskFileView["promisedRefund"] {
+/** Whether our team makes the waiting cancellation by hand, and what it then pays back, or the most it can be. */
+function handCancel(l: LoadedFile, stage: DeskStage): Pick<DeskFileView, "promisedRefund" | "cancelByHand"> {
   const cancel = stage.phase === "cancel_waiting" && l.facts.order ? cancelWaiting(l.facts.order) : null;
-  return cancel && cancel.percent !== null && l.order ? { percent: cancel.percent, refundMinor: cancel.refundMinor, currency: l.order.currency as Currency, upTo: cancel.upTo } : null;
+  return {
+    promisedRefund: cancel && cancel.percent !== null && l.order ? { percent: cancel.percent, refundMinor: cancel.refundMinor, currency: l.order.currency as Currency, upTo: cancel.upTo } : null,
+    cancelByHand: cancel?.manual === true,
+  };
 }
 
 function eventsOf(l: LoadedFile, stage: DeskStage): DeskFileView["steps"] {
@@ -963,7 +966,7 @@ export const deskStatusService: DeskStatusService = {
         codeSentAt: iso(codeSentAt),
       },
       payment,
-      promisedRefund: promisedRefund(l, stage),
+      ...handCancel(l, stage),
       linkFirst: lastWasLink(l.facts),
       linkChange: link && stage.phase === "link_changed" ? { fromMinor: Number(link.totalMinor), toMinor: changedTotal(link) } : null,
       linkMessage:

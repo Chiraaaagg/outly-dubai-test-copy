@@ -739,11 +739,17 @@ function words(
       return { headline: "You have been refunded in full.", nextStep: `Your bank may take several working days to show it on your statement.${handOver}` };
     case "payment_failed":
       return { headline: "Your payment did not go through. Nothing was taken.", nextStep: "You can try again with another card, or message us on WhatsApp and our team will help." };
-    case "cancellation_processing":
+    case "cancellation_processing": {
+      const open = s.items.flatMap((i) => (i.request?.kind === "supported" && ["requested", "cancelling", "cancel_unverified"].includes(i.request.status) ? [i.request] : []));
+      // Recorded as nothing on every one: no word of money coming back.
+      if (open.length && open.every((r) => r.byHand && r.partial?.percent === 0)) {
+        return { headline: "We are cancelling your booking with the operator.", nextStep: "The operator returns nothing to us, so there is no refund. This page updates by itself." };
+      }
       if (s.items.some((i) => i.request?.byHand && i.request.status === "requested")) {
         return { headline: "We are cancelling your booking with the operator.", nextStep: "You get back what the operator returns to us, once they confirm the cancellation. This page updates by itself." };
       }
       return { headline: "We are cancelling your booking with the operator.", nextStep: "Once the operator confirms the cancellation, your refund starts automatically. This page updates by itself." };
+    }
     case "cancelled":
       // A closed Desk order with money still taken: do not say it is all settled.
       if (closedDeskOrder(s) && s.payment && s.payment.capturedMinor > s.payment.refundedMinor) {

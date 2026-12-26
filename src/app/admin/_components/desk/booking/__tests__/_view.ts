@@ -121,6 +121,7 @@ export function viewOf(phase: DeskPhase, over: Partial<Omit<DeskFileView, "can" 
     delivery: { choice: null, emailChecked: false, codeSentAt: null },
     payment: null,
     promisedRefund: null,
+    cancelByHand: false,
     linkFirst: false,
     linkChange: null,
     linkMessage: null,

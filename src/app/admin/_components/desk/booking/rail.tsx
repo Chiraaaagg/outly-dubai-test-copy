@@ -60,6 +60,9 @@ const SAY: Partial<Record<DeskPhase, string>> = {
   attention: "We're checking your booking with the operator. You don't need to pay again.",
 };
 
+/** Staff recorded that TravelDesk returns nothing for the waiting cancellation. */
+const recordedNothing = (view: DeskFileView) => view.cancelByHand && view.promisedRefund?.percent === 0;
+
 /** The right side: total, terms and one main button. What it holds follows the stored state. */
 export function Rail(props: RailProps) {
   const { panel, view, phase, runner, main, mainBusy, quiet, offline, onStep, onHandOver, onWithdraw } = props;
@@ -194,7 +197,9 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
         <>
           <Alert tone={status.label.tone === "warning" ? "warning" : "info"} title={status.label.text} action={<BookingPageLink href={view.bookingHref} />}>
             <p>{sentence(status.label.next)}</p>
-            {view.promisedRefund ? (
+            {view.promisedRefund && recordedNothing(view) ? (
+              <p className="mt-1.5">TravelDesk returns nothing, so the client gets no refund.</p>
+            ) : view.promisedRefund ? (
               <p className="mt-1.5">
                 {view.promisedRefund.upTo ? "The client gets what TravelDesk returns, at most" : "TravelDesk returns"} <b className="tnum">{view.promisedRefund.percent}%</b>
                 {view.promisedRefund.refundMinor !== null ? (
@@ -209,7 +214,12 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
             ) : null}
             <p className="mt-1.5">
               You can tell the client: &quot;We&apos;re cancelling your booking with the operator.{" "}
-              {view.promisedRefund ? "You get back what they return to us, once they confirm it." : "Your refund starts once they confirm it."}&quot;
+              {recordedNothing(view)
+                ? "They return nothing to us, so there is no refund."
+                : view.cancelByHand
+                  ? "You get back what they return to us, once they confirm it."
+                  : "Your refund starts once they confirm it."}
+              &quot;
             </p>
           </Alert>
           {change}
