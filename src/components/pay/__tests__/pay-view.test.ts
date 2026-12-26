@@ -142,7 +142,7 @@ it("a cancellation in progress is neither booked nor cancelled, and promises no 
   const html = render(view("cancelling", { summary: SUMMARY }));
   const t = text(html);
   expect(t).toContain("Your cancellation is in progress");
-  expect(t).toContain("The operator has to confirm it first. Your refund starts after that.");
+  expect(t).toContain("The operator has to confirm it first. If a refund is due, it starts after that.");
   expect(t).not.toMatch(/You're booked|is cancelled|ticket|full|[\u2013\u2014]/i);
   expect(html).not.toContain("<button");
   expect(isPayLinkView(view("cancelling", { summary: SUMMARY }))).toBe(true);
@@ -156,6 +156,16 @@ it("a cancellation that is being checked says so, and not to use the ticket", ()
   expect(t).not.toMatch(/You're booked|is cancelled|in progress|full|[\u2013\u2014]/i);
   expect(html).not.toContain("<button");
   expect(isPayLinkView(view("cancel_checking", { summary: SUMMARY }))).toBe(true);
+});
+
+it("cancelled with nothing returned: says there is no refund, and not to use the ticket", () => {
+  const html = render(view("cancelled_no_refund", { summary: SUMMARY }));
+  const t = text(html);
+  expect(t).toContain("Your booking is cancelled");
+  expect(t).toContain("The operator returned nothing to us, so there is no refund. If you have a ticket, please don't use it.");
+  expect(t).not.toMatch(/You're booked|started your|your refund|TravelDesk|[\u2013\u2014]/i);
+  expect(html).not.toContain("<button");
+  expect(isPayLinkView(view("cancelled_no_refund", { summary: SUMMARY }))).toBe(true);
 });
 
 it("after a refused cancellation the client reads that the booking stands, on the page and aloud", () => {

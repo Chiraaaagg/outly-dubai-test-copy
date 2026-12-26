@@ -83,8 +83,8 @@ describe("OrderSummary: refund deadline at checkout", () => {
       steps: [{ percent: 75, moreThanHours: 24, untilUtc: "2026-11-04T20:00:00.000Z" }],
     };
     const html = render({ itemCount: 2, quote: quote([{ index: 0, freeCancellationUntilUtc: UNTIL, refundSteps }, { index: 1, freeCancellationUntilUtc: null, refundSteps }]) });
-    expect(html).toContain(`<time dateTime="${UNTIL}">Free cancellation until Wed 4 Nov 2026, 00:00 Dubai time. Then 75% back until Thu 5 Nov 2026, 00:00. After that, no refund.</time>`);
-    expect(html).toContain("If you cancel, you get 75% back until Thu 5 Nov 2026, 00:00, Dubai time. After that, no refund.");
+    expect(html).toContain(`<time dateTime="${UNTIL}">Free cancellation until Wed 4 Nov 2026, 00:00 Dubai time. Then up to 75% back until Thu 5 Nov 2026, 00:00. After that, no refund.</time>`);
+    expect(html).toContain("If you cancel, you get up to 75% back until Thu 5 Nov 2026, 00:00, Dubai time. After that, no refund.");
     expect(html.match(/<time /g)).toHaveLength(1);
     expect(html).not.toContain("non-refundable");
   });

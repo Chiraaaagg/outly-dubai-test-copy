@@ -265,11 +265,12 @@ function refundTiers(l: Side): { percent: number; until: number }[] {
  */
 const refundsNoWorse = (a: Side, b: Side) => refundTiers(a).every((told) => refundTiers(b).some((now) => now.percent >= told.percent && now.until >= told.until));
 
-/** "Free until X, then 75% back until Y, then 50% back until Z", as far as the line offers each: the words of the payment page. */
+/** "Free until X, then up to 75% back until Y, then up to 50% back until Z", as far as the line offers each: the words of the payment page. */
 function refundWords(l: Side): string {
   const free = l?.freeCancellationUntil ? `Free until ${dubaiDayTime(l.freeCancellationUntil)}` : "";
   const steps = refundStepsPhrase(l?.refundSteps?.steps ?? [], dubaiDayTime);
-  return [free, steps].filter(Boolean).join(", then ") || "No refund after booking";
+  const words = [free, steps].filter(Boolean).join(", then ") || "No refund after booking";
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 /** The compared fields of one line: whether `b` still holds what `a` says, and the words for each side. */

@@ -288,7 +288,7 @@ describe.skipIf(!dbEnabled)("customer cancellation (F15, F51)", () => {
     await flagged("stuck-age", async () => {}, new Date(Date.now() + svc.CANCEL_STUCK_AFTER_MS + 60_000), "cancel_stuck");
     // Within the margin of the free-cancellation deadline (fixture: 2030-01-14T06:00Z).
     await flagged("stuck-deadline", async () => {}, new Date(Date.parse("2030-01-14T06:00:00.000Z") - svc.CANCEL_DEADLINE_MARGIN_MS + 60_000), "cancel_near_deadline");
-    // The runs above were later ones: by then the request without a job had gone to our team, at the full refund (doc 32).
+    // The runs above were later ones: by then the request without a job had gone to our team, at up to 100% (doc 32).
     const o = await prisma.cancellationRequest.findUniqueOrThrow({ where: { id: noJob.id }, select: { status: true, reasonCode: true, eligibility: true, order: { select: { reference: true } } } });
     expect(o).toMatchObject({ status: "requested", reasonCode: "manual_supplier_cancel", eligibility: { mode: "manual", lockedPercent: 100 } });
     // The customer still sees processing.

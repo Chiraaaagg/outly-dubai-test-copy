@@ -100,20 +100,20 @@ describe("CancellationPanel: a partial refund step (doc 32)", () => {
   it("says the percent, the amount, the deadline and that our team and the operator come first", () => {
     const html = htmlOf(PARTIAL);
     expect(plain(html)).toContain(
-      "You can cancel this booking and get 75% back, AED 171.75, if you ask before Sun 13 Jan 2030, 10:00 Dubai time (06:00 UTC). Our team cancels it with the operator, and your refund starts once they confirm it.",
+      "You can ask to cancel this booking. The operator's terms give up to 75% back, AED 171.75, if you ask before Sun 13 Jan 2030, 10:00 Dubai time (06:00 UTC). Our team asks the operator to cancel. You get back the share the operator returns to us, which can be less, or nothing.",
     );
     expect(html).toContain('<time dateTime="2030-01-13T06:00:00.000Z"');
-    expect(plain(html)).toContain("Ask to cancel for 75% back");
+    expect(plain(html)).toContain("Ask to cancel, up to 75% back");
     expect(html).not.toMatch(/[–—]/);
   });
 
   it("asks once more with the name, percent, amount, the wait and that it cannot be undone", async () => {
-    await press(PARTIAL, "Ask to cancel for 75% back");
+    await press(PARTIAL, "Ask to cancel, up to 75% back");
     const html = htmlOf(PARTIAL);
     expect(html).toContain('role="group" aria-labelledby="panel-confirm" aria-describedby="panel-note"');
     expect(html).toMatch(/<p id="panel-confirm" tabindex="-1"/);
-    expect(plain(html)).toContain("Ask to cancel Dhow cruise dinner for 75% back, AED 171.75?");
-    expect(plain(html)).toContain("Your refund waits until the operator confirms the cancellation. You cannot undo this request.");
+    expect(plain(html)).toContain("Ask to cancel Dhow cruise dinner? You get back what the operator returns to us: at most 75%, AED 171.75.");
+    expect(plain(html)).toContain("Your refund waits until the operator confirms the cancellation and what it returns. If it returns nothing, there is no refund. You cannot undo this request.");
     expect(api.requestCancellation).not.toHaveBeenCalled();
     await press(PARTIAL, "Keep my booking");
     expect(plain(htmlOf(PARTIAL))).not.toContain("Yes, ask to cancel");
@@ -121,7 +121,7 @@ describe("CancellationPanel: a partial refund step (doc 32)", () => {
 
   it("sends the percent it showed: the step's for a partial, 100 for a full refund, none for a request to our team", async () => {
     api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "requested" });
-    await press(PARTIAL, "Ask to cancel for 75% back");
+    await press(PARTIAL, "Ask to cancel, up to 75% back");
     await press(PARTIAL, "Yes, ask to cancel");
     expect(api.requestCancellation).toHaveBeenLastCalledWith("OUT-123455", "item-1", "cancel", 75);
     // Each one is a panel of its own.
@@ -141,7 +141,7 @@ describe("CancellationPanel: a partial refund step (doc 32)", () => {
     draw(PARTIAL);
     const focus = vi.fn();
     hooks.refs[0]!.current = { focus };
-    await press(PARTIAL, "Ask to cancel for 75% back");
+    await press(PARTIAL, "Ask to cancel, up to 75% back");
     await press(PARTIAL, "Yes, ask to cancel");
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(focus).toHaveBeenCalledTimes(1);
@@ -149,12 +149,12 @@ describe("CancellationPanel: a partial refund step (doc 32)", () => {
     const html = htmlOf(HALF);
     expect(html).toMatch(new RegExp(`<div role="alert"[^>]*>${changed.replace(/\./g, "\\.")}</div>`));
     expect(html).toMatch(/^<div tabindex="-1"/);
-    expect(plain(html)).toContain("get 50% back, AED 114.50");
+    expect(plain(html)).toContain("up to 50% back, AED 114.50");
     // Nothing left to ask for: "ask again" would be wrong, the reason stands alone.
     expect(plain(htmlOf({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: false }))).not.toContain(changed);
 
     api.requestCancellation.mockResolvedValueOnce({ kind: "accepted", status: "requested" });
-    await press(HALF, "Ask to cancel for 50% back");
+    await press(HALF, "Ask to cancel, up to 50% back");
     await press(HALF, "Yes, ask to cancel");
     expect(api.requestCancellation).toHaveBeenLastCalledWith("OUT-123455", "item-1", "cancel", 50);
     expect(htmlOf(HALF)).not.toContain(changed);
@@ -164,7 +164,7 @@ describe("CancellationPanel: a partial refund step (doc 32)", () => {
 describe("CancellationPanel: between the press and the refreshed status", () => {
   const send = async () => {
     api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "requested" });
-    await press(PARTIAL, "Ask to cancel for 75% back");
+    await press(PARTIAL, "Ask to cancel, up to 75% back");
     await press(PARTIAL, "Yes, ask to cancel");
   };
 
@@ -176,8 +176,8 @@ describe("CancellationPanel: between the press and the refreshed status", () => 
       expect(html).toContain("We have your request. This page is updating.");
       expect(html).not.toContain("75% back");
     }
-    const after = plain(htmlOf(requested({ partial: { percent: 75, refundMinor: "17175", currency: "AED" } })));
-    expect(after).toContain("You asked in time for 75% back, AED 171.75.");
+    const after = plain(htmlOf(requested({ partial: { percent: 75, refundMinor: "17175", currency: "AED", upTo: true } })));
+    expect(after).toContain("at most 75%, AED 171.75.");
     expect(after).not.toContain("This page is updating");
   });
 
@@ -263,14 +263,20 @@ describe("CancellationPanel: the other states", () => {
   });
 
   it("shows a partial request's progress, with the amount as a price", () => {
-    const html = renderToStaticMarkup(createElement(CancellationPanel, props(requested({ partial: { percent: 75, refundMinor: "17175", currency: "AED" } }))));
-    expect(plain(html)).toContain("We have your request. You asked in time for 75% back, AED 171.75. Our team is cancelling this booking with the operator.");
+    const html = renderToStaticMarkup(createElement(CancellationPanel, props(requested({ partial: { percent: 75, refundMinor: "17175", currency: "AED", upTo: true } }))));
+    expect(plain(html)).toContain("We have your request. Our team is handling the cancellation with the operator. You get back what the operator returns to us, at most 75%, AED 171.75.");
     expect(html).toContain('class="aed-amount"');
   });
 
   it("a refused partial request: the booking stands and our team can be asked", () => {
-    const html = plain(htmlOf(requested({ status: "refused", partial: { percent: 75, refundMinor: "17175", currency: "AED" } })));
+    const html = plain(htmlOf(requested({ status: "refused", partial: { percent: 75, refundMinor: "17175", currency: "AED", upTo: true } })));
     expect(html).toContain("The operator did not accept the cancellation, so your booking stands.");
     expect(html).toContain("Ask our team");
+  });
+
+  it("cancelled with nothing returned: says there is no refund, and never that the booking stands", () => {
+    const html = plain(htmlOf(requested({ status: "refused", noRefund: true, partial: { percent: 0, refundMinor: "0", currency: "AED", upTo: false } })));
+    expect(html).toContain("The operator has cancelled this booking and returned nothing to us, so there is no refund.");
+    expect(html).not.toMatch(/Ask our team|stands/);
   });
 });

@@ -285,8 +285,8 @@ export interface DeskFileView {
   approval: DeskApprovalView | null;
   delivery: DeskDelivery;
   payment: DeskPayment | null;
-  /** What a cancellation our team makes by hand pays back once TravelDesk confirms it. Null otherwise. */
-  promisedRefund: { percent: number; refundMinor: number | null; currency: Currency } | null;
+  /** What a cancellation our team makes by hand pays back once TravelDesk confirms it: what TravelDesk returns, or the most it can be (`upTo`). Null otherwise. */
+  promisedRefund: { percent: number; refundMinor: number | null; currency: Currency; upTo: boolean } | null;
   /** True when the last payment of the file was a link: the screen then offers a new link first. */
   linkFirst: boolean;
   linkChange: { fromMinor: number; toMinor: number | null } | null;

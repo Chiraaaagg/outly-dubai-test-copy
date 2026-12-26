@@ -11,7 +11,8 @@ export function termsOf(check: Pick<DeskCheck, "freeCancellationUntil" | "nonRef
   const steps = check.refundSteps?.steps ?? [];
   if (!check.nonRefundableAfterConfirm && steps.length) {
     // The same words as the payment page: a percent without "back" could read as a charge.
-    return { text: `${free ? `Free until ${fmtDayTime(free)}. Then ` : ""}${refundStepsPhrase(steps, fmtDayTime)}. No refund after.`, strict: false };
+    const back = `${refundStepsPhrase(steps, fmtDayTime)}. No refund after.`;
+    return { text: free ? `Free until ${fmtDayTime(free)}. Then ${back}` : back.charAt(0).toUpperCase() + back.slice(1), strict: false };
   }
   if (check.nonRefundableAfterConfirm || !free) return { text: "Cannot be cancelled after issue", strict: true };
   return { text: `Free cancellation until ${fmtDayTime(free)}`, strict: false };

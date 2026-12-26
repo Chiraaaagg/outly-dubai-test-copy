@@ -286,31 +286,40 @@ export function ineligibleReasonText(reason: CancellationIneligibleReason): stri
 
 export type PartialRefund = NonNullable<Extract<CancellationView, { kind: "requested" }>["partial"]>;
 
-/** "75% back, AED 171.75"; the percent alone while the amount is not known. */
-function partialBack(partial: PartialRefund): string {
+/** "75%, AED 171.75"; the percent alone while the amount is not known. */
+function partialShare(partial: PartialRefund): string {
   const amount = partial.refundMinor === null ? "" : formatMinor(partial.refundMinor, partial.currency);
-  return `${partial.percent}% back${amount ? `, ${amount}` : ""}`;
+  return `${partial.percent}%${amount ? `, ${amount}` : ""}`;
 }
 
-/** Doc 32: our team has the operator cancel by hand, so nothing is called cancelled before that is proven. Null: the usual sentence fits. */
+/**
+ * Doc 32: our team has the operator cancel by hand, so nothing is called cancelled before that is proven. The client gets
+ * what the operator returns; while that is not known (`upTo`), only the most it can be is said, never as a refund made.
+ * Null: the usual sentence fits.
+ */
 function partialProgressText(status: CancellationRequestStatus, partial: PartialRefund): string | null {
   switch (status) {
     case "requested":
     case "cancelling":
     case "cancel_unverified":
     case "exception_open":
-      return `We have your request. You asked in time for ${partialBack(partial)}. Our team is cancelling this booking with the operator.`;
+      if (partial.upTo) return `We have your request. Our team is handling the cancellation with the operator. You get back what the operator returns to us, at most ${partialShare(partial)}.`;
+      if (partial.percent === 0) return "We have your request. Our team is handling the cancellation with the operator. The operator returns nothing to us, so there is no refund.";
+      return `We have your request. Our team is handling the cancellation with the operator. The operator returns ${partialShare(partial)}, and you get that back once the cancellation is confirmed.`;
     case "refund_pending":
-      return `The operator has cancelled this booking and your refund has been started: ${partialBack(partial)}.`;
+      return partial.upTo ? null : `The operator has cancelled this booking and your refund has been started: ${partialShare(partial)}.`;
     case "refunded":
-      return `The operator has cancelled this booking and your refund has been sent: ${partialBack(partial)}.`;
+      return partial.upTo ? null : `The operator has cancelled this booking and your refund has been sent: ${partialShare(partial)}.`;
     default:
       return null;
   }
 }
 
+const NO_REFUND_TEXT = "The operator has cancelled this booking and returned nothing to us, so there is no refund.";
+
 /** Plain progress sentence for an existing request. Promises nothing beyond what the status says. */
-export function cancellationProgressText(status: CancellationRequestStatus, requestKind: "supported" | "exception", partial: PartialRefund | null = null): string {
+export function cancellationProgressText(status: CancellationRequestStatus, requestKind: "supported" | "exception", partial: PartialRefund | null = null, noRefund = false): string {
+  if (noRefund) return NO_REFUND_TEXT;
   const partialText = partial && requestKind === "supported" ? partialProgressText(status, partial) : null;
   if (partialText) return partialText;
   switch (status) {

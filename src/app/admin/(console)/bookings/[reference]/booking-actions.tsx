@@ -1,6 +1,6 @@
 "use client";
 
-import { startTransition, useActionState, useEffect, useRef, useState, type ComponentProps, type FormEvent } from "react";
+import { startTransition, useActionState, useEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode, type RefObject } from "react";
 import { fmtDayTime, fmtMinor } from "@/app/admin/_components/desk/format";
 import { reach } from "@/app/admin/_components/desk/home/reach";
 import { focusIfLost } from "@/components/commerce/order-status/focus-if-lost";
@@ -15,6 +15,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/shadcn/alert-dialog";
+import { partialRefundMinor } from "@/lib/refund-steps";
 import type { Currency } from "@/lib/types";
 import type { OrderOpsDetail } from "@/server/services/ops-queue.service";
 import {
@@ -22,6 +23,7 @@ import {
   cancelDeskBookingAction,
   checkManualCancelAction,
   deliberateReadAction,
+  recordReturnedAction,
   refuseManualCancelAction,
   requestRefetchAction,
   requestResolutionAction,
@@ -62,7 +64,7 @@ const REFUSED_TEXT: Record<string, string> = {
   not_refund_failed: "This request has no failed refund to close any more.",
   refund_not_shown_at_provider: "The payment provider does not show this item refunded.",
   supplier_shows_booked: "TravelDesk still shows it booked. Use TravelDesk refused instead.",
-  supplier_shows_cancelled: "TravelDesk shows it cancelled. The booking is marked cancelled and the client's refund goes ahead.",
+  supplier_shows_cancelled: "TravelDesk shows it cancelled. The booking is marked cancelled and the request stays open. No refund starts until someone records what TravelDesk returns.",
   supplier_read_failed: "TravelDesk could not be read just now. Try again in a few minutes.",
   supplier_busy: "Another TravelDesk request is running. Try again in a minute.",
   payment_open: "TravelDesk shows it cancelled, but the payment of this order is not finished. Try again later.",
@@ -100,7 +102,7 @@ function ResolutionFeedback({ result }: { result: ResolutionActionResult | null 
         Waiting for a second approver. Nothing has changed yet: another administrator must approve it with their own code within 30 minutes.
       </p>
     );
-  // Not closed, but for the best reason: what the client asked for has happened.
+  // Not closed, but for the best reason: the cancellation the client asked for has happened.
   if (r.status === "refused" && r.reason === "supplier_shows_cancelled")
     return (
       <p className="text-xs font-semibold text-[var(--color-success)]" role="status">
@@ -337,7 +339,7 @@ export function CloseManualRequestForm({ targetId, reference, evidenceMax, open 
       <p className="text-xs font-semibold text-ink-800">Close this cancellation request</p>
       <p className="text-2xs text-ink-500">
         Only when TravelDesk gives no clear answer here and their team told you how the booking stands. TravelDesk is checked once more before it closes. If it
-        shows the booking cancelled, the refund goes ahead instead. Otherwise the booking stays as it is and nothing is refunded.
+        shows the booking cancelled, the request stays open and the client gets what TravelDesk returns. Otherwise the booking stays as it is and nothing is refunded.
       </p>
       <input type="hidden" name="action" value="close_manual_request" />
       <input type="hidden" name="targetId" value={targetId} />
@@ -386,11 +388,12 @@ function phaseOf(r: OpenRequest): string {
  * every Desk item, so the answer stays after the offer is gone. A repeated
  * press is safe: the service answers with the request that is already open.
  *
- * Inside a refund step (doc 32) the refund is less than the full amount and
- * TravelDesk operations cancel it by hand. The form sends the percent it
- * shows, and the service refuses when another one is due by then. A client
- * who asked our team in an earlier step keeps that step's percent. One who
- * asked while it was free keeps the full refund, also made by hand.
+ * Inside a refund step (doc 32) TravelDesk operations cancel it by hand, and
+ * the client gets back what TravelDesk returns, at most the step's percent.
+ * The form sends the percent it shows, and the service refuses when another
+ * one is due by then. A client who asked our team in an earlier step keeps
+ * that step's percent as the most. For one who asked while it was free, the
+ * most is 100%, also made by hand.
  *
  * `request`: the item's open request now. The answer of a cancel stands only
  * while that request is where the answer left it: "ask TravelDesk" must not
@@ -448,10 +451,10 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
                 }
               />
               <p className="text-sm text-ink-700">
-                {byHand ? (offer.percent === 100 ? "Full refund" : `${offer.percent}% refund`) : "Free cancellation"}
-                {offer.fixedByClient ? ", fixed when the client asked our team" : ` until ${fmtDayTime(offer.untilUtc)}`}. Refund {refund}.
+                {byHand ? `Up to ${offer.percent}% back` : "Free cancellation"}
+                {offer.fixedByClient ? ", fixed when the client asked our team" : `${byHand ? " if asked before" : " until"} ${fmtDayTime(offer.untilUtc)}`}. {byHand ? "At most" : "Refund"} {refund}.
               </p>
-              {byHand && <p className="basis-full text-2xs text-ink-500">First press Cancel booking to fix this refund. Then ask TravelDesk operations to cancel it by hand.</p>}
+              {byHand && <p className="basis-full text-2xs text-ink-500">First press Cancel booking to open the request. Then ask TravelDesk operations to cancel it by hand, and what share they return.</p>}
             </div>
           )}
           <AlertDialogContent finalFocus={done ? answer : undefined}>
@@ -460,7 +463,7 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
               <AlertDialogDescription>
                 {booking}, order {reference}.{" "}
                 {byHand
-                  ? `Ask TravelDesk operations to cancel it by hand. ${refund} is refunded to the client only after TravelDesk shows it cancelled.${offer.percent === 100 ? " The client asked in time, so they get the full refund even if TravelDesk returns less to us." : ""}`
+                  ? `Ask TravelDesk operations to cancel it by hand. The client gets back the share TravelDesk returns to us, at most ${refund}. If TravelDesk returns nothing, nothing is refunded.`
                   : `The booking is cancelled with TravelDesk and ${refund} is refunded to the client.`}{" "}
                 This cannot be undone.
               </AlertDialogDescription>
@@ -505,31 +508,139 @@ export function StaffCancelForm({ orderId, orderItemId, reference, booking, offe
 
 type ManualCancellation = OrderOpsDetail["items"][number]["manualCancellation"];
 
+/** What was typed, waiting for the yes in the dialog. */
+type ReturnDraft = { percent: string; evidence: string };
+
+/**
+ * "TravelDesk returns N%" (owner's rule, 26 December 2026): the client gets
+ * back that share and no more, so no refund starts without it. The dialog says
+ * the amount first: once the booking is cancelled, a wrong number is paid.
+ */
+function RecordReturnForm({ request, max, record, recording, result, busy, evidenceMax, hidden, answer }: {
+  request: NonNullable<ManualCancellation>;
+  max: number;
+  record: (fd: FormData) => void;
+  recording: boolean;
+  result: ManualCancelResult | null;
+  busy: boolean;
+  evidenceMax: number;
+  hidden: ReactNode;
+  answer: RefObject<HTMLParagraphElement | null>;
+}) {
+  const [draft, setDraft] = useState<ReturnDraft | null>(null);
+  // A refusal is about the values that were sent, not about corrected ones.
+  const [sent, setSent] = useState<ReturnDraft | null>(null);
+  const id = `returned-${request.requestId}`;
+  const recorded = result?.ok === true;
+  useEffect(() => {
+    if (result?.ok) setDraft(null);
+  }, [result]);
+
+  const ask = (fd: FormData) => setDraft({ percent: String(fd.get("percent") ?? "").trim(), evidence: String(fd.get("evidence") ?? "") });
+  const percent = Number(draft?.percent);
+  const amount = draft && percent > 0 && percent <= max && request.payableMinor ? fmtMinor(Number(partialRefundMinor(BigInt(request.payableMinor), percent)), request.currency as Currency) : null;
+  return (
+    <>
+      <form
+        action={ask}
+        // The typed values stay: the dialog can be left to correct them.
+        onSubmit={(e) => {
+          e.preventDefault();
+          ask(new FormData(e.currentTarget));
+        }}
+        className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3"
+      >
+        <label htmlFor={`${id}-percent`} className="block text-xs font-semibold text-ink-800">
+          TravelDesk returns (%)
+          <input
+            id={`${id}-percent`}
+            name="percent"
+            type="number"
+            inputMode="numeric"
+            required
+            min={0}
+            max={max}
+            step={1}
+            defaultValue={request.returnedPercent ?? undefined}
+            className={`${INPUT_CLASS} mt-1 min-h-10 w-32 text-sm font-normal`}
+          />
+          <span className="mt-1 block text-2xs font-normal text-ink-500">The share of the booking TravelDesk gives back, 0 to {max}. Enter 0 if they return nothing.</span>
+        </label>
+        <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
+        <SubmitButton size="sm" variant="secondary" pending={recording} pendingLabel="Recording…" disabled={busy}>
+          Record
+        </SubmitButton>
+      </form>
+      <AlertDialog open={draft !== null} onOpenChange={(next) => !next && !recording && setDraft(null)}>
+        <AlertDialogContent finalFocus={recorded ? answer : undefined}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Record what TravelDesk returns?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {percent === 0
+                ? `TravelDesk returns nothing. The client gets no refund, and ${request.supplierCancelled ? "this request closes" : "the booking is cancelled once TravelDesk shows it so"}.`
+                : `TravelDesk returns ${draft?.percent ?? ""}%. ${amount ? `The client gets ${amount} back. ` : ""}You can change this until the refund starts.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <form
+            action={(fd) => {
+              setSent(draft);
+              record(fd);
+            }}
+            className="grid gap-3"
+          >
+            {hidden}
+            <input type="hidden" name="percent" value={draft?.percent ?? ""} />
+            <input type="hidden" name="evidence" value={draft?.evidence ?? ""} />
+            {result && !result.ok && !recording && sent === draft && <Problem result={result} />}
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={recording}>Go back</AlertDialogCancel>
+              <SubmitButton pending={recording} pendingLabel="Recording…">
+                Record
+              </SubmitButton>
+            </AlertDialogFooter>
+          </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
 /**
  * An open cancellation TravelDesk operations make by hand (doc 32), on any
- * order: what the client was promised, what to do first, and the two ways it
- * ends. Mounted for every item, like `StaffCancelForm`, so the answer stays
- * after the request is closed. `mayAct`: this person may cancel and refund.
+ * order: the most the client can get, what to do first, what TravelDesk
+ * returns, and the ways it ends. Mounted for every item, like
+ * `StaffCancelForm`, so the answer stays after the request is closed.
+ * `mayAct`: this person may cancel and refund.
  *
  * `latestId`: the item's newest request, open or closed. An answer is shown
  * only while it is about that one: "the booking stays" must not stand beside
  * a new cancellation.
  *
  * `request.late`: TravelDesk is known to have cancelled it already. Nobody has
- * to ask them, and they did not refuse; only the check is left.
+ * to ask them to cancel, and they did not refuse; what they return and the
+ * check are left.
  *
- * `request.askedInTime`: the client asked while it was free and we were late.
- * TravelDesk returning less is no reason to stop. If they do not cancel it at
- * all, a manager decides about the refund.
+ * What they return can be recorded before and after the check, and changed
+ * until the refund starts. The refund waits for both.
  */
-export function ManualCancelPanel({ orderId, reference, booking, request, latestId, mayAct }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; mayAct: boolean }) {
-  const [checked, check, checking] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => checkManualCancelAction(prev, fd)), null);
+export function ManualCancelPanel({ orderId, reference, booking, request, latestId, mayAct, evidenceMax }: { orderId: string; reference: string; booking: string; request: ManualCancellation; latestId: string | null; mayAct: boolean; evidenceMax: number }) {
+  // Which answer is the newer one: that one is shown.
+  const [recordedLast, setRecordedLast] = useState(false);
+  const [checked, check, checking] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => {
+    setRecordedLast(false);
+    return reach(() => checkManualCancelAction(prev, fd));
+  }, null);
+  const [recorded, record, recording] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => {
+    setRecordedLast(true);
+    return reach(() => recordReturnedAction(prev, fd));
+  }, null);
   const [refused, refuse, refusing] = useActionState<ManualCancelResult | null, FormData>((prev, fd) => reach(() => refuseManualCancelAction(prev, fd)), null);
   const [open, setOpen] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
   const answer = useRef<HTMLParagraphElement>(null);
   const refusal = refused?.ok && refused.data.requestId === latestId ? refused.data : null;
   const found = checked?.ok && checked.data.requestId === latestId ? checked.data : null;
+  const noted = recorded?.ok && recorded.data.requestId === latestId ? recorded.data : null;
   const closed = refusal !== null;
   const ended = found?.ended === true;
   // After a check that ended the wait, the refresh takes the pressed button away.
@@ -541,6 +652,11 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
     // The pressed button and its dialog are gone after the refresh: the answer takes the focus.
     answer.current?.focus();
   }, [closed]);
+
+  useEffect(() => {
+    // Its dialog is closed: the answer takes the focus, as above.
+    if (noted) answer.current?.focus();
+  }, [noted]);
 
   useEffect(() => {
     if (buttonsGone) focusIfLost(answer.current);
@@ -555,9 +671,12 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
     if (step) focusIfLost(panel.current, { preventScroll: true });
   }, [step]);
 
-  if (!request && !closed && !ended) return null;
+  if (!request && !closed && !ended && !noted) return null;
 
-  const amount = request?.refundMinor ? fmtMinor(Number(request.refundMinor), request.currency as Currency) : null;
+  const amount = request?.maxMinor ? fmtMinor(Number(request.maxMinor), request.currency as Currency) : null;
+  const max = amount && request?.percent ? request.percent : null;
+  const returned = request?.returnedPercent ?? null;
+  const gets = request?.returnedMinor && returned ? fmtMinor(Number(request.returnedMinor), request.currency as Currency) : null;
   const hidden = request && (
     <>
       <input type="hidden" name="orderId" value={orderId} />
@@ -569,29 +688,61 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
   const what = request && `${which} by hand${request.stepUntilUtc ? `, before ${fmtDayTime(request.stepUntilUtc)}` : ""}`;
   // "Still booked" says nothing any more once the request ended another way, for example closed below.
   const waiting = request !== null && !request.supplierCancelled;
-  const message = refusal?.message ?? (ended || waiting ? found?.message : null) ?? "";
+  const message = refusal?.message ?? (recordedLast ? noted?.message : null) ?? (ended || waiting ? found?.message : null) ?? "";
+  const recordText = returned === null ? null : returned === 0 ? "Recorded: TravelDesk returns nothing, so the client gets no refund." : `Recorded: TravelDesk returns ${returned}%${gets ? `, so the client gets ${gets}` : ""}.`;
 
   return (
     <div ref={panel} tabIndex={-1} className="space-y-2 outline-none">
       {request && (
         <>
           <p className="text-sm font-semibold text-ink-900">
-            {request.percent && amount ? `Cancellation asked. The client was promised a ${request.percent}% refund, ${amount}.` : "Cancellation asked. The promised refund cannot be read. Send this to a manager."}
+            {max ? `Cancellation asked. The client gets what TravelDesk returns, at most ${max}%, ${amount}.` : "Cancellation asked. The most the client can get cannot be read. Send this to a manager."}
           </p>
           {request.supplierCancelled ? (
-            <p className="text-sm text-ink-700">TravelDesk shows it cancelled. {amount ? "The refund starts by itself." : "No refund is made until a manager handles it."}</p>
+            <p className="text-sm text-ink-700">
+              TravelDesk shows it cancelled.{" "}
+              {!max
+                ? "No refund is made until a manager handles it."
+                : recordText
+                  ? `${recordText} ${returned === 0 ? "The request closes by itself." : "The refund starts by itself."}`
+                  : `No refund starts until someone records what TravelDesk returns.${mayAct ? "" : " Tell a manager or our operations team."}`}
+            </p>
           ) : (
+            <p className="text-sm text-ink-700">
+              {recordText && `${recordText} `}
+              {!max
+                ? "No refund is made until a manager handles it."
+                : request.late
+                ? `TravelDesk has already cancelled ${which}. ${
+                    mayAct
+                      ? recordText
+                        ? "Press Check with TravelDesk."
+                        : "Record what TravelDesk returns, then press Check with TravelDesk."
+                      : "Tell a manager or our operations team. They record what TravelDesk returns, and check it here."
+                  }`
+                : mayAct
+                  ? recordText
+                    ? `When TravelDesk operations say they cancelled ${which}, press Check with TravelDesk. No refund starts before that.`
+                    : `First ask TravelDesk operations what share they return, and to cancel ${what}. If it is less than ${max}%, ask the client before TravelDesk cancels. Record the share here, then press Check with TravelDesk. No refund starts before both.`
+                  : `Tell a manager or our operations team. They ask TravelDesk what share it returns, and to cancel ${what}. They record and check it here. No refund starts before both.`}
+            </p>
+          )}
+          {mayAct && max !== null && (
+            <RecordReturnForm
+              key={request.requestId}
+              request={request}
+              max={max}
+              record={record}
+              recording={recording}
+              result={recorded}
+              busy={checking || refusing}
+              evidenceMax={evidenceMax}
+              hidden={hidden}
+              answer={answer}
+            />
+          )}
+          {!request.supplierCancelled && (
             <>
-              <p className="text-sm text-ink-700">
-                {request.late
-                  ? `TravelDesk has already cancelled ${which}. ${mayAct ? "Press Check with TravelDesk to start the refund." : "Tell a manager or our operations team. They check it here, and that starts the refund."}`
-                  : `${
-                      mayAct
-                        ? `First ask TravelDesk operations to cancel ${what}. When they say it is done, press Check with TravelDesk.`
-                        : `Tell a manager or our operations team. They ask TravelDesk to cancel ${what}, and check it here.`
-                    } The client is refunded only after TravelDesk shows it cancelled.`}
-              </p>
-              {request.askedInTime && !request.late && <p className="text-sm text-ink-700">The client asked in time. TravelDesk may return less to us, or nothing. They should still cancel it: the client gets the full refund.</p>}
               {mayAct && (
                 <div className="flex flex-wrap items-center gap-2">
                   <form action={check}>
@@ -613,7 +764,7 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
                         <AlertDialogHeader>
                           <AlertDialogTitle>Did TravelDesk refuse to cancel?</AlertDialogTitle>
                           <AlertDialogDescription>
-                            {booking}, order {reference}. We check with TravelDesk first. If it is still booked there, {request.askedInTime ? "the booking stays confirmed and nothing is refunded by itself. The client asked in time, so a manager then decides about the refund." : "the booking stays confirmed, nothing is refunded and the client sees that it could not be cancelled."} This cannot be undone.
+                            {booking}, order {reference}. We check with TravelDesk first. If it is still booked there, the booking stays confirmed, nothing is refunded and the client sees that it could not be cancelled. This cannot be undone.
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <form action={refuse} className="grid gap-3">

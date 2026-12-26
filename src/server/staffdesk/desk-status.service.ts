@@ -11,7 +11,7 @@ import { env } from "../lib/env";
 import type { TemplateContext } from "../notifications/templates";
 import { PAYMENT_CANCELLED } from "../payments/staff-authorisation";
 import { bookingStands } from "../services/booking-stands";
-import { cancelMayHaveLanded, CANCELLED_AFTER_REFUSAL_REASON, readManualLock, requestRefundMinor, SHORT_REFUND_REASON } from "../services/manual-cancellation";
+import { cancelMayHaveLanded, CANCELLED_AFTER_REFUSAL_REASON, CANCELLED_NO_REFUND_REASON, maxRefundMinor, readManualLock, readReturned, requestRefundMinor, SHORT_REFUND_REASON } from "../services/manual-cancellation";
 import { deskEmailCodes } from "../services/contact-verification.service";
 import { notificationService } from "../services/notification.service";
 import { DESK_ALERT_AFTER_MS } from "../services/ops-alert.kinds";
@@ -151,8 +151,8 @@ export const DESK_ORDER_SELECT = {
       discountAllocMinor: true,
       taxAllocMinor: true,
       cancellationRequests: {
-        // At most one is open, and it is newer than the one that ended with the money back.
-        where: { OR: [{ closedAt: null }, { status: "refunded" }] },
+        // At most one is open, and it is newer than the one that ended with the booking cancelled: the money back, or nothing to give back.
+        where: { OR: [{ closedAt: null }, { status: "refunded" }, { status: "refused", reasonCode: CANCELLED_NO_REFUND_REASON }] },
         orderBy: { createdAt: "desc" },
         take: 2,
         select: { kind: true, status: true, requestedVia: true, supplierBookingId: true, eligibility: true, attentionRequiredAt: true, createdAt: true },
@@ -212,15 +212,23 @@ function cancelOf(i: DeskOrderRow["items"][number]): DeskCancelFacts | null {
   const r = i.cancellationRequests[0];
   if (!r) return null;
   const at = r.createdAt.toISOString();
-  if (r.kind === "exception") return r.requestedVia === "staff" ? null : { kind: "asked", manual: false, checking: false, late: false, percent: null, refundMinor: null, free: askedFree(r, i.supplierBookings[0]), at };
+  if (r.kind === "exception") return r.requestedVia === "staff" ? null : { kind: "asked", manual: false, checking: false, late: false, percent: null, refundMinor: null, upTo: false, free: askedFree(r, i.supplierBookings[0]), at };
   if (!CANCEL_WAITING.includes(r.status)) return null;
   const lock = readManualLock(r.eligibility);
-  const refund = lock && requestRefundMinor(r.eligibility, itemPayableMinor(i));
+  const returned = readReturned(r.eligibility);
+  const refund = lock && (returned === null ? maxRefundMinor : requestRefundMinor)(r.eligibility, itemPayableMinor(i));
   // A manual request is flagged for our team from the start, so its flag says nothing about time.
-  return { kind: "waiting", manual: lock !== null, checking: cancelMayHaveLanded(r.eligibility), late: lock === null && r.attentionRequiredAt !== null, percent: lock?.percent ?? null, refundMinor: refund ? Number(refund) : null, free: null, at };
+  return { kind: "waiting", manual: lock !== null, checking: cancelMayHaveLanded(r.eligibility), late: lock === null && r.attentionRequiredAt !== null, percent: returned ?? lock?.percent ?? null, refundMinor: refund === null ? null : Number(refund), upTo: lock !== null && returned === null, free: null, at };
 }
 
 const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "unknown"]);
+
+/** A flag that says a person still has to say what the client is owed. The flag alone is not enough: one set while the cancel was unclear stays on the cancelled booking. */
+const owedUnclear = (items: DeskOrderRow["items"]): boolean =>
+  items.some(({ supplierBookings: [b] }) => b?.attentionRequiredAt && (b.errorCode === SHORT_REFUND_REASON || b.errorCode === CANCELLED_AFTER_REFUSAL_REASON));
+const cancelsOf = (items: DeskOrderRow["items"]) => items.flatMap((i) => i.cancellationRequests.filter((r) => r.kind === "supported"));
+/** Read with `closedAt` null, `refunded`, or this one (`DESK_ORDER_SELECT`). */
+const nothingReturned = (r: { status: string }) => r.status === "refused";
 
 /**
  * The client has all the money owed. A cancellation closes as `refunded` only then, whoever sent the money and even when we
@@ -228,10 +236,9 @@ const REFUND_MOVING: ReadonlySet<string> = new Set(["requested", "accepted", "un
  * refunds decide: the newest one arrived, or the money was sent at the provider after ours failed.
  */
 function refundArrived(p: { capturedMinor: bigint; refundedMinor: bigint; refunds: { status: string }[] }, items: DeskOrderRow["items"]): boolean {
-  // The flag alone is not enough: one set while the cancel was unclear stays on the cancelled booking.
-  if (items.some(({ supplierBookings: [b] }) => b?.attentionRequiredAt && (b.errorCode === SHORT_REFUND_REASON || b.errorCode === CANCELLED_AFTER_REFUSAL_REASON))) return false;
-  const requests = items.flatMap((i) => i.cancellationRequests.filter((r) => r.kind === "supported"));
-  if (requests.length > 0) return requests.every((r) => r.status === "refunded");
+  if (owedUnclear(items)) return false;
+  const requests = cancelsOf(items);
+  if (requests.length > 0) return requests.some((r) => r.status === "refunded") && requests.every((r) => r.status === "refunded" || nothingReturned(r));
   if (p.refunds.some((r) => REFUND_MOVING.has(r.status))) return false;
   const last = p.refunds.at(-1);
   if (!last) return p.capturedMinor > 0n && p.refundedMinor >= p.capturedMinor;
@@ -263,6 +270,7 @@ export function orderFactsOf(o: DeskOrderRow): DeskOrderFacts {
     captured: payment !== null && payment.capturedMinor > 0n && payment.capturedMinor >= payment.amountMinor,
     refundStarted: payment !== null && (payment.refundedMinor > 0n || payment.refunds.some((r) => r.status !== "failed")),
     refundDone: payment !== null && refundArrived(payment, o.items),
+    noRefund: !owedUnclear(o.items) && cancelsOf(o.items).length > 0 && cancelsOf(o.items).every(nothingReturned),
     remedy: o.remedies[0]?.reason ?? null,
     items,
     changedAt: (changed ?? o.placedAt).toISOString(),
@@ -448,7 +456,7 @@ function readStatus(actor: DeskActor, l: LoadedFile, limits: DeskLimits | null, 
       l.facts.requestedAt,
       l.facts.approval,
       l.facts.link,
-      o && [o.id, o.status, o.saga, o.captured, o.refundStarted, o.refundDone, o.pageReady, o.cancelRequested, o.items],
+      o && [o.id, o.status, o.saga, o.captured, o.refundStarted, o.refundDone, o.noRefund, o.pageReady, o.cancelRequested, o.items],
       l.facts.ticket,
       ctx.links,
       ctx.stop,
@@ -741,10 +749,10 @@ function abilities(actor: DeskActor, l: LoadedFile, r: Read, holderId: string, n
   };
 }
 
-/** What our team promised for a cancellation it makes by hand. */
+/** What a cancellation our team makes by hand pays back, or the most it can be. */
 function promisedRefund(l: LoadedFile, stage: DeskStage): DeskFileView["promisedRefund"] {
   const cancel = stage.phase === "cancel_waiting" && l.facts.order ? cancelWaiting(l.facts.order) : null;
-  return cancel && cancel.percent !== null && l.order ? { percent: cancel.percent, refundMinor: cancel.refundMinor, currency: l.order.currency as Currency } : null;
+  return cancel && cancel.percent !== null && l.order ? { percent: cancel.percent, refundMinor: cancel.refundMinor, currency: l.order.currency as Currency, upTo: cancel.upTo } : null;
 }
 
 function eventsOf(l: LoadedFile, stage: DeskStage): DeskFileView["steps"] {

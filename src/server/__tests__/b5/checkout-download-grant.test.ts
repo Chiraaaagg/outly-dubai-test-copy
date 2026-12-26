@@ -563,6 +563,17 @@ describe.skipIf(!dbEnabled)("guest same-browser download grant (checkout redesig
     expect(await revokeCheckoutAccessIfOrderEnded(prisma, o.id)).toBe(0);
   });
 
+  it("so does one that was cancelled with nothing returned; a refused cancellation ends nothing", async () => {
+    const { revokeCheckoutAccessIfOrderEnded } = await import("@/server/services/cancellation.service");
+    for (const [reasonCode, ends] of [["supplier_refused_manual", 0], ["cancelled_no_refund", 1]] as const) {
+      const g = await guestSession(prisma, fx);
+      const o = await guestOrder(`ended-${ends}`, g.id);
+      await checkout(o, g.cookie);
+      await prisma.cancellationRequest.create({ data: { id: uuidv7(), orderId: o.id, orderItemId: o.itemId, supplierBookingId: o.bookingId, kind: "supported", status: "refused", reasonCode, requestedVia: "guest", closedAt: new Date(), eligibility: {} } });
+      expect(await revokeCheckoutAccessIfOrderEnded(prisma, o.id), reasonCode).toBe(ends);
+    }
+  });
+
   it("Remove access on this browser: revokes its checkout grants, clears its cookies, ends its guest session; idempotent and audited", async () => {
     logged.length = 0;
     const g = await guestSession(prisma, fx);

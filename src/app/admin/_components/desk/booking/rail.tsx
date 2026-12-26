@@ -196,7 +196,7 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
             <p>{sentence(status.label.next)}</p>
             {view.promisedRefund ? (
               <p className="mt-1.5">
-                Refund once TravelDesk confirms: <b className="tnum">{view.promisedRefund.percent}%</b>
+                {view.promisedRefund.upTo ? "The client gets what TravelDesk returns, at most" : "TravelDesk returns"} <b className="tnum">{view.promisedRefund.percent}%</b>
                 {view.promisedRefund.refundMinor !== null ? (
                   <>
                     ,{" "}
@@ -207,7 +207,10 @@ function Body(props: RailProps & { mainButton: ReactNode }) {
                 ) : null}
               </p>
             ) : null}
-            <p className="mt-1.5">You can tell the client: &quot;We&apos;re cancelling your booking with the operator. Your refund starts once they confirm it.&quot;</p>
+            <p className="mt-1.5">
+              You can tell the client: &quot;We&apos;re cancelling your booking with the operator.{" "}
+              {view.promisedRefund ? "You get back what they return to us, once they confirm it." : "Your refund starts once they confirm it."}&quot;
+            </p>
           </Alert>
           {change}
         </>

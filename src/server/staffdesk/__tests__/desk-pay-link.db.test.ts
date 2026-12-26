@@ -527,6 +527,14 @@ describe.skipIf(!dbEnabled)("payment link", () => {
     expect(await shown()).toEqual(["cancelling", "waiting"]);
     await prisma.cancellationRequest.update({ where: { id: request.id }, data: { status: "refused", closedAt: new Date() } });
     expect(await shown()).toEqual(["booked", null]);
+
+    // Cancelled by hand and the operator returned nothing: no word of a refund, on the link or on the Desk.
+    await prisma.supplierBooking.update({ where: { id }, data: { state: "cancelled", cancelledAt: new Date(), closedAt: new Date() } });
+    await prisma.cancellationRequest.create({
+      data: { id: uuidv7(), orderId, orderItemId: item.id, supplierBookingId: id, kind: "supported", status: "refused", reasonCode: "cancelled_no_refund", requestedVia: "staff", closedAt: new Date(), eligibility: { mode: "manual", lockedPercent: 75, lockedStepUntilUtc: null, returnedPercent: 0 } },
+    });
+    expect((await links.view(link.token)).state).toBe("cancelled_no_refund");
+    expect(orderFactsOf(await prisma.order.findUniqueOrThrow({ where: { id: orderId }, select: DESK_ORDER_SELECT }))).toMatchObject({ noRefund: true, refundStarted: false });
   });
 
   describe("approval", () => {

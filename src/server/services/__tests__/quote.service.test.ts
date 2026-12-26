@@ -467,7 +467,7 @@ describe("quote: partial refund steps (doc 32)", () => {
     if (!shown.ok) throw new Error("expected a quote");
     expect(shown.lines[0].refundSteps).toEqual(steps);
     expect(shown.lines[0].freeCancellationCopy).toBe(freeCancellationCopy(UNTIL, q.lines[0].refundSteps));
-    expect(shown.lines[0].freeCancellationCopy).toContain("75% back until");
+    expect(shown.lines[0].freeCancellationCopy).toContain("up to 75% back until");
     // The supplier's own rules stay on the server.
     expect(JSON.stringify(shown)).not.toContain("refundPercent");
   });
@@ -476,7 +476,7 @@ describe("quote: partial refund steps (doc 32)", () => {
     const q = toPublicQuote(await tiered({ partial: true, now: new Date(UNTIL) }).svc.create(GUEST, later()));
     if (!q.ok) throw new Error("expected a quote");
     expect(q.lines[0]).toMatchObject({ freeCancellationUntilUtc: null, nonRefundableAfterConfirm: false });
-    expect(q.lines[0].freeCancellationCopy).toMatch(/^If you cancel, you get 75% back until/);
+    expect(q.lines[0].freeCancellationCopy).toMatch(/^If you cancel, you get up to 75% back until/);
   });
 
   it("the switch off, or not readable: the line is today's, without the key", async () => {

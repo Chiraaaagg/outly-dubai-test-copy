@@ -25,6 +25,7 @@ import {
   type OrderOpsDetail,
   type QueueSource,
 } from "@/server/services/ops-queue.service";
+import { CANCELLED_NO_REFUND_REASON } from "@/server/services/manual-cancellation";
 import { changeRequestService } from "@/server/staffdesk/change-request.service";
 import { KeepFresh } from "./keep-fresh";
 import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseManualRequestForm, CloseRefundFailedForm, DeliberateReadForm, ManualCancelPanel, RefetchForm, StaffCancelForm } from "./booking-actions";
@@ -47,8 +48,8 @@ import { ApproveResolutionForm, ClearAttentionForm, CloseExceptionForm, CloseMan
  * cancelled here when the service offers it (doc 31 §2.7), and an admin can
  * close it once its stopped payment was cleared (doc 31 §2.5). A cancellation
  * TravelDesk operations must make by hand (doc 32) shows on any order, with
- * what was promised and, for staff who may cancel, how to finish it. What a
- * client asks to change is recorded per item, and answered at the top (doc 34
+ * the most the client can get and, for staff who may cancel, how to finish it.
+ * What a client asks to change is recorded per item, and answered at the top (doc 34
  * §3.3); closing that record moves no money and cancels nothing. An open
  * page keeps itself up to date (`KeepFresh`), but never while a field is in use.
  */
@@ -261,7 +262,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                     request={open ? { id: open.id, status: manual?.requestId === open.id && manual.supplierCancelled ? "refund_pending" : open.status, manual: manual?.requestId === open.id && !manual.supplierCancelled } : null}
                   />
                 )}
-                <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={cancellations.at(-1)?.id ?? null} mayAct={mayCancel} />
+                <ManualCancelPanel orderId={order.id} reference={order.reference} booking={bookingText} request={item.manualCancellation} latestId={cancellations.at(-1)?.id ?? null} mayAct={mayCancel} evidenceMax={EVIDENCE_MAX} />
                 {change && (change.open || change.last || change.canAsk) && (
                   <Sub title="Change">
                     {/* This is the page the link would open, and the form is at its top. */}
@@ -335,7 +336,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
                       {cancellations.map((c) => (
                         <li key={c.id} className="space-y-2">
                           <p>
-                            <State source="cancellation_request" state={c.status} attention={c.attentionRequiredAt} /> · {c.kind} via {c.requestedVia} · {fmtDateTime(c.createdAt)}
+                            <State source="cancellation_request" state={c.reasonCode === CANCELLED_NO_REFUND_REASON ? CANCELLED_NO_REFUND_REASON : c.status} attention={c.attentionRequiredAt} /> · {c.kind} via {c.requestedVia} · {fmtDateTime(c.createdAt)}
                             {c.reason ? <span className={c.reason === c.reasonCode ? "font-mono text-2xs" : undefined}> · {c.reason}</span> : null}
                           </p>
                           {canResolve && c.kind === "exception" && c.status === "exception_open" && (

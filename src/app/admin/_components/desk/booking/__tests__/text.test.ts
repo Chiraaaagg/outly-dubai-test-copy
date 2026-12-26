@@ -87,11 +87,11 @@ describe("words", () => {
       ],
     };
     expect(termsOf({ freeCancellationUntil: "2026-12-25T10:00:00.000Z", nonRefundableAfterConfirm: false, refundSteps })).toEqual({
-      text: "Free until Fri 25 Dec, 14:00. Then 75% back until Sat 26 Dec, 14:00, then 50% back until Sun 27 Dec, 14:00. No refund after.",
+      text: "Free until Fri 25 Dec, 14:00. Then up to 75% back until Sat 26 Dec, 14:00, then up to 50% back until Sun 27 Dec, 14:00. No refund after.",
       strict: false,
     });
     expect(termsOf({ freeCancellationUntil: null, nonRefundableAfterConfirm: false, refundSteps })).toEqual({
-      text: "75% back until Sat 26 Dec, 14:00, then 50% back until Sun 27 Dec, 14:00. No refund after.",
+      text: "Up to 75% back until Sat 26 Dec, 14:00, then up to 50% back until Sun 27 Dec, 14:00. No refund after.",
       strict: false,
     });
     expect(termsOf({ freeCancellationUntil: null, nonRefundableAfterConfirm: true })).toEqual({ text: "Cannot be cancelled after issue", strict: true });

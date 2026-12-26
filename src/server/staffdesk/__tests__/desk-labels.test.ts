@@ -42,6 +42,7 @@ const order = (over: Partial<DeskOrderFacts> = {}): DeskOrderFacts => ({
   captured: false,
   refundStarted: false,
   refundDone: false,
+  noRefund: false,
   remedy: null,
   items: [item()],
   changedAt: at(-5),
@@ -236,6 +237,11 @@ describe("not booked", () => {
     // The order keeps the status it was sold with; the refund itself says that it arrived.
     expect(f({ refundStarted: true, refundDone: true })).toBe("Cancelled, refunded");
     expect(f({ items: [item({ booking: "cancelling" })] })).toBe("Cancelling with TravelDesk");
+    // TravelDesk returned nothing: over, and nobody has to act. A refund made by hand since then wins.
+    const over = paid({ saga: "fulfilled", status: "confirmed", items: [item({ booking: "cancelled" })], noRefund: true });
+    expect(read(over).label).toEqual({ text: "Cancelled, no refund", tone: "neutral", next: "TravelDesk returned nothing. Done", rank: 9 });
+    expect(isWaiting(read(over).stage, over.order)).toBe(false);
+    expect(f({ noRefund: true, refundDone: true, refundStarted: true })).toBe("Cancelled, refunded");
   });
 });
 
@@ -272,7 +278,7 @@ describe("ticket ready", () => {
 });
 
 describe("an open cancellation (doc 32)", () => {
-  const waiting = (over: Partial<DeskCancelFacts> = {}): DeskCancelFacts => ({ kind: "waiting", manual: false, checking: false, late: false, percent: null, refundMinor: null, free: null, at: at(-1), ...over });
+  const waiting = (over: Partial<DeskCancelFacts> = {}): DeskCancelFacts => ({ kind: "waiting", manual: false, checking: false, late: false, percent: null, refundMinor: null, upTo: false, free: null, at: at(-1), ...over });
   const sale = (i: DeskItemFacts) => paid({ saga: "fulfilled", status: "confirmed", items: [i] });
 
   it("is told as one instead of the ticket, and says who acts next", () => {
@@ -408,8 +414,10 @@ describe("words and pace", () => {
     expect(historyText("desk.cancel_exception_requested", { orderId: "o1" })).toBe("Asked our team to cancel");
     expect(historyText("desk.refund_opened", { orderId: "o1" })).toBe("Refund started");
     expect(historyText("desk.cancel_handed_to_staff", { orderId: "o1" })).toBe("TravelDesk did not cancel it online. Our team asks them to cancel it by hand");
-    expect(historyText("desk.cancelled_after_end", { orderId: "o1" })).toBe("TravelDesk cancelled it after the request was ended. A manager has to start the refund");
-    expect(historyText("desk.refund_question", { orderId: "o1" })).toBe("The client asked in time, but the booking was not cancelled. A manager decides about the refund");
+    expect(historyText("desk.cancelled_after_end", { orderId: "o1" })).toBe("TravelDesk cancelled it after the request was ended. Our team has to record what TravelDesk returns");
+    // The percent is on the booking page only.
+    expect(historyText("desk.supplier_return_recorded", { returnedPercent: "40" })).toBe("Recorded what TravelDesk returns");
+    expect(historyText("desk.cancel_closed_no_refund", { orderId: "o1" })).toBe("TravelDesk returned nothing, so there is no refund");
     expect(historyText("desk.something_new", null)).toBe("Something new");
   });
 

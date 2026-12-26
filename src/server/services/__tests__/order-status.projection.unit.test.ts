@@ -241,7 +241,7 @@ describe("projectCustomerStatus: one honest state per saga state", () => {
     expect(offered.deadlines.refundUntilUtc).toBeNull();
     expect(offered.items[0].cancellationTerms).toContain("75%");
 
-    const partial = { percent: 75, refundMinor: "33750", currency: "AED" as const };
+    const partial = { percent: 75, refundMinor: "33750", currency: "AED" as const, upTo: true };
     const request = { kind: "supported" as const, status: "requested" as const, createdAt: T0, updatedAt: T0 };
     const asked = projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, partial } } }), NOW);
     expect(asked.state).toBe("cancellation_processing");
@@ -250,6 +250,24 @@ describe("projectCustomerStatus: one honest state per saga state", () => {
     expect(projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, tickets: { fulfilment: "not_applicable", documents: [] }, request: { ...request, partial: null } } }), NOW).steps.tickets).toEqual({ status: "in_progress", label: "Cancellation being checked", at: null });
     // A full one carries no such field.
     expect(projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, partial: null } } }), NOW).items[0].cancellation).not.toHaveProperty("partial");
+
+    // By hand the refund depends on what the operator returns, so none is promised. An ordinary cancel keeps its words.
+    const next = (byHand: boolean) => projectCustomerStatus(snap("fulfilled", { captured: true, item: { ...base, request: { ...request, byHand } } }), NOW).nextStep;
+    expect(next(true)).toBe("You get back what the operator returns to us, once they confirm the cancellation. This page updates by itself.");
+    expect(next(false)).toContain("your refund starts automatically");
+  });
+
+  it("cancelled with nothing returned: the booking is cancelled, there is no refund, and nothing says one is coming", () => {
+    const cancelled = { ...confirmedBooking, state: "cancelled" };
+    const request = { kind: "supported" as const, status: "refused" as const, createdAt: T0, updatedAt: T0, byHand: true, noRefund: true, partial: { percent: 0, refundMinor: "0", currency: "AED" as const, upTo: false } };
+    const out = projectCustomerStatus(snap("fulfilled", { captured: true, item: { booking: cancelled, tickets: { fulfilment: "not_applicable", documents: [] }, cancellation: null, request } }), NOW);
+    expect(out.state).toBe("cancelled");
+    expect(out.headline).toBe("Your booking is cancelled.");
+    expect(out.nextStep).toBe("The operator returned nothing to us, so there is no refund. Message us on WhatsApp if you have a question.");
+    expect(out.steps.refund ?? null).toBeNull();
+    expect(out.items[0].cancellation).toMatchObject({ kind: "requested", status: "refused", noRefund: true });
+    // The same status without the mark is a refusal: the booking stands.
+    expect(projectCustomerStatus(snap("fulfilled", { captured: true, item: { booking: confirmedBooking, request: { ...request, noRefund: false } } }), NOW).items[0].cancellation).not.toHaveProperty("noRefund");
   });
 
   it("a historic assisted order recorded as paid is paid_confirmed_by_team, with no saga and no self-serve cancel", () => {

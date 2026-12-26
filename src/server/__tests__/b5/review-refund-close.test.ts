@@ -345,18 +345,18 @@ describe.skipIf(!dbEnabled)("B5 review fixes: refund_failed close, staff clears,
       expect(await closeManual("d", id)).toEqual({ status: "refused", reason: "not_open_manual_request" });
     });
 
-    it("a client who asked in time: the close leaves a question to a manager, any other one leaves nothing", async () => {
+    it("nothing is left open, also for a client who asked in time", async () => {
       const inTime = await waiting("cm-in-time", { requestedVia: "staff", eligibility: { ...LOCK, lockedPercent: 100, askedInTime: true } });
       const sent = await waiting("cm-sent", { eligibility: { ...LOCK, lockedPercent: 100 } });
-      for (const { id } of [inTime, sent]) expect((await closeManual("d", id)).status).toBe("applied");
-      const open = (o: { itemId: string }) => prisma.cancellationRequest.findMany({ where: { orderItemId: o.itemId, closedAt: null } });
-      expect(await request(inTime.id)).toMatchObject({ status: "refused", reasonCode: "manual_closed_by_staff" });
-      expect(await open(inTime.o)).toMatchObject([{ kind: "exception", status: "exception_open", requestedVia: "staff", reasonCode: "asked_in_time_not_cancelled", supplierBookingId: inTime.o.bookingId, eligibility: { endedRequestId: inTime.id } }]);
-      expect(await open(sent.o)).toEqual([]);
-      expect(await prisma.refund.count({ where: { orderItemId: inTime.o.itemId } })).toBe(0);
+      for (const { o, id } of [inTime, sent]) {
+        expect((await closeManual("d", id)).status).toBe("applied");
+        expect(await request(id)).toMatchObject({ status: "refused", reasonCode: "manual_closed_by_staff" });
+        expect(await prisma.cancellationRequest.count({ where: { orderItemId: o.itemId } })).toBe(1);
+        expect(await prisma.refund.count({ where: { orderItemId: o.itemId } })).toBe(0);
+      }
     });
 
-    it("refused once the booking is cancelled (its refund is due), and for any request that is not a waiting manual one", async () => {
+    it("refused once the booking is cancelled (what TravelDesk returns is due), and for any request that is not a waiting manual one", async () => {
       const cancelled = await waiting("cm-cancelled");
       await prisma.supplierBooking.update({ where: { id: cancelled.o.bookingId! }, data: { state: "cancelled", cancelledAt: new Date() } });
       const api = await waiting("cm-api", { eligibility: {}, reasonCode: null });

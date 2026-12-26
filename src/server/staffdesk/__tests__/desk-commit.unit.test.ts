@@ -158,7 +158,7 @@ describe("comparing the terms", () => {
 
     it("a worse step is a changed cancellation, in the words of the payment page", () => {
       const before = changed({ refundSteps: two });
-      const text = `${FREE}, then 75% back until Mon 14 Jan, 21:00, then 50% back until Tue 15 Jan, 03:00`;
+      const text = `${FREE}, then up to 75% back until Mon 14 Jan, 21:00, then up to 50% back until Tue 15 Jan, 03:00`;
       expect(diffDeskTerms(before, terms)).toEqual([{ field: "cancellation", from: text, to: FREE }]);
       expect(diffDeskTerms(before, changed({ refundSteps: of(step(70, 18), step(50, 12)) }))).toEqual([{ field: "cancellation", from: text, to: text.replace("75%", "70%") }]);
       for (const worse of [of(step(75, 19), step(50, 12)), of(step(75, 18), step(50, 13)), of(step(75, 18)), of(step(50, 12)), of(step(74, 18), step(73, 1))]) {
@@ -199,7 +199,7 @@ describe("comparing the terms", () => {
 
     it("no free window with steps open is not \"No refund after booking\"", () => {
       const after = changed({ freeCancellationUntil: null, refundSteps: of(step(50, 12)) });
-      expect(diffDeskTerms(terms, after)).toEqual([{ field: "cancellation", from: FREE, to: "50% back until Tue 15 Jan, 03:00" }]);
+      expect(diffDeskTerms(terms, after)).toEqual([{ field: "cancellation", from: FREE, to: "Up to 50% back until Tue 15 Jan, 03:00" }]);
     });
 
     it("several lines state their steps only when all lines have the same", () => {

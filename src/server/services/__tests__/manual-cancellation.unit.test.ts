@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { askedInTime, askedInTimeSnapshot, cancelMayHaveLanded, clientAskedWhileFree, handedOverSnapshot, lateCancelFound, lateReadDue, manualLockSnapshot, readManualLock, requestRefundMinor, withoutLateReads } from "../manual-cancellation";
+import { askedInTime, askedInTimeSnapshot, cancelMayHaveLanded, handedOverSnapshot, lateCancelFound, lateReadDue, manualLockSnapshot, maxRefundMinor, readManualLock, readReturned, requestRefundMinor, returnedSnapshot, withoutLateReads } from "../manual-cancellation";
 
 /** The lock of a cancellation TravelDesk operations make by hand (doc 32): it fails closed. */
 
@@ -51,31 +51,66 @@ describe("cancelMayHaveLanded", () => {
   });
 });
 
-describe("clientAskedWhileFree", () => {
-  it("the mark, or an ask stored before the free deadline, also once the request was handed to our team", () => {
-    const ask = (clientAskedAt: unknown, over = {}) => ({ ...full, clientAskedAt, ...over });
-    const BEFORE = "2030-01-14T05:59:59.999Z";
-    expect(clientAskedWhileFree({ ...manualLockSnapshot(100, UNTIL), ...askedInTimeSnapshot() })).toBe(true);
-    expect(clientAskedWhileFree(ask(BEFORE))).toBe(true);
-    expect(clientAskedWhileFree(ask(BEFORE, { ...manualLockSnapshot(100, null), ...handedOverSnapshot(new Date(UNTIL)) }))).toBe(true);
-    // On the deadline or later, an ordinary request, or anything unreadable.
-    for (const v of [ask("2030-01-14T06:00:00.000Z"), ask("soon"), ask(null), ask(BEFORE, { freeCancellationUntilUtc: null }), full, null, "x"]) expect(clientAskedWhileFree(v)).toBe(false);
+const returned = (max: number, percent: unknown) => ({ ...full, ...manualLockSnapshot(max, UNTIL), returnedPercent: percent });
+
+describe("readReturned", () => {
+  it("reads back what was recorded, with who and when, and 0 is an answer", () => {
+    const at = new Date("2030-01-10T09:00:00.000Z");
+    expect(returnedSnapshot(40, "staff-1", at)).toEqual({ returnedPercent: 40, returnedBy: "staff-1", returnedAtUtc: at.toISOString() });
+    for (const p of [0, 1, 40, 75]) expect(readReturned({ ...manualLockSnapshot(75, UNTIL), ...returnedSnapshot(p, "staff-1", at) })).toBe(p);
+  });
+
+  it("nobody recorded one, or it cannot be trusted: null, and never above the lock", () => {
+    for (const p of [undefined, null, "", "40", 40.5, -1, 76, 100, Number.NaN]) expect(readReturned(returned(75, p)), String(p)).toBeNull();
+    // Without a lock that can be read there is nothing it could be a part of.
+    for (const v of [null, {}, full, { ...full, returnedPercent: 40 }, { mode: "manual", returnedPercent: 0 }]) expect(readReturned(v)).toBeNull();
+  });
+});
+
+describe("maxRefundMinor", () => {
+  it("the whole payable without a lock, the locked percent with one, rounded down", () => {
+    expect(maxRefundMinor(full, 22_900n)).toBe(22_900n);
+    expect(maxRefundMinor(manualLockSnapshot(100, null), 22_901n)).toBe(22_901n);
+    expect(maxRefundMinor(manualLockSnapshot(75, UNTIL), 22_900n)).toBe(17_175n);
+    expect(maxRefundMinor(manualLockSnapshot(50, UNTIL), 101n)).toBe(50n);
+  });
+
+  it("a lock it cannot read, or nothing to pay, gives no amount and never the full one", () => {
+    expect(maxRefundMinor({ mode: "manual" }, 22_900n)).toBeNull();
+    expect(maxRefundMinor({ ...full, lockedPercent: 75 }, 22_900n)).toBeNull();
+    expect(maxRefundMinor(manualLockSnapshot(1, UNTIL), 10n)).toBeNull();
+    for (const p of [null, 0n, -1n]) expect(maxRefundMinor(full, p)).toBeNull();
   });
 });
 
 describe("requestRefundMinor", () => {
-  it("the whole payable without a lock, the locked percent with one, rounded down", () => {
+  it("an ordinary request owes the whole payable, with no record needed", () => {
     expect(requestRefundMinor(full, 22_900n)).toBe(22_900n);
-    expect(requestRefundMinor(manualLockSnapshot(100, null), 22_901n)).toBe(22_901n);
-    expect(requestRefundMinor(manualLockSnapshot(75, UNTIL), 22_900n)).toBe(17_175n);
-    expect(requestRefundMinor(manualLockSnapshot(50, UNTIL), 101n)).toBe(50n);
+    for (const p of [null, 0n, -1n]) expect(requestRefundMinor(full, p)).toBeNull();
   });
 
-  it("a lock it cannot read, or nothing to pay, gives no amount and never the full one", () => {
-    expect(requestRefundMinor({ mode: "manual" }, 22_900n)).toBeNull();
-    expect(requestRefundMinor({ ...full, lockedPercent: 75 }, 22_900n)).toBeNull();
-    expect(requestRefundMinor(manualLockSnapshot(1, UNTIL), 10n)).toBeNull();
-    for (const p of [null, 0n, -1n]) expect(requestRefundMinor(full, p)).toBeNull();
+  it("a manual one owes the percent TravelDesk returns: not known before it is recorded, also at 100%", () => {
+    expect(requestRefundMinor(manualLockSnapshot(75, UNTIL), 22_900n)).toBeNull();
+    expect(requestRefundMinor(manualLockSnapshot(100, null), 22_900n)).toBeNull();
+    expect(requestRefundMinor(returned(75, 40), 22_900n)).toBe(9_160n);
+    expect(requestRefundMinor(returned(75, 75), 22_900n)).toBe(17_175n);
+    expect(requestRefundMinor(returned(100, 50), 101n)).toBe(50n);
+    expect(requestRefundMinor(returned(100, 0), 22_900n)).toBe(0n);
+  });
+
+  it("a record it cannot trust, or a payable it cannot tell, is never read as nothing owed", () => {
+    expect(requestRefundMinor(returned(75, 76), 22_900n)).toBeNull();
+    expect(requestRefundMinor({ mode: "manual", returnedPercent: 0 }, 22_900n)).toBeNull();
+    for (const p of [null, 0n]) expect(requestRefundMinor(returned(75, 0), p)).toBeNull();
+  });
+});
+
+describe("withoutLateReads", () => {
+  it("a new request does not take over what was recorded on the ended one", () => {
+    const at = new Date(UNTIL);
+    const ended = { ...full, ...manualLockSnapshot(100, null), ...handedOverSnapshot(at), ...returnedSnapshot(100, "staff-1", at) };
+    expect(withoutLateReads(ended)).toEqual({ ...full, ...manualLockSnapshot(100, null) });
+    expect(requestRefundMinor(withoutLateReads(ended), 22_900n)).toBeNull();
   });
 });
 

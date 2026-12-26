@@ -103,7 +103,7 @@ describe("recovery and cancellation events are allowlisted (b7a8ea0)", () => {
   it("every listed recovery.* and cancellation.* name is emitted somewhere", () => {
     const emitted = new Set(calls.map((c) => c.name));
     expect(LISTED.filter((n) => !emitted.has(n))).toEqual([]);
-    expect(LISTED.length).toBe(18);
+    expect(LISTED.length).toBe(19);
   });
 
   it("no log.* call uses a recovery.* or cancellation.* name any more", () => {

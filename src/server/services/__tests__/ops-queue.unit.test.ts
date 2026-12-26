@@ -43,28 +43,29 @@ describe("ops queue helpers", () => {
     const manual = { reasonCode: "manual_supplier_cancel" };
     expect(cancellationReason({ ...manual, status: "requested" }, "confirmed")).toBe("Ask TravelDesk to cancel it by hand");
     expect(cancellationReason({ ...manual, status: "requested" }, "cancelled")).toBeNull();
-    expect(cancellationReason({ status: "requested", reasonCode: "cancelled_after_end" }, "confirmed")).toBe("TravelDesk shows it cancelled now. Check with TravelDesk to start the refund");
+    expect(cancellationReason({ status: "requested", reasonCode: "cancelled_after_end" }, "confirmed")).toBe("TravelDesk shows it cancelled now. Record what TravelDesk returns, then check with TravelDesk. No refund starts before both");
     for (const status of ["refund_pending", "refunded", "refused"]) {
       expect(cancellationReason({ ...manual, status }, "cancelled"), status).toBeNull();
       expect(cancellationReason({ status, reasonCode: "cancelled_after_end" }, "cancelled"), status).toBeNull();
       expect(cancellationReason({ status, reasonCode: "cancel_near_deadline" }, "cancelled"), status).toBeNull();
       expect(cancellationReason({ status, reasonCode: "cancel_near_start" }, "cancelled"), status).toBeNull();
     }
-    // A refund that is lower than it may have to be says by how much, also once it is paid.
-    const short = { reasonCode: "refund_short_of_full_cancel", eligibility: { mode: "manual", lockedPercent: 75, lockedStepUntilUtc: null } };
-    for (const status of ["refund_pending", "refunded"]) expect(cancellationReason({ ...short, status }, "cancelled")).toBe("Refund of 75% only. A cancellation with a full refund was sent first. Check if the client is owed the other 25%");
-    expect(cancellationReason({ status: "exception_closed", reasonCode: "replaced_by_full_cancel" }, "confirmed")).toMatch(/^Replaced: TravelDesk made the full cancellation/);
+    // It waits on staff exactly while the booking is cancelled.
+    expect(cancellationReason({ status: "requested", reasonCode: "supplier_return_not_recorded" }, "cancelled")).toBe("TravelDesk shows it cancelled. Record what TravelDesk returns. No refund starts before that");
+    expect(cancellationReason({ status: "refused", reasonCode: "cancelled_no_refund" }, "cancelled")).toBe("Cancelled. TravelDesk returned nothing, so nothing was refunded");
+    // A full cancel was sent before this one: staff ask what came back in all, also once it is paid.
+    const short = { reasonCode: "refund_short_of_full_cancel" };
+    for (const status of ["refund_pending", "refunded"]) expect(cancellationReason({ ...short, status }, "cancelled")).toMatch(/^A cancellation with a full refund was sent before this one\. Ask TravelDesk what it returned in all\./);
+    expect(cancellationReason({ ...short, status: "refund_failed" }, "cancelled")).toMatch(/^The refund was not made here\. Check the payment provider first\. A cancellation/);
+    expect(cancellationReason({ status: "exception_closed", reasonCode: "replaced_by_full_cancel" }, "confirmed")).toMatch(/^Replaced: TravelDesk cancelled it after the first request/);
     // Why a request ended still shows, and so does a code without a label.
     expect(cancellationReason({ status: "refused", reasonCode: "supplier_refused_manual" }, "confirmed")).toBe("TravelDesk refused to cancel");
     expect(cancellationReason({ status: "refunded", reasonCode: "some_code" }, "cancelled")).toBe("some_code");
     expect(cancellationReason({ status: "requested", reasonCode: null }, undefined)).toBeNull();
     expect(cancellationReason({ status: "exception_open", reasonCode: "client_ask_near_deadline" }, "confirmed")).toMatch(/^The client asked to cancel\. Cancel it before free cancellation ends/);
-    expect(cancellationReason({ status: "exception_open", reasonCode: "client_ask_deadline_passed" }, "confirmed")).toMatch(/^The client asked in time, and free cancellation is over now\. Cancel it now/);
+    expect(cancellationReason({ status: "exception_open", reasonCode: "client_ask_deadline_passed" }, "confirmed")).toMatch(/^The client asked in time, and free cancellation is over now\. Have it cancelled by hand now\. The client gets only what TravelDesk returns/);
     for (const reasonCode of ["client_ask_near_deadline", "client_ask_deadline_passed"])
-      for (const state of ["cancelled", "cancel_refused", undefined]) expect(cancellationReason({ status: "exception_open", reasonCode }, state)).toMatch(/the booking has changed since\. Decide what the client gets back/);
-    const question = { status: "exception_open", reasonCode: "asked_in_time_not_cancelled" };
-    expect(cancellationReason(question, "cancel_refused")).toMatch(/but the booking was not cancelled\. Decide what the client gets back/);
-    expect(cancellationReason(question, "cancelled")).toMatch(/TravelDesk now shows the booking cancelled\. Decide what the client gets back/);
+      for (const state of ["cancelled", "cancel_refused", undefined]) expect(cancellationReason({ status: "exception_open", reasonCode }, state)).toMatch(/the booking has changed since\. The client gets only what TravelDesk returns/);
   });
 
   it("labels every state as text with a tone, and falls back to the code for an unknown one", () => {

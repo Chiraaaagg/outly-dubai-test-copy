@@ -27,9 +27,10 @@ export interface DeskCancelFacts {
   checking: boolean;
   /** Without an answer for too long. */
   late: boolean;
-  /** What a manual one pays back. Null for the others, and when it cannot be told. */
+  /** What a manual one pays back: what TravelDesk returns once that is recorded, and until then the most it can be (`upTo`). Null for the others, and when it cannot be told. */
   percent: number | null;
   refundMinor: number | null;
+  upTo: boolean;
   /** `asked` only, and only when the client asked while cancelling was free: when that time ends, and when the activity starts. */
   free: { until: string; start: string } | null;
   at: string;
@@ -70,6 +71,8 @@ export interface DeskOrderFacts {
   refundStarted: boolean;
   /** The newest refund arrived and none is on its way. A cancellation leaves the order's own status as it was sold. */
   refundDone: boolean;
+  /** Cancelled, and TravelDesk returned nothing: there is no refund, and nobody has to act. */
+  noRefund: boolean;
   /** Why the money went back (`customer_remedies.reason`). */
   remedy: string | null;
   items: DeskItemFacts[];
@@ -125,7 +128,10 @@ export type DeskTwist =
   | "refund_due"
   | "cancelling"
   | "cancelled"
+  /** No refund yet. */
   | "cancelled_no_refund"
+  /** No refund at all: TravelDesk returned nothing. */
+  | "nothing_returned"
   | "cancel_refused"
   | "client_asked"
   | "by_hand"
@@ -270,6 +276,7 @@ function orderStage(f: DeskFacts, o: DeskOrderFacts, now: number): DeskStage | n
     if (o.items.some((i) => i.booking === "cancelling")) return stage("not_booked_refunding", "cancelling");
     if (o.items.length > 0 && failed.length === o.items.length) {
       if (o.status === "refunded" || o.refundDone) return stage("not_booked_refunded", "cancelled");
+      if (o.noRefund) return stage("not_booked_refunded", "nothing_returned");
       return o.refundStarted ? stage("not_booked_refunding", "cancelled") : stage("attention", "cancelled_no_refund");
     }
     return stage("attention");
@@ -334,8 +341,8 @@ const RETRY_REFUSALS: ReadonlySet<DeskRefusalCode> = new Set(["read_budget", "su
 const say = (text: string, tone: DeskTone, next: string, rank: number): DeskLabel => ({ text, tone, next, rank });
 
 /**
- * Only operations can cancel for the client. Past the free time OUTLYY may have to pay the difference
- * (doc 32, rule 4a), so the Desk names that time, and says when it is over. It promises no refund.
+ * Only operations can cancel for the client. Past the free time the client gets only what
+ * TravelDesk returns (doc 32, rule 4), so the Desk names that time, and says when it is over. It promises no refund.
  */
 function clientAsked(s: DeskStage, c: DeskLabelContext): DeskLabel {
   const next = !s.freeUntil
@@ -425,6 +432,7 @@ export function labelOf(s: DeskStage, c: DeskLabelContext): DeskLabel {
       if (s.twist === "refund_due") return say("Not booked, refund starting", "warning", "Tell the client the money comes back in full", 1);
       return say("Not booked, refund started", "warning", "Give the client the amount, offer another time", 1);
     case "not_booked_refunded":
+      if (s.twist === "nothing_returned") return say("Cancelled, no refund", "neutral", "TravelDesk returned nothing. Done", 9);
       return s.twist === "cancelled" ? say("Cancelled, refunded", "neutral", "Done", 9) : say("Not booked, refunded", "neutral", "Offer another time or activity", 5);
     case "attention":
       if (s.twist === "cancelled_no_refund") return say("Cancelled, no refund yet", "warning", "Ask operations about the refund", 1);
@@ -537,8 +545,9 @@ const HISTORY: Record<string, string> = {
   "desk.supplier_cancelled": "TravelDesk cancelled the booking",
   "desk.supplier_refused_cancel": "TravelDesk refused the cancellation",
   "desk.cancel_handed_to_staff": "TravelDesk did not cancel it online. Our team asks them to cancel it by hand",
-  "desk.cancelled_after_end": "TravelDesk cancelled it after the request was ended. A manager has to start the refund",
-  "desk.refund_question": "The client asked in time, but the booking was not cancelled. A manager decides about the refund",
+  "desk.cancelled_after_end": "TravelDesk cancelled it after the request was ended. Our team has to record what TravelDesk returns",
+  "desk.supplier_return_recorded": "Recorded what TravelDesk returns",
+  "desk.cancel_closed_no_refund": "TravelDesk returned nothing, so there is no refund",
   "desk.refund_opened": "Refund started",
   "desk.lead_won": "Lead marked as won",
   "desk.delivery_chosen": "Changed how the ticket is given",

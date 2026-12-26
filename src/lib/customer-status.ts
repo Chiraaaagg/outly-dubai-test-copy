@@ -112,13 +112,24 @@ export type CancellationView =
   | { kind: "eligible"; refundMinor: string; currency: "INR" | "AED"; untilUtc: string }
   /**
    * Doc 32: the free window is over and a partial refund step is open. Our team has the operator cancel the booking by
-   * hand (TravelDesk's API cancels at 100% only); the refund starts once that is proven. `untilUtc` is this step's end.
+   * hand (TravelDesk's API cancels at 100% only). `percent` and `refundMinor` are the most that can come back: the client
+   * gets what TravelDesk returns, once that and the cancellation are known. `untilUtc` is this step's end.
    */
   | { kind: "partial"; percent: number; refundMinor: string; currency: "INR" | "AED"; untilUtc: string }
   /** Not cancellable by the customer. `exceptionAllowed` offers a request to our team, which promises nothing. */
   | { kind: "not_eligible"; reason: CancellationIneligibleReason; exceptionAllowed: boolean }
   /** A request exists: show its progress. */
-  | { kind: "requested"; status: CancellationRequestStatus; requestKind: "supported" | "exception"; requestedAt: string; updatedAt: string; partial?: { percent: number; refundMinor: string | null; currency: "INR" | "AED" } | null };
+  | {
+      kind: "requested";
+      status: CancellationRequestStatus;
+      requestKind: "supported" | "exception";
+      requestedAt: string;
+      updatedAt: string;
+      /** Cancelled by hand (doc 32). `upTo`: the most that can come back; otherwise what the operator returns, 0 when that is nothing. */
+      partial?: { percent: number; refundMinor: string | null; currency: "INR" | "AED"; upTo: boolean } | null;
+      /** `status` is `refused`, but the booking is cancelled: the operator returned nothing, so there is no refund. */
+      noRefund?: true;
+    };
 
 export interface CustomerItemStatus {
   orderItemId: string;

@@ -14,11 +14,11 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
   ticket_ready: { title: "You're booked", body: "Your ticket is ready. We'll send it in our WhatsApp chat." },
   cancelling: {
     title: "Your cancellation is in progress",
-    body: "The operator has to confirm it first. Your refund starts after that. Message us if you have a question.",
+    body: "The operator has to confirm it first. If a refund is due, it starts after that. Message us if you have a question.",
   },
   cancel_checking: {
     title: "We're checking your cancellation",
-    body: "The operator hasn't confirmed it yet. If you have a ticket, please don't use it. Your refund starts once they confirm. Message us if you have a question.",
+    body: "The operator hasn't confirmed it yet. If you have a ticket, please don't use it. If a refund is due, it starts once they confirm. Message us if you have a question.",
   },
   not_booked_released: {
     title: "We couldn't book it",
@@ -37,6 +37,10 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
   cancelled: {
     title: "Your booking is cancelled",
     body: "If you have a ticket, please don't use it. Our team is checking if a refund is due. Message us if you have a question.",
+  },
+  cancelled_no_refund: {
+    title: "Your booking is cancelled",
+    body: "The operator returned nothing to us, so there is no refund. If you have a ticket, please don't use it. Message us if you have a question.",
   },
   ended: { title: "This link has ended", body: "Message us for a new one." },
   replaced: { title: "This link was replaced", body: "Use the latest one in our chat." },

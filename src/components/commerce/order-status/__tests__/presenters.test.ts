@@ -236,23 +236,39 @@ describe("cancellation text", () => {
     expect(cancellationProgressText("cancel_unverified", "supported")).not.toMatch(/has cancelled/);
   });
 
-  it("a partial refund (doc 32): the percent and amount in every state, never called cancelled before it is", () => {
-    const partial = { percent: 75, refundMinor: "17175", currency: "AED" as const };
+  it("by hand, before we know what the operator returns: only the most it can be, never as a refund made", () => {
+    const partial = { percent: 75, refundMinor: "17175", currency: "AED" as const, upTo: true };
     for (const s of ["requested", "cancelling", "cancel_unverified", "exception_open"] as const) {
       expect(cancellationProgressText(s, "supported", partial)).toBe(
-        "We have your request. You asked in time for 75% back, AED 171.75. Our team is cancelling this booking with the operator.",
+        "We have your request. Our team is handling the cancellation with the operator. You get back what the operator returns to us, at most 75%, AED 171.75.",
       );
     }
-    expect(cancellationProgressText("refund_pending", "supported", partial)).toBe("The operator has cancelled this booking and your refund has been started: 75% back, AED 171.75.");
-    expect(cancellationProgressText("refunded", "supported", partial)).toBe("The operator has cancelled this booking and your refund has been sent: 75% back, AED 171.75.");
+    for (const s of REQUEST_STATUSES.filter((s) => !["requested", "cancelling", "cancel_unverified", "exception_open"].includes(s))) {
+      expect(cancellationProgressText(s, "supported", partial), s).toBe(cancellationProgressText(s, "supported"));
+      expect(cancellationProgressText(s, "supported", partial), s).not.toMatch(/75|171/);
+    }
     expect(cancellationProgressText("refused", "supported", partial)).toBe("The operator did not accept the cancellation, so your booking stands.");
-    expect(cancellationProgressText("requested", "supported", { ...partial, refundMinor: null })).toContain("for 75% back. Our team");
+    expect(cancellationProgressText("requested", "supported", { ...partial, refundMinor: null })).toContain("at most 75%.");
+  });
+
+  it("by hand, once it is recorded: that share and its amount, and no refund is named when nothing comes back", () => {
+    const partial = { percent: 40, refundMinor: "9160", currency: "AED" as const, upTo: false };
+    expect(cancellationProgressText("requested", "supported", partial)).toBe(
+      "We have your request. Our team is handling the cancellation with the operator. The operator returns 40%, AED 91.60, and you get that back once the cancellation is confirmed.",
+    );
+    expect(cancellationProgressText("refund_pending", "supported", partial)).toBe("The operator has cancelled this booking and your refund has been started: 40%, AED 91.60.");
+    expect(cancellationProgressText("refunded", "supported", partial)).toBe("The operator has cancelled this booking and your refund has been sent: 40%, AED 91.60.");
+    const nothing = { percent: 0, refundMinor: "0", currency: "AED" as const, upTo: false };
+    expect(cancellationProgressText("requested", "supported", nothing)).toBe(
+      "We have your request. Our team is handling the cancellation with the operator. The operator returns nothing to us, so there is no refund.",
+    );
+    expect(cancellationProgressText("refused", "supported", nothing, true)).toBe("The operator has cancelled this booking and returned nothing to us, so there is no refund.");
   });
 
   it("without a partial refund, and for a request to our team, every sentence stays as it was", () => {
     for (const s of REQUEST_STATUSES) {
       expect(cancellationProgressText(s, "supported", null)).toBe(cancellationProgressText(s, "supported"));
-      expect(cancellationProgressText(s, "exception", { percent: 75, refundMinor: "17175", currency: "AED" })).toBe(cancellationProgressText(s, "exception"));
+      expect(cancellationProgressText(s, "exception", { percent: 75, refundMinor: "17175", currency: "AED", upTo: true })).toBe(cancellationProgressText(s, "exception"));
     }
     expect(cancellationProgressText("requested", "supported")).toBe("We have your cancellation request and are sending it to the operator.");
   });

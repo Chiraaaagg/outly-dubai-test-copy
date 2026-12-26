@@ -97,10 +97,10 @@ describe("readRefundSteps", () => {
 describe("freeCancellationCopy with steps", () => {
   it("says the ticket's steps in Dubai time", () => {
     expect(freeCancellationCopy(FULL, steps(TICKET))).toBe(
-      "Free cancellation until Sat 9 Jan 2027, 21:00 Dubai time. Then 75% back until Sun 10 Jan 2027, 21:00, then 50% back until Mon 11 Jan 2027, 21:00. After that, no refund.",
+      "Free cancellation until Sat 9 Jan 2027, 21:00 Dubai time. Then up to 75% back until Sun 10 Jan 2027, 21:00, then up to 50% back until Mon 11 Jan 2027, 21:00. After that, no refund.",
     );
     expect(freeCancellationCopy(null, steps(TICKET))).toBe(
-      "If you cancel, you get 75% back until Sun 10 Jan 2027, 21:00, then 50% back until Mon 11 Jan 2027, 21:00, Dubai time. After that, no refund.",
+      "If you cancel, you get up to 75% back until Sun 10 Jan 2027, 21:00, then up to 50% back until Mon 11 Jan 2027, 21:00, Dubai time. After that, no refund.",
     );
   });
   it("keeps the old words when there are none", () => {

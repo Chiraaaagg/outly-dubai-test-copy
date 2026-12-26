@@ -104,7 +104,7 @@ export function partialRefundMinor(payableMinor: bigint, percent: number): bigin
   return payableMinor <= 0n ? 0n : (payableMinor * BigInt(percent)) / 100n;
 }
 
-/** "75% back until Y, then 50% back until Z", each deadline worded by the caller. */
+/** "up to 75% back until Y, then up to 50% back until Z", each deadline worded by the caller. The client gets what the operator returns, so each percent is a most. */
 export function refundStepsPhrase(steps: readonly RefundStep[], when: (untilUtc: string) => string): string {
-  return steps.map((s) => `${s.percent}% back until ${when(s.untilUtc)}`).join(", then ");
+  return steps.map((s) => `up to ${s.percent}% back until ${when(s.untilUtc)}`).join(", then ");
 }

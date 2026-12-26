@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PAY_STATE_TEXT } from "@/components/pay/pay-state";
-import { manualLockSnapshot } from "@/server/services/manual-cancellation";
+import { manualLockSnapshot, returnedSnapshot } from "@/server/services/manual-cancellation";
 import { cancelRefusedOf, paidStateOf } from "../desk-pay-link.service";
 
 type Order = Parameters<typeof paidStateOf>[0];
@@ -9,7 +9,7 @@ const order = (saga: string, bookings: { state: string; confirmed?: boolean; req
   ({
     status: "paid",
     paymentSaga: { state: saga, payment: { gatewayPaymentId: "zz", authorizedAt: new Date(), capturedMinor: 62_500n, refundedMinor: 0n, refunds: [{ status: "pending" }] } },
-    items: bookings.map((b) => ({ cancellationRequests: b.request ? [{ eligibility: b.percent ? manualLockSnapshot(b.percent, null) : {} }] : [], supplierBookings: [{ state: b.state, confirmedAt: new Date(), events: b.confirmed ? [{ id: "zz" }] : [] }] })),
+    items: bookings.map((b) => ({ cancellationRequests: b.request ? [{ status: "requested", eligibility: b.percent ? manualLockSnapshot(b.percent, null) : {} }] : [], supplierBookings: [{ state: b.state, confirmedAt: new Date(), events: b.confirmed ? [{ id: "zz" }] : [] }] })),
   }) as unknown as Order;
 
 describe("an open cancellation on the payment page (doc 32)", () => {
@@ -55,6 +55,36 @@ describe("a cancelled booking on the payment page (doc 32)", () => {
     o.paymentSaga!.payment!.refunds = [];
     expect(paidStateOf(o, false)).toBe("cancelled");
     expect(PAY_STATE_TEXT.cancelled.body).not.toMatch(/started/);
+  });
+
+  it("by hand, while nobody knows what TravelDesk returns: cancelled, and no refund is promised", () => {
+    for (const percent of [100, 75]) {
+      const o = order("fulfilled", [{ state: "cancelled", confirmed: true, request: true, percent }]);
+      o.paymentSaga!.payment!.refunds = [];
+      expect(paidStateOf(o, true), String(percent)).toBe("cancelled");
+    }
+    // An ordinary one gets its full refund by itself, in a moment.
+    const api = order("fulfilled", [{ state: "cancelled", confirmed: true, request: true }]);
+    api.paymentSaga!.payment!.refunds = [];
+    expect(paidStateOf(api, true)).toBe("cancelling");
+  });
+
+  it("with nothing returned: there is no refund, and it says so; a refund made by hand since then wins", () => {
+    const o = order("fulfilled", [{ state: "cancelled", confirmed: true }]);
+    o.items[0].cancellationRequests = [{ status: "refused", eligibility: { ...manualLockSnapshot(75, null), ...returnedSnapshot(0, "staff-1", new Date()) } }];
+    expect(paidStateOf(o, true)).toBe("cancelled_refunding");
+    o.paymentSaga!.payment!.refunds = [];
+    expect(paidStateOf(o, true)).toBe("cancelled_no_refund");
+    expect(PAY_STATE_TEXT.cancelled_no_refund.body).toMatch(/there is no refund/);
+    // Not while another activity of the order stands.
+    const two = order("fulfilled", [{ state: "confirmed", confirmed: true }, { state: "cancelled", confirmed: true }]);
+    two.items[1].cancellationRequests = o.items[0].cancellationRequests;
+    two.paymentSaga!.payment!.refunds = [];
+    expect(paidStateOf(two, true)).toBe("ticket_ready");
+  });
+
+  it("no text about an open cancellation promises a refund", () => {
+    for (const s of ["cancelling", "cancel_checking"] as const) expect(PAY_STATE_TEXT[s].body, s).toMatch(/If a refund is due/);
   });
 
   it("that was confirmed first is cancelled, with no word of a full refund", () => {

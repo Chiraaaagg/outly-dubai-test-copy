@@ -43,10 +43,15 @@ describe("the open cancellation of an item (doc 32)", () => {
     } as unknown as Parameters<typeof orderFactsOf>[0]);
   const manual = { mode: "manual", lockedPercent: 75, lockedStepUntilUtc: "2026-12-25T06:00:00.000Z" };
 
-  it("manual: the promised percent, and the amount of what the client paid for it", () => {
+  it("manual: the most it can be until it is recorded, then what TravelDesk returns, of what the client paid for it", () => {
     const facts = cancelOf({ eligibility: manual, attentionRequiredAt: at });
-    expect(facts.items[0].cancel).toEqual({ kind: "waiting", manual: true, checking: false, late: false, percent: 75, refundMinor: 25_200, free: null, at: at.toISOString() });
+    expect(facts.items[0].cancel).toEqual({ kind: "waiting", manual: true, checking: false, late: false, percent: 75, refundMinor: 25_200, upTo: true, free: null, at: at.toISOString() });
     expect(facts.changedAt).toBe(at.toISOString());
+    expect(cancelOf({ eligibility: { ...manual, returnedPercent: 40 } }).items[0].cancel).toMatchObject({ percent: 40, refundMinor: 13_440, upTo: false });
+    // Nothing comes back: that is an amount too, not "unknown".
+    expect(cancelOf({ eligibility: { ...manual, returnedPercent: 0 } }).items[0].cancel).toMatchObject({ percent: 0, refundMinor: 0, upTo: false });
+    // A record above the lock is none.
+    expect(cancelOf({ eligibility: { ...manual, returnedPercent: 80 } }).items[0].cancel).toMatchObject({ percent: 75, refundMinor: 25_200, upTo: true });
   });
 
   it("by hand at 100%: being checked when a cancel was sent before, waiting when the client asked in time", () => {
@@ -60,7 +65,7 @@ describe("the open cancellation of an item (doc 32)", () => {
   });
 
   it("ordinary: no number, and late once it is flagged", () => {
-    expect(cancelOf({}).items[0].cancel).toMatchObject({ kind: "waiting", manual: false, late: false, percent: null, refundMinor: null });
+    expect(cancelOf({}).items[0].cancel).toMatchObject({ kind: "waiting", manual: false, late: false, percent: null, refundMinor: null, upTo: false });
     expect(cancelOf({ status: "cancel_unverified", attentionRequiredAt: at }).items[0].cancel).toMatchObject({ late: true });
   });
 
@@ -121,7 +126,7 @@ describe("the time of the confirmation", () => {
 });
 
 describe("the refund of a cancelled booking", () => {
-  const facts = (refundedMinor: bigint, refunds: string[], requests: { kind: string; status: string }[] = [], flag: string | null | undefined = undefined) =>
+  const all = (refundedMinor: bigint, refunds: string[], requests: { kind: string; status: string }[] = [], flag: string | null | undefined = undefined) =>
     orderFactsOf({
       id: "o1",
       status: "confirmed",
@@ -131,7 +136,8 @@ describe("the refund of a cancelled booking", () => {
       items: [{ cancellationRequests: requests.map((r) => ({ ...r, requestedVia: "staff", eligibility: null, attentionRequiredAt: null, createdAt: new Date(0) })), supplierBookings: [{ state: "cancelled", attentionRequiredAt: flag === undefined ? null : new Date(0), errorCode: flag ?? null, events: [], documents: [] }] }],
       staffAuthorisations: [],
       remedies: [],
-    } as unknown as Parameters<typeof orderFactsOf>[0]).refundDone;
+    } as unknown as Parameters<typeof orderFactsOf>[0]);
+  const facts = (...a: Parameters<typeof all>) => all(...a).refundDone;
   const given = (refundedMinor: bigint, ...refunds: string[]) => facts(refundedMinor, refunds);
   const done = (...refunds: string[]) => given(refunds.includes("succeeded") ? 50n : 0n, ...refunds);
 
@@ -159,5 +165,17 @@ describe("the refund of a cancelled booking", () => {
     for (const code of ["refund_short_of_full_cancel", "cancelled_after_refusal"]) expect(facts(50n, ["succeeded"], [closed], code), code).toBe(false);
     // A flag left from a cancel that was unclear at first says nothing about the money.
     expect(facts(100n, ["succeeded"], [closed], null)).toBe(true);
+  });
+
+  it("is never coming when TravelDesk returned nothing, unless a person still decides", () => {
+    // Read with these states only: `refused` is the close with nothing returned (DESK_ORDER_SELECT).
+    const nothing = { kind: "supported", status: "refused" };
+    expect(all(0n, [], [nothing])).toMatchObject({ noRefund: true, refundDone: false });
+    expect(all(0n, [], [{ kind: "exception", status: "exception_open" }, nothing])).toMatchObject({ noRefund: true });
+    for (const code of ["refund_short_of_full_cancel", "cancelled_after_refusal"]) expect(all(0n, [], [nothing], code).noRefund, code).toBe(false);
+    // Beside another item's refund: that one says how it ends.
+    expect(all(50n, ["succeeded"], [nothing, { kind: "supported", status: "refunded" }])).toMatchObject({ noRefund: false, refundDone: true });
+    expect(all(50n, ["accepted"], [nothing, { kind: "supported", status: "refund_pending" }])).toMatchObject({ noRefund: false, refundDone: false });
+    for (const none of [[], [{ kind: "supported", status: "requested" }], [{ kind: "exception", status: "exception_open" }]]) expect(all(0n, [], none).noRefund).toBe(false);
   });
 });

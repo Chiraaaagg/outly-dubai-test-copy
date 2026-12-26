@@ -1,5 +1,6 @@
 import type { OrderStatus, Prisma, SupplierBookingState } from "@prisma/client";
 import { BOOKING_STANDS, WAS_CONFIRMED, bookingStands } from "../services/booking-stands";
+import { CANCELLED_NO_REFUND_REASON } from "../services/manual-cancellation";
 import type { BookingStateFilter } from "./after-sale-contracts";
 import type { DeskTone } from "./contracts";
 import { CANCEL_WAITING } from "./desk-pay-link.service";
@@ -33,7 +34,7 @@ export const ITEM_STATE_SELECT = {
     orderBy: { attempt: "desc" },
     select: { state: true, attentionRequiredAt: true, pickupTimeMinutes: true, events: WAS_CONFIRMED, documents: { select: { kind: true, status: true, validatedAt: true } } },
   },
-  cancellationRequests: { select: { kind: true, status: true, requestedVia: true, closedAt: true, attentionRequiredAt: true } },
+  cancellationRequests: { select: { kind: true, status: true, reasonCode: true, requestedVia: true, closedAt: true, attentionRequiredAt: true } },
   changeRequests: { where: { status: "open" }, select: { id: true } },
   refunds: { select: { status: true } },
 } satisfies Prisma.OrderItemSelect;
@@ -257,5 +258,6 @@ function cancelledWords(f: StateFacts): [string, DeskTone] {
   const request = (status: string) => f.cancellationRequests.some((r) => r.status === status);
   if (has(["refund_pending", "release_pending"], saga) || request("refund_pending") || f.refunds.some((r) => has(["requested", "accepted", "unknown"], r.status))) return [`${what}, refund on its way`, "warning"];
   if (request("refunded") || f.refunds.some((r) => r.status === "succeeded")) return back;
+  if (f.cancellationRequests.some((r) => r.status === "refused" && r.reasonCode === CANCELLED_NO_REFUND_REASON)) return ["Cancelled, no refund", "neutral"];
   return [`${what}, no refund yet`, "warning"];
 }

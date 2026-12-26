@@ -20,7 +20,7 @@ import { cancelRequested, PAYMENT_CANCELLED } from "../payments/staff-authorisat
 import type { UnitDefinition } from "../quotes/contracts";
 import { bookingStands, WAS_CONFIRMED } from "../services/booking-stands";
 import { documentService } from "../services/document.service";
-import { cancelMayHaveLanded } from "../services/manual-cancellation";
+import { cancelMayHaveLanded, CANCELLED_NO_REFUND_REASON, readManualLock } from "../services/manual-cancellation";
 import { FX_INR_PER_AED_SETTING_KEY, fxInputSchema } from "../services/margin.service";
 import { maskEmail, paxLabel } from "../services/order-status.service";
 import {
@@ -224,8 +224,12 @@ const LINK_ORDER_SELECT = {
   },
   items: {
     select: {
-      // Open, and not answered by the operator yet. A request to our team alone cancels nothing.
-      cancellationRequests: { where: { kind: "supported", closedAt: null, status: { in: CANCEL_WAITING } }, take: 1, select: { eligibility: true } },
+      // Open, and not answered by the operator yet, or ended with nothing returned: never both. A request to our team alone cancels nothing.
+      cancellationRequests: {
+        where: { kind: "supported", OR: [{ closedAt: null, status: { in: CANCEL_WAITING } }, { status: "refused", reasonCode: CANCELLED_NO_REFUND_REASON }] },
+        take: 1,
+        select: { status: true, eligibility: true },
+      },
       supplierBookings: { orderBy: { attempt: "desc" }, take: 1, select: { state: true, events: WAS_CONFIRMED } },
     },
   },
@@ -274,16 +278,23 @@ export function paidStateOf(o: Pick<LinkOrder, "status" | "paymentSaga" | "items
   const refunding: PayLinkState = wasBooked ? "cancelled_refunding" : "not_booked_refunded";
   if (saga === "refund_pending" || saga === "refunded") return refunding;
 
+  const refundStarted = o.status === "refunded" || (payment?.refundedMinor ?? 0n) > 0n || Boolean(payment?.refunds.some((r) => r.status !== "failed"));
+  // The operator cancelled it and returned nothing. A refund our team made by hand since then wins.
+  const nothingBack = (r: { status: string }) => r.status === "refused";
+  if (!refundStarted && o.items.length > 0 && o.items.every((i) => i.cancellationRequests.some(nothingBack))) return "cancelled_no_refund";
+  const waiting = o.items.flatMap((i) => i.cancellationRequests.filter((r) => !nothingBack(r)).map((r) => ({ ...r, booking: i.supplierBookings[0]?.state })));
+  // Cancelled by hand: the refund waits until our team knows what the operator returns, so none is promised.
+  if (!refundStarted && wasBooked && waiting.some((r) => r.booking === "cancelled" && readManualLock(r.eligibility))) return "cancelled";
+
   // Also while the operator's answer is unclear, or the refund has not started yet. A cancellation that was sent and did not
   // show may have been made already: the client must not use the ticket.
-  if (o.items.some((i) => i.cancellationRequests.some((r) => cancelMayHaveLanded(r.eligibility)))) return "cancel_checking";
-  if (o.items.some((i) => i.cancellationRequests.length > 0 || CANCELLING.has(i.supplierBookings[0]?.state ?? ""))) return "cancelling";
+  if (waiting.some((r) => cancelMayHaveLanded(r.eligibility))) return "cancel_checking";
+  if (waiting.length > 0 || o.items.some((i) => CANCELLING.has(i.supplierBookings[0]?.state ?? ""))) return "cancelling";
 
   const held = o.items.filter(heldOf).length;
   const failed = o.items.filter((i) => NOT_BOOKED.has(i.supplierBookings[0]?.state ?? "")).length;
   if (held > 0 && held + failed === o.items.length) return ticketsIssued ? "ticket_ready" : "booked";
 
-  const refundStarted = o.status === "refunded" || (payment?.refundedMinor ?? 0n) > 0n || Boolean(payment?.refunds.some((r) => r.status !== "failed"));
   if (refundStarted) return refunding;
   // An admin closed a stopped order after its money was cleared.
   if (o.status === "cancelled") return back;

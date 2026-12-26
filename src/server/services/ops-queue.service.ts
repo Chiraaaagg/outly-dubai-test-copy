@@ -4,7 +4,7 @@ import { z } from "zod";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
 import { Errors } from "../lib/errors";
 import { env } from "../lib/env";
-import { hmacFor, sha256Hex } from "../lib/crypto";
+import { sha256Hex } from "../lib/crypto";
 import { auditFieldChanges } from "../lib/audit";
 import { hasPermission, requirePermission, type Actor } from "../lib/actor";
 import type { Permission } from "../lib/permissions";
@@ -14,9 +14,9 @@ import { TravelDeskDocumentSource } from "../suppliers/traveldesk/traveldesk.doc
 import { traveldeskConfigFrom } from "../suppliers/traveldesk/traveldesk.config";
 import type { PrivilegedOperation } from "../suppliers/booking-port";
 import { APPROVAL_TTL_MS, approvalService, OPERATION_PERMISSION, privilegedPayloadHash, type ApprovalEnvironment } from "./approval.service";
-import { askAboutRefund, cancellationService, evaluateCancellation, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
+import { cancellationService, evaluateCancellation, evidenceHashOf, isDeskItem, loadCancellationFacts, refundSettledElsewhere, revokeCheckoutAccessIfOrderEnded, STAFF_CANCELLATION_REFUSAL_TEXT, staffCancellationRefusal, type CancellationService } from "./cancellation.service";
 import { BOOKING_STANDS, BOOKING_STANDS_SQL } from "./booking-stands";
-import { ASKED_IN_TIME_REASON, CANCELLED_AFTER_END_REASON, CANCELLED_AFTER_REFUSAL_REASON, CLIENT_ASK_DEADLINE_PASSED_REASON, CLIENT_ASK_NEAR_DEADLINE_REASON, clientAskedWhileFree, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, readManualLock, REPLACED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
+import { CANCELLED_AFTER_END_REASON, CANCELLED_AFTER_REFUSAL_REASON, CANCELLED_NO_REFUND_REASON, CLIENT_ASK_DEADLINE_PASSED_REASON, CLIENT_ASK_NEAR_DEADLINE_REASON, lateCancelFound, MANUAL_CANCEL_REASON, MANUAL_CLOSED_REASON, MANUAL_REFUSED_REASON, maxRefundMinor, readManualLock, readReturned, REPLACED_REASON, RETURN_NOT_RECORDED_REASON, SHORT_REFUND_REASON, REFUND_MISMATCH_REASON, REFUND_OUTSIDE_REASON, REFUND_REFERENCE_REASON, requestRefundMinor } from "./manual-cancellation";
 import { documentService, type DocumentDeps } from "./document.service";
 import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booking.service";
 
@@ -174,6 +174,8 @@ const LABELS: Record<string, { label: string; tone: QueueTone }> = {
   "cancellation_request:cancel_unverified": { label: "Cancel not verified", tone: "danger" },
   "cancellation_request:refund_pending": { label: "Refund pending", tone: "info" },
   "cancellation_request:refunded": { label: "Refunded", tone: "success" },
+  // Stored as `refused`: the booking is cancelled and the operator returned nothing.
+  [`cancellation_request:${CANCELLED_NO_REFUND_REASON}`]: { label: "Cancelled, no refund", tone: "neutral" },
   "cancellation_request:refused": { label: "Cancellation refused", tone: "neutral" },
   "cancellation_request:refund_failed": { label: "Refund failed", tone: "danger" },
   "cancellation_request:exception_open": { label: "Exception request open", tone: "accent" },
@@ -295,6 +297,8 @@ export const REFETCH_REASONS = ["customer_reported", "content_wrong", "missing_p
 export type RefetchReason = (typeof REFETCH_REASONS)[number];
 
 export const EVIDENCE_MAX = 120;
+/** A staff evidence reference as typed; only its keyed hash is kept (`evidenceHashOf`). */
+export const evidenceField = z.string().trim().min(3, "Give an evidence reference").max(EVIDENCE_MAX, `At most ${EVIDENCE_MAX} characters`);
 
 /**
  * Supplier booking states whose attention flag holds an automatic money step
@@ -335,7 +339,7 @@ export const resolutionInputSchema = z.discriminatedUnion("action", [
       target: z.enum(ATTENTION_TARGETS),
       targetId: z.uuid(),
       reasonCode: z.enum(CLEAR_REASONS),
-      evidence: z.string().trim().min(3, "Give an evidence reference").max(EVIDENCE_MAX, `At most ${EVIDENCE_MAX} characters`),
+      evidence: evidenceField,
     })
     .strict(),
   z
@@ -343,7 +347,7 @@ export const resolutionInputSchema = z.discriminatedUnion("action", [
       action: z.literal("close_exception"),
       targetId: z.uuid(),
       outcome: z.enum(EXCEPTION_OUTCOMES),
-      evidence: z.string().trim().min(3, "Give an evidence reference").max(EVIDENCE_MAX, `At most ${EVIDENCE_MAX} characters`),
+      evidence: evidenceField,
     })
     .strict(),
   z
@@ -351,7 +355,7 @@ export const resolutionInputSchema = z.discriminatedUnion("action", [
       action: z.literal("close_refund_failed"),
       targetId: z.uuid(),
       outcome: z.enum(REFUND_FAILED_OUTCOMES),
-      evidence: z.string().trim().min(3, "Give an evidence reference").max(EVIDENCE_MAX, `At most ${EVIDENCE_MAX} characters`),
+      evidence: evidenceField,
     })
     .strict(),
   z
@@ -359,7 +363,7 @@ export const resolutionInputSchema = z.discriminatedUnion("action", [
       action: z.literal("close_manual_request"),
       targetId: z.uuid(),
       outcome: z.enum(MANUAL_CLOSE_OUTCOMES),
-      evidence: z.string().trim().min(3, "Give an evidence reference").max(EVIDENCE_MAX, `At most ${EVIDENCE_MAX} characters`),
+      evidence: evidenceField,
     })
     .strict(),
 ]);
@@ -610,17 +614,18 @@ function notificationSource(v: Viewer, where: Prisma.NotificationWhereInput): So
 const CANCELLATION_REASON_LABEL: Record<string, string> = {
   [MANUAL_CANCEL_REASON]: "Ask TravelDesk to cancel it by hand",
   [MANUAL_REFUSED_REASON]: "TravelDesk refused to cancel",
-  [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Check with TravelDesk to start the refund",
-  [ASKED_IN_TIME_REASON]: "The client asked in time for a full refund, but the booking was not cancelled. Decide what the client gets back, then tell the client",
-  [CLIENT_ASK_NEAR_DEADLINE_REASON]: "The client asked to cancel. Cancel it before free cancellation ends, or OUTLYY may have to pay the difference. If you cannot cancel it here, a manager must ask TravelDesk by hand",
-  [CLIENT_ASK_DEADLINE_PASSED_REASON]: "The client asked in time, and free cancellation is over now. Cancel it now for the full refund: OUTLYY may have to pay the difference. If you cannot cancel it here, a manager decides what the client gets back",
-  [REPLACED_REASON]: "Replaced: TravelDesk made the full cancellation, so the request for the full refund goes on instead",
-  [SHORT_REFUND_REASON]: "Refund is lower than the full one. A cancellation with a full refund was sent first. Check if the client is owed the rest",
-  [CANCELLED_AFTER_REFUSAL_REASON]: "TravelDesk now shows this booking cancelled. Check what the client is owed, then tell the client",
+  [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Record what TravelDesk returns, then check with TravelDesk. No refund starts before both",
+  [RETURN_NOT_RECORDED_REASON]: "TravelDesk shows it cancelled. Record what TravelDesk returns. No refund starts before that",
+  [CANCELLED_NO_REFUND_REASON]: "Cancelled. TravelDesk returned nothing, so nothing was refunded",
+  [CLIENT_ASK_NEAR_DEADLINE_REASON]: "The client asked to cancel. Cancel it before free cancellation ends. After that the client gets only what TravelDesk returns, which may be nothing",
+  [CLIENT_ASK_DEADLINE_PASSED_REASON]: "The client asked in time, and free cancellation is over now. Have it cancelled by hand now. The client gets only what TravelDesk returns",
+  [REPLACED_REASON]: "Replaced: TravelDesk cancelled it after the first request, so that request goes on instead",
+  [SHORT_REFUND_REASON]: "A cancellation with a full refund was sent before this one. Ask TravelDesk what it returned in all. If that is more than was recorded, the client is owed the rest",
+  [CANCELLED_AFTER_REFUSAL_REASON]: "TravelDesk now shows this booking cancelled. Ask TravelDesk what it returned. The client gets the same share. Then tell the client",
   [REFUND_OUTSIDE_REASON]: "Money was already refunded at the payment provider",
   cancel_near_deadline: "Cancellation deadline is close",
   cancel_near_start: "Activity starts soon",
-  refund_lock_unreadable: "The promised refund cannot be read",
+  refund_lock_unreadable: "The most the client can get cannot be read",
   refund_waits_for_other: "Refund waits for another refund on this payment",
   refund_provider_unreadable: "Refund waits: the payment provider cannot be read",
   [REFUND_MISMATCH_REASON]: "This payment does not match our payment account. Look it up in the provider's dashboard",
@@ -637,17 +642,13 @@ const bookingReasonText = (b: { errorCode: string | null; attentionRequiredAt: D
 const WAITING_REASONS: readonly string[] = [MANUAL_CANCEL_REASON, CANCELLED_AFTER_END_REASON, "cancel_near_deadline", "cancel_near_start"];
 
 /** The reason staff read beside a cancellation request, or null when there is none, or none that still counts. */
-export function cancellationReason(c: { status: string; reasonCode: string | null; eligibility?: unknown }, bookingState: string | undefined): string | null {
+export function cancellationReason(c: { status: string; reasonCode: string | null }, bookingState: string | undefined): string | null {
   if (!c.reasonCode) return null;
-  const percent = c.reasonCode === SHORT_REFUND_REASON ? readManualLock(c.eligibility)?.percent : null;
-  // Refused, so the code above took the place of why. The provider may show money that already went back.
-  if (percent && c.status === "refund_failed") return `The ${percent}% refund was not made here. Check the payment provider first. A cancellation with a full refund was sent before it, so also check if the client is owed the other ${100 - percent}%`;
-  if (percent) return `Refund of ${percent}% only. A cancellation with a full refund was sent first. Check if the client is owed the other ${100 - percent}%`;
-  // Found cancelled after the question was asked: what the client gets back is still for a manager to say.
-  if (c.reasonCode === ASKED_IN_TIME_REASON && bookingState === "cancelled") return "The client asked in time for a full refund, and TravelDesk now shows the booking cancelled. Decide what the client gets back, then tell the client";
+  // Refused, so this code took the place of why. The provider may show money that already went back.
+  if (c.reasonCode === SHORT_REFUND_REASON && c.status === "refund_failed") return `The refund was not made here. Check the payment provider first. ${CANCELLATION_REASON_LABEL[SHORT_REFUND_REASON]}`;
   // The booking changed after the flag, so there may be nothing left to cancel.
   if ([CLIENT_ASK_NEAR_DEADLINE_REASON, CLIENT_ASK_DEADLINE_PASSED_REASON].includes(c.reasonCode) && bookingState !== "confirmed")
-    return "The client asked in time to cancel, and the booking has changed since. Decide what the client gets back, then tell the client";
+    return "The client asked in time to cancel, and the booking has changed since. The client gets only what TravelDesk returns. Check it, then tell the client";
   const waiting = ["requested", "cancelling", "cancel_unverified"].includes(c.status) && bookingState !== "cancelled";
   if (!waiting && WAITING_REASONS.includes(c.reasonCode)) return null;
   return CANCELLATION_REASON_LABEL[c.reasonCode] ?? c.reasonCode;
@@ -817,7 +818,7 @@ type Plain<T> = T extends bigint ? string : T extends Date ? string : T extends 
 /** What staff may do about cancelling one Desk item, from the stored policy (doc 31 §2.7). Never a supplier figure. */
 type StaffCancellationOffer =
   /** `percent`: 100 in free cancellation, and for a client who asked our team in it; less inside a refund step (doc 32). */
-  /** `byHand`: TravelDesk operations cancel it by hand, in a refund step and for that client. */
+  /** `byHand`: TravelDesk operations cancel it by hand, in a refund step and for that client. Then percent and amount are the most that can come back. */
   /** `fixedByClient`: that time is over by now, but it was open when the client asked our team. */
   | { allowed: true; percent: number; byHand: boolean; refundMinor: string; currency: string; untilUtc: string; fixedByClient: boolean }
   /** `canAskManager`: the exception request ("Send to a manager") is open to them. */
@@ -825,23 +826,19 @@ type StaffCancellationOffer =
 
 /** Instead of "Send to a manager": TravelDesk has answered, and whoever reads this is the manager. */
 const CANCEL_REFUSED_TEXT = "TravelDesk refused to cancel it. The booking and its ticket stand.";
-/** The same, while a manager is asked about a client who asked in time (`askAboutRefund`). */
-const CANCEL_REFUSED_IN_TIME_TEXT = `${CANCEL_REFUSED_TEXT} The client asked in time, so a manager now decides about the refund.`;
 
 /**
  * The cancel offer of each Desk item that has no open request, for staff who
  * hold both permissions the cancel needs. The client's own open request about
  * the booking does not hide it: the staff cancel handles that request, with
- * the step it fixed (`clientAskedAt`). Nor does the question to a manager
- * (`questionItemIds`) hide that TravelDesk refused. Items sold any other way get none:
+ * the step it fixed (`clientAskedAt`). Items sold any other way get none:
  * staff cannot cancel those here. `staffRequest` decides again on the press.
  */
-async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds: ReadonlySet<string>, refusedIds: ReadonlySet<string>, questionItemIds: ReadonlySet<string>, now: Date): Promise<Map<string, StaffCancellationOffer>> {
+async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds: ReadonlySet<string>, refusedIds: ReadonlySet<string>, now: Date): Promise<Map<string, StaffCancellationOffer>> {
   const out = new Map<string, StaffCancellationOffer>();
   if (!hasPermission(actor, "orders.cancel") || !hasPermission(actor, "refunds.initiate")) return out;
   for (const [itemId, facts] of await loadCancellationFacts(orderId)) {
     const open = openItemIds.has(itemId);
-    if (questionItemIds.has(itemId) && facts.booking && refusedIds.has(facts.booking.id)) out.set(itemId, { allowed: false, message: CANCEL_REFUSED_IN_TIME_TEXT, canAskManager: false });
     if (!isDeskItem(facts) || (open && !facts.clientAskedAt)) continue;
     const offer = evaluateCancellation(facts, now, "staff");
     // Not confirmed (or cancelled already): there is nothing to offer. Nor to ask a manager, when the client asked already.
@@ -853,8 +850,28 @@ async function deskCancellationOffers(actor: Actor, orderId: string, openItemIds
   return out;
 }
 
-/** An open manual cancellation (doc 32) as staff see it: what the client was promised, when that step ends (null once it is over), whether TravelDesk already shows it cancelled here, `late`: TravelDesk is known to have cancelled it, and only our check is missing, and `askedInTime`: the client asked while it was free, so OUTLYY pays what TravelDesk keeps. */
-type ManualCancellation = { requestId: string; percent: number | null; refundMinor: string | null; currency: string; stepUntilUtc: string | null; supplierRef: string | null; supplierCancelled: boolean; late: boolean; askedInTime: boolean };
+/**
+ * An open manual cancellation (doc 32) as staff see it. `percent` and
+ * `maxMinor`: the most the client can get, and `payableMinor` what the client
+ * paid for it, to show the amount of a percent before it is recorded.
+ * `returnedPercent` and `returnedMinor`: what a staff member recorded that
+ * TravelDesk returns, null until then. `stepUntilUtc`: when that step ends,
+ * null once it is over. `late`: TravelDesk is known to have cancelled it, and
+ * our check is missing.
+ */
+type ManualCancellation = {
+  requestId: string;
+  percent: number | null;
+  maxMinor: string | null;
+  payableMinor: string | null;
+  returnedPercent: number | null;
+  returnedMinor: string | null;
+  currency: string;
+  stepUntilUtc: string | null;
+  supplierRef: string | null;
+  supplierCancelled: boolean;
+  late: boolean;
+};
 
 /**
  * The manual requests still waiting on TravelDesk, by order item. Built here
@@ -881,13 +898,15 @@ async function manualCancellations(
     out.set(r.orderItemId, {
       requestId: r.id,
       percent: r.lock.percent,
-      refundMinor: requestRefundMinor(r.eligibility, f.payableMinor)?.toString() ?? null,
+      maxMinor: maxRefundMinor(r.eligibility, f.payableMinor)?.toString() ?? null,
+      payableMinor: f.payableMinor?.toString() ?? null,
+      returnedPercent: readReturned(r.eligibility),
+      returnedMinor: requestRefundMinor(r.eligibility, f.payableMinor)?.toString() ?? null,
       currency: f.currency,
       stepUntilUtc: r.lock.stepUntilUtc && Date.parse(r.lock.stepUntilUtc) > now.getTime() ? r.lock.stepUntilUtc : null,
       supplierRef: booking ? (booking.supplierBookingId ?? booking.clientRef) : null,
       supplierCancelled: booking?.state === "cancelled",
       late: lateCancelFound(r),
-      askedInTime: clientAskedWhileFree(r.eligibility),
     });
   }
   return out;
@@ -955,12 +974,11 @@ async function loadOrderDetail(actor: Actor, reference: string, now: Date) {
   ]);
 
   const isDesk = items.some((i) => i.fulfilmentOrigin === "staff_desk");
-  const cancellations = requests.map(({ eligibility, ...c }) => ({ ...c, reason: cancellationReason({ ...c, eligibility }, bookings.find((b) => b.id === c.supplierBookingId)?.state) }));
+  const cancellations = requests.map(({ eligibility: _e, ...c }) => ({ ...c, reason: cancellationReason(c, bookings.find((b) => b.id === c.supplierBookingId)?.state) }));
   const manual = await manualCancellations(order.id, requests, bookings, now);
   const openItemIds = new Set(cancellations.filter((c) => c.closedAt === null).map((c) => c.orderItemId));
   const refusedIds = new Set(standing.filter((b) => b.state === "cancel_refused").map((b) => b.id));
-  const questionItemIds = new Set(requests.filter((c) => c.closedAt === null && c.reasonCode === ASKED_IN_TIME_REASON).map((c) => c.orderItemId));
-  const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, refusedIds, questionItemIds, now) : new Map<string, StaffCancellationOffer>();
+  const offers = isDesk ? await deskCancellationOffers(actor, order.id, openItemIds, refusedIds, now) : new Map<string, StaffCancellationOffer>();
 
   const { leadPhone, sourceInquiryId, ...orderRest } = order as typeof order & { leadName?: string; leadEmail?: string | null };
   const contact = v.pii ? { name: (order as { leadName?: string }).leadName ?? null, phone: leadPhone, email: (order as { leadEmail?: string | null }).leadEmail ?? null, masked: false } : maskedContact(leadPhone);
@@ -1074,10 +1092,6 @@ async function loadTarget(
   }
 }
 
-function evidenceHashOf(evidence: string): string {
-  return hmacFor("lookup", `booking_resolution_evidence:${evidence.trim()}`);
-}
-
 function auditResolution(actor: Actor, action: string, payload: { target: string; targetId: string; orderId?: string | null }, extra: { approvalId?: string; codes?: Record<string, string>; hashes?: Record<string, string>; fields?: string[] } = {}, tx: Tx | typeof prisma = prisma) {
   return auditFieldChanges(
     actor,
@@ -1119,7 +1133,7 @@ async function manualCloseStop(actor: Actor, payload: ResolutionPayload, reads: 
   const read = await reads.readForClose(actor, { orderId: payload.orderId, requestId: payload.targetId });
   if (!read.ok) return "not_open_manual_request";
   switch (read.outcome) {
-    // The booking is marked and its refund goes ahead, exactly as after "Check with TravelDesk".
+    // The booking is marked, and the request goes on exactly as after "Check with TravelDesk".
     case "cancelled":
       return "supplier_shows_cancelled";
     case "still_booked":
@@ -1173,13 +1187,12 @@ async function applyResolution(actor: Actor, approvalId: string, payload: Resolu
       fields = ["attentionRequiredAt", "closedAt", "reasonCode", "status"];
     } else if (payload.action === "close_manual_request") {
       // Doc 32. The request, then its booking, as "Check with TravelDesk" locks them: a cancellation it finds first keeps its refund.
-      const [locked] = await tx.$queryRaw<{ status: string; updated_at: Date; eligibility: unknown; supplier_booking_id: string | null; order_item_id: string }[]>`
-        SELECT "status", "updated_at", "eligibility", "supplier_booking_id", "order_item_id" FROM "cancellation_requests" WHERE "id" = ${payload.targetId}::uuid AND "order_id" = ${payload.orderId}::uuid FOR UPDATE`;
+      const [locked] = await tx.$queryRaw<{ status: string; updated_at: Date; eligibility: unknown; supplier_booking_id: string | null }[]>`
+        SELECT "status", "updated_at", "eligibility", "supplier_booking_id" FROM "cancellation_requests" WHERE "id" = ${payload.targetId}::uuid AND "order_id" = ${payload.orderId}::uuid FOR UPDATE`;
       if (!locked || locked.status !== "requested" || !readManualLock(locked.eligibility) || locked.updated_at.toISOString() !== payload.updatedAt) throw changed();
       const [booking] = await tx.$queryRaw<{ state: string }[]>`SELECT state::text AS state FROM supplier_bookings WHERE id = ${locked.supplier_booking_id}::uuid FOR UPDATE`;
       if (booking?.state === "cancelled") throw changed();
       await tx.cancellationRequest.update({ where: { id: payload.targetId }, data: { status: "refused", closedAt: now, reasonCode: MANUAL_CLOSED_REASON, attentionRequiredAt: null } });
-      await askAboutRefund(tx, actor, { id: payload.targetId, orderId: payload.orderId, orderItemId: locked.order_item_id, supplierBookingId: locked.supplier_booking_id, eligibility: locked.eligibility }, now);
       fields = ["attentionRequiredAt", "closedAt", "reasonCode", "status"];
     } else {
       const where = { id: payload.targetId, orderId: payload.orderId, attentionRequiredAt: new Date(payload.attentionAt) };

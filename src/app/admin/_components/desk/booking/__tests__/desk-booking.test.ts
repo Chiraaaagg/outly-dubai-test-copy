@@ -191,7 +191,7 @@ describe("payment", () => {
 
   it("the words read to the client end once, with and without partial refund steps", () => {
     const refundSteps = { v: 1 as const, basis: "slot_start" as const, startUtc: "2026-12-28T10:00:00.000Z", steps: [{ percent: 75, moreThanHours: 48, untilUtc: "2026-12-26T10:00:00.000Z" }] };
-    expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).toContain("75% back until Sat 26 Dec, 14:00. No refund after.");
+    expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).toContain("p to 75% back until Sat 26 Dec, 14:00. No refund after.");
     expect(text(viewOf("awaiting", { check: check({ refundSteps }) }))).not.toContain("after..");
     expect(text(viewOf("awaiting", { check: check() }))).toContain("Free cancellation until Thu 24 Dec, 14:00.");
   });
@@ -289,14 +289,21 @@ describe("after payment", () => {
   });
 
   it("a waiting cancellation: who acts next and what goes back, with no ticket to print", () => {
-    const out = html(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED" }, bookingHref: "/admin/bookings/OUT-TEST-1" }));
-    const said = text(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED" } }));
+    const out = html(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED", upTo: true }, bookingHref: "/admin/bookings/OUT-TEST-1" }));
+    const said = text(viewOf("cancel_waiting", { promisedRefund: { percent: 75, refundMinor: 25_200, currency: "AED", upTo: true } }));
     expect(said).toContain("Operations asks TravelDesk to cancel it. Wait for the answer.");
-    expect(said).toMatch(/Refund once TravelDesk confirms: 75% ?, AED 252\.00/);
+    expect(said).toMatch(/The client gets what TravelDesk returns, at most 75% ?, AED 252\.00/);
+    // Nothing promised as a sure refund, not even in the words for the client.
+    expect(said).toContain("You get back what they return to us, once they confirm it.");
+    expect(said).not.toContain("Your refund starts");
     expect(said).not.toMatch(/Print ticket|Ticket ready|Check price|not confirmed yet|Open the booking page|[\u2013\u2014]/);
     expect(out).toMatch(/href="\/admin\/bookings\/OUT-TEST-1"[^>]*>Open the booking page/);
     // An ordinary one, or an amount nobody can tell: no number.
-    expect(text(viewOf("cancel_waiting"))).not.toContain("Refund once");
+    expect(text(viewOf("cancel_waiting"))).not.toContain("at most");
+    // Recorded: that share, no longer the most.
+    const recorded = text(viewOf("cancel_waiting", { promisedRefund: { percent: 40, refundMinor: 13_440, currency: "AED", upTo: false } }));
+    expect(recorded).toMatch(/TravelDesk returns 40% ?, AED 134\.40/);
+    expect(recorded).not.toContain("at most");
   });
 
   it("a client who asked to cancel: said above the ticket, which stays", () => {

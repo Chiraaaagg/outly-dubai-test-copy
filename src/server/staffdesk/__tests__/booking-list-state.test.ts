@@ -24,7 +24,7 @@ const booking = (state: Booking["state"], confirmedBefore = state === "confirmed
   documents: [],
   ...more,
 });
-const request = (kind: string, status: string, more: Partial<Request> = {}): Request => ({ kind, status, requestedVia: "customer", closedAt: null, attentionRequiredAt: null, ...more });
+const request = (kind: string, status: string, more: Partial<Request> = {}): Request => ({ kind, status, requestedVia: "customer", reasonCode: null, closedAt: null, attentionRequiredAt: null, ...more });
 
 interface Mix extends Partial<Omit<StateFacts, "order">> {
   orderStatus?: StateFacts["order"]["status"];
@@ -103,6 +103,7 @@ const REQUESTS: Request[][] = [
   [request("supported", "cancel_unverified", { attentionRequiredAt: AT })],
   [request("supported", "refund_failed")],
   [request("supported", "refused", { closedAt: AT })],
+  [request("supported", "refused", { closedAt: AT, reasonCode: "cancelled_no_refund" })],
   [request("exception", "exception_open")],
   [request("exception", "exception_open", { requestedVia: "staff" })],
 ];
@@ -166,6 +167,7 @@ describe("state of a booking", () => {
     ["unknown, money already back", { orderStatus: "refunded", saga: "refunded", supplierBookings: [booking("outcome_unknown", false)] }, "Outcome unknown", "Outcome unknown"],
     ["cancelled, refund started", { supplierBookings: [booking("cancelled", true)], refunds: [{ status: "requested" }] }, "Cancelled, refund started", "Cancelled, refund on its way"],
     ["cancelled, no refund", { supplierBookings: [booking("cancelled", true)] }, "Cancelled, no refund yet", "Cancelled, no refund yet"],
+    ["cancelled, nothing returned", { supplierBookings: [booking("cancelled", true)], cancellationRequests: [request("supported", "refused", { closedAt: AT, reasonCode: "cancelled_no_refund" })] }, "Cancelled, no refund", "Cancelled, no refund"],
     ["cancelled and refunded", { orderStatus: "refunded", supplierBookings: [booking("cancelled", true)] }, "Cancelled, refunded", "Cancelled"],
     ["not supplied, refund started", { orderStatus: "paid", saga: "refund_pending", supplierBookings: [booking("rejected")], refunds: [{ status: "requested" }] }, "Not booked, refund started", "Not booked, refund on its way"],
     ["not supplied, refunded", { orderStatus: "refunded", status: "rejected", saga: "refunded", supplierBookings: [booking("rejected")] }, "Not booked, refunded", "Not booked, refunded"],

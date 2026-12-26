@@ -8,7 +8,7 @@ import { documentService } from "./document.service";
 import { orderAccessService, type OrderAccess } from "./order-access.service";
 import { evaluateCancellation, loadCancellationFacts, serviceStartUtc, type CancellationFacts } from "./cancellation.service";
 import { bookingStands, WAS_CONFIRMED } from "./booking-stands";
-import { readManualLock, requestRefundMinor } from "./manual-cancellation";
+import { CANCELLED_NO_REFUND_REASON, maxRefundMinor, readManualLock, readReturned, requestRefundMinor } from "./manual-cancellation";
 import { ticketFactsForOrder } from "./ticket-facts.service";
 import { codeChannelsAvailable } from "./contact-verification.service";
 import { customerResendAvailability, customerResendTimes, ticketRowDeliveryState, type TicketRowDelivery } from "./notification.service";
@@ -71,13 +71,19 @@ export { customerTimeslot };
  * ------------------------------------------------------------------------ */
 
 
-type PartialRefund = { percent: number; refundMinor: string | null; currency: Currency };
+type PartialRefund = { percent: number; refundMinor: string | null; currency: Currency; upTo: boolean };
 
-/** The refund a manual request locked when it was asked (doc 32), or null: not a manual one, or a lock that cannot be read. */
+/**
+ * What a manual request (doc 32) pays back: what the operator returns once our team recorded it, and until then the most
+ * it can be (`upTo`). Null: not a manual one, or a lock that cannot be read.
+ */
 function partialRefundOf(eligibility: unknown, facts: CancellationFacts | undefined): PartialRefund | null {
-  const percent = readManualLock(eligibility)?.percent;
-  if (!percent || !facts) return null;
-  return { percent, refundMinor: requestRefundMinor(eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency };
+  const most = readManualLock(eligibility)?.percent;
+  if (!most || !facts) return null;
+  const returned = readReturned(eligibility);
+  const upTo = returned === null;
+  const amount = upTo ? maxRefundMinor(eligibility, facts.payableMinor) : requestRefundMinor(eligibility, facts.payableMinor);
+  return { percent: returned ?? most, refundMinor: amount?.toString() ?? null, currency: facts.currency, upTo };
 }
 
 export interface StatusItemSnapshot {
@@ -112,7 +118,18 @@ export interface StatusItemSnapshot {
   refunds: Array<{ status: string; createdAt: Date; updatedAt: Date }>;
   remedies: Array<{ kind: string; status: string; refunded: boolean; updatedAt: Date }>;
   /** The item's latest cancellation or exception request. */
-  request: { kind: "supported" | "exception"; status: CancellationRequestStatus; createdAt: Date; updatedAt: Date; /** Doc 32: what a request made inside a refund step pays back; null for every other one. */ partial?: PartialRefund | null } | null;
+  request: {
+    kind: "supported" | "exception";
+    status: CancellationRequestStatus;
+    createdAt: Date;
+    updatedAt: Date;
+    /** Doc 32: TravelDesk operations cancel it by hand, so its refund waits for what they return. */
+    byHand?: boolean;
+    /** What such a request pays back; null for every other one. */
+    partial?: PartialRefund | null;
+    /** Ended `refused` with the booking cancelled: the operator returned nothing. */
+    noRefund?: boolean;
+  } | null;
   /** Stored policy and payment facts for the cancellation offer; null when there are none. */
   cancellation: CancellationFacts | null;
   /** A `TICKETS_READY` email for this item reached the provider (`sent`, `delivered` or `read`). */
@@ -355,7 +372,7 @@ function itemState(s: StatusSnapshot, item: StatusItemSnapshot, now: Date): Item
   if (req?.kind === "supported") {
     if (req.status === "requested" || req.status === "cancelling" || req.status === "cancel_unverified") return { state: "cancellation_processing", sagaItem: Boolean(saga) };
     if (req.status === "refund_pending") return { state: "refund_processing", sagaItem: Boolean(saga) };
-    if (req.status === "refunded") return { state: "cancelled", sagaItem: Boolean(saga) };
+    if (req.status === "refunded" || req.noRefund) return { state: "cancelled", sagaItem: Boolean(saga) };
     if (req.status === "refund_failed") return { state: "needs_attention", sagaItem: Boolean(saga) };
     // refused: the booking stands; fall through to its normal state.
   }
@@ -561,7 +578,7 @@ function remedyFor(s: StatusSnapshot): { at: string | null; kind: "release" | "r
 
 function cancellationView(item: StatusItemSnapshot, state: CustomerOrderState, now: Date): CancellationView {
   const r = item.request;
-  if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(), ...(r.partial ? { partial: r.partial } : {}) };
+  if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(), ...(r.partial ? { partial: r.partial } : {}), ...(r.noRefund ? { noRefund: true as const } : {}) };
   if (!item.cancellation) return { kind: "none" };
   if (["refunded", "payment_released", "payment_failed", "refund_processing", "cancelled", "awaiting_payment", "completed"].includes(state)) return { kind: "none" };
   return evaluateCancellation(item.cancellation, now);
@@ -655,6 +672,7 @@ function words(
   const remedy = external
     ? " If the operator cannot confirm it, you get the full amount back automatically, as a released hold or a refund."
     : ` ${remedySentence(multiUnsettled ? null : by, multi)}`;
+  const unrefunded = s.items.filter((i) => i.request?.noRefund).length;
   // Owner decision d (24 Nov 2026): after an external hold too short to book online, offer "Send it to our team".
   const handOver = holdUnusable ? " The operator couldn't hold your place long enough to book it online. Send it to our team and they book it with you." : "";
   switch (state) {
@@ -709,7 +727,7 @@ function words(
       return { headline, nextStep };
     }
     case "partially_fulfilled":
-      return { headline: "Part of your order is booked.", nextStep: "Each activity below shows where it stands. Anything not booked is refunded or released automatically." };
+      return { headline: "Part of your order is booked.", nextStep: `Each activity below shows where it stands.${unrefunded ? "" : " Anything not booked is refunded or released automatically."}` };
     case "payment_released":
       return s.saga?.state === "released"
         ? { headline: "The hold on your card has been released. Nothing was charged.", nextStep: `Your bank may take a few days to remove the hold from your statement.${handOver}` }
@@ -717,16 +735,22 @@ function words(
     case "refund_processing":
       return { headline: "Your refund is on its way.", nextStep: `You do not need to do anything. Your bank may take several working days to show it.${handOver}` };
     case "refunded":
+      if (unrefunded) return { headline: "Your order is cancelled.", nextStep: "Each activity below shows whether there was a refund." };
       return { headline: "You have been refunded in full.", nextStep: `Your bank may take several working days to show it on your statement.${handOver}` };
     case "payment_failed":
       return { headline: "Your payment did not go through. Nothing was taken.", nextStep: "You can try again with another card, or message us on WhatsApp and our team will help." };
     case "cancellation_processing":
+      if (s.items.some((i) => i.request?.byHand && i.request.status === "requested")) {
+        return { headline: "We are cancelling your booking with the operator.", nextStep: "You get back what the operator returns to us, once they confirm the cancellation. This page updates by itself." };
+      }
       return { headline: "We are cancelling your booking with the operator.", nextStep: "Once the operator confirms the cancellation, your refund starts automatically. This page updates by itself." };
     case "cancelled":
       // A closed Desk order with money still taken: do not say it is all settled.
       if (closedDeskOrder(s) && s.payment && s.payment.capturedMinor > s.payment.refundedMinor) {
         return { headline: "Your booking is cancelled.", nextStep: "If you have a question about your payment, message us on WhatsApp with your reference." };
       }
+      if (unrefunded === s.items.length) return { headline: "Your booking is cancelled.", nextStep: "The operator returned nothing to us, so there is no refund. Message us on WhatsApp if you have a question." };
+      if (unrefunded) return { headline: "Your order is cancelled.", nextStep: "Each activity below shows whether there was a refund." };
       return { headline: "Your booking is cancelled.", nextStep: "Nothing more is owed. Any refund shown below has been completed." };
     case "needs_attention":
       return { headline: "Our team has been alerted and is looking into your booking.", nextStep: "Nothing is lost while they do. We will contact you, or you can message us on WhatsApp with your reference." };
@@ -986,7 +1010,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
       paymentSaga: { select: { orderItemId: true, state: true, deadlineAt: true, attentionRequiredAt: true, updatedAt: true, paymentId: true } },
       payments: { select: { id: true, status: true, capturedMinor: true, refundedMinor: true, authorizedAt: true, capturedAt: true, createdAt: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
       remedies: { select: { orderItemId: true, kind: true, status: true, refundId: true, updatedAt: true } },
-      cancellationRequests: { select: { orderItemId: true, kind: true, status: true, createdAt: true, updatedAt: true, eligibility: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
+      cancellationRequests: { select: { orderItemId: true, kind: true, status: true, reasonCode: true, createdAt: true, updatedAt: true, eligibility: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
     },
   });
   if (!order) return null;
@@ -1073,7 +1097,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
         tickets: { fulfilment: t?.fulfilment ?? "not_applicable", documents: t?.documents ?? [] },
         refunds: refunds.filter((r) => r.orderItemId === item.id).map((r) => ({ status: r.status, createdAt: r.createdAt, updatedAt: r.updatedAt })),
         remedies: order.remedies.filter((r) => r.orderItemId === item.id).map((r) => ({ kind: r.kind, status: r.status, refunded: Boolean(r.refundId), updatedAt: r.updatedAt })),
-        request: request ? { kind: request.kind as "supported" | "exception", status: request.status as CancellationRequestStatus, createdAt: request.createdAt, updatedAt: request.updatedAt, partial: partialRefundOf(request.eligibility, facts.get(item.id)) } : null,
+        request: request ? { kind: request.kind as "supported" | "exception", status: request.status as CancellationRequestStatus, createdAt: request.createdAt, updatedAt: request.updatedAt, byHand: readManualLock(request.eligibility) !== null, partial: partialRefundOf(request.eligibility, facts.get(item.id)), noRefund: request.status === "refused" && request.reasonCode === CANCELLED_NO_REFUND_REASON } : null,
         cancellation: facts.get(item.id) ?? null,
         ticketsEmailed: emailedItems.has(item.id),
         instant: item.fulfilmentOrigin === "instant_checkout",

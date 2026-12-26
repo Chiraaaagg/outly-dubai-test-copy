@@ -149,12 +149,12 @@ export function CancellationPanel({
         <>
           {offer.kind === "partial" ? (
             <p className="text-sm leading-relaxed text-ink-700">
-              You can cancel this booking and get{" "}
+              You can ask to cancel this booking. The operator&apos;s terms give{" "}
               <strong className="font-bold text-ink-900">
-                {offer.percent}% back, <PriceText text={formatMinor(offer.refundMinor, offer.currency)} />
+                up to {offer.percent}% back, <PriceText text={formatMinor(offer.refundMinor, offer.currency)} />
               </strong>
-              , if you ask before <DubaiTime iso={offer.untilUtc} className="font-semibold text-ink-900" />. Our team cancels it with the
-              operator, and your refund starts once they confirm it.
+              , if you ask before <DubaiTime iso={offer.untilUtc} className="font-semibold text-ink-900" />. Our team asks the operator to
+              cancel. You get back the share the operator returns to us, which can be less, or nothing.
             </p>
           ) : (
             <p className="text-sm leading-relaxed text-ink-700">
@@ -177,14 +177,15 @@ export function CancellationPanel({
               }}
               aria-describedby={`${id}-item`}
             >
-              {offer.kind === "partial" ? `Ask to cancel for ${offer.percent}% back` : "Cancel this booking"}
+              {offer.kind === "partial" ? `Ask to cancel, up to ${offer.percent}% back` : "Cancel this booking"}
             </Button>
           ) : (
             <div className="rounded-[var(--radius-control)] border border-ink-200 bg-shell p-4" role="group" aria-labelledby={`${id}-confirm`} aria-describedby={offer.kind === "partial" ? `${id}-note` : undefined}>
               <p id={`${id}-confirm`} ref={confirmRef} tabIndex={-1} className="text-sm font-bold text-ink-900 outline-none">
                 {offer.kind === "partial" ? (
                   <>
-                    Ask to cancel {itemTitle} for {offer.percent}% back, <PriceText text={formatMinor(offer.refundMinor, offer.currency)} />?
+                    Ask to cancel {itemTitle}? You get back what the operator returns to us: at most {offer.percent}%,{" "}
+                    <PriceText text={formatMinor(offer.refundMinor, offer.currency)} />.
                   </>
                 ) : (
                   <>
@@ -195,7 +196,8 @@ export function CancellationPanel({
               </p>
               {offer.kind === "partial" && (
                 <p id={`${id}-note`} className="mt-1 text-sm leading-relaxed text-ink-700">
-                  Your refund waits until the operator confirms the cancellation. You cannot undo this request.
+                  Your refund waits until the operator confirms the cancellation and what it returns. If it returns nothing, there is no
+                  refund. You cannot undo this request.
                 </p>
               )}
               <div className="mt-3 flex flex-wrap gap-2">
@@ -266,7 +268,7 @@ export function CancellationPanel({
             </p>
           )}
           {/* F51: the operator refused the cancellation under its policy. The customer may still ask our team; that promises nothing. */}
-          {!waiting && view.kind === "requested" && view.requestKind === "supported" && view.status === "refused" && (
+          {!waiting && view.kind === "requested" && view.requestKind === "supported" && view.status === "refused" && !view.noRefund && (
             <div className="mt-3 space-y-2">
               <p className="text-sm leading-relaxed text-ink-600">
                 You can ask our team to look at it. This is a request, not a cancellation: the operator&apos;s terms still apply, and your
@@ -290,7 +292,7 @@ function requestOf(view: CancellationView): string | null {
 
 /** The progress sentence, with a partial refund's amount shown as every other price. */
 function ProgressText({ view }: { view: Extract<CancellationView, { kind: "requested" }> }) {
-  const text = cancellationProgressText(view.status, view.requestKind, view.partial);
+  const text = cancellationProgressText(view.status, view.requestKind, view.partial, view.noRefund);
   const amount = view.partial?.refundMinor ? formatMinor(view.partial.refundMinor, view.partial.currency) : "";
   const at = amount ? text.indexOf(amount) : -1;
   if (at < 0) return <>{text}</>;
