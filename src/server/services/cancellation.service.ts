@@ -64,12 +64,18 @@ import type { CancellationIneligibleReason, CancellationRequestStatus, Cancellat
  * the policy facts the decision used, never money or supplier figures.
  *
  * A booking sold on the staff Desk (`staff_desk`, doc 31 §2.7) follows the
- * same stored policy through `staffRequest`: only staff holding
- * `orders.cancel` and `refunds.initiate` may cancel it, the row says
- * `requested_via = staff`, and its refund names the staff member
- * (`refunds.requested_by`). The client can still ask our team (an exception
- * request) but cannot cancel it online. Whoever asks, the request and the
- * opened refund are also written on the booking file's own history.
+ * same stored policy. In the free period the client cancels it online by
+ * themselves, exactly as a website client does (owner, 26 December 2026).
+ * After it they ask our team (an exception request). Staff holding
+ * `orders.cancel` and `refunds.initiate` cancel it through `staffRequest`:
+ * the row says `requested_via = staff`, and its refund names the staff member
+ * (`refunds.requested_by`; null for a client's own cancel). Whoever asks, the
+ * request and the opened refund are also written on the booking file's own
+ * history.
+ *
+ * A client who asked our team first can still cancel by themselves while that
+ * is free: `request` closes their question in the transaction that makes the
+ * cancellation, for a website item too.
  *
  * Partial refunds (doc 32): once the free window is over, or when there never
  * was one, a stored refund step may still be open (`partial`). TravelDesk's
@@ -88,10 +94,10 @@ import type { CancellationIneligibleReason, CancellationRequestStatus, Cancellat
  * pays more than the most fixed above. `openItemRefund` holds this for every
  * way a booking can become cancelled. At 0% the request ends without a refund.
  *
- * A Desk client can only ask our team, so while their request is open, the
- * step they asked in sets the most they can get, however late staff act
- * (`clientAskedAt`). Asked while cancelling was still free, that is 100%, made
- * by hand. The staff cancel closes the client's request, so it counts once.
+ * While a Desk client's request to our team is open, the step they asked in
+ * sets the most they can get, however late staff act (`clientAskedAt`). Asked
+ * while cancelling was still free, that is 100%, made by hand. The staff
+ * cancel closes the client's request, so it counts once.
  *
  * A full cancellation the API could not make (the call failed and TravelDesk
  * still shows the booking confirmed) is never sent again by itself. It becomes
@@ -194,8 +200,8 @@ export function isDeskItem(f: Pick<CancellationFacts, "fulfilmentOrigin">): bool
 /** The cancellation offer for one item, from stored facts only. `by` matters for a Desk item alone. Pure. */
 export function evaluateCancellation(f: CancellationFacts, now: Date, by: CancellationAsker = "customer"): CancellationEvaluation {
   const offer = evaluatePolicy(f, now, by === "staff" && isDeskItem(f) && f.clientAskedAt ? new Date(f.clientAskedAt) : null);
-  // Doc 31 §2.7: only staff cancel a Desk booking. The client is offered the request to our team instead.
-  if (isDeskItem(f) && by !== "staff" && (offer.kind === "eligible" || offer.kind === "partial")) return notEligible("not_supported", true);
+  // Doc 31 §2.7: a Desk client cancels online only while it is free. In a refund step they ask our team instead.
+  if (isDeskItem(f) && by !== "staff" && offer.kind === "partial") return notEligible("not_supported", true);
   return offer;
 }
 
@@ -304,6 +310,11 @@ async function ticketsStored(db: Db, supplierBookingId: string | null): Promise<
 
 /** A client's own request to our team that nobody has handled yet (at most one per item). */
 const OPEN_CLIENT_ASK = { kind: "exception", closedAt: null, requestedVia: { in: ["customer", "guest"] } } satisfies Prisma.CancellationRequestWhereInput;
+
+/** Whether this row is such a request, and about this very booking. */
+export function isOpenClientAsk(r: { status: string; requestedVia: string; supplierBookingId: string | null }, bookingId: string | null | undefined): boolean {
+  return r.status === "exception_open" && r.requestedVia !== "staff" && r.supplierBookingId !== null && r.supplierBookingId === bookingId;
+}
 
 /** Cancellation facts for every item of an order, keyed by order item id. */
 export async function loadCancellationFacts(orderId: string, db: Db = prisma): Promise<Map<string, CancellationFacts>> {
@@ -626,8 +637,27 @@ async function lockConfirmed(tx: Tx, supplierBookingId: string): Promise<boolean
   return b?.state === "confirmed";
 }
 
-/** How a client's request to our team ends when staff cancel the booking for them. */
-const CLIENT_ASK_HANDLED_REASON = "handled_by_staff_cancel";
+/** How a client's request to our team ends when staff cancel the booking for them, or the client does so online. */
+const CLIENT_ASK_HANDLED_REASON = { staff: "handled_by_staff_cancel", client: "handled_by_client_cancel" } as const;
+
+/** Holds the client's own open request until the caller's transaction ends. False: someone handled it meanwhile. */
+async function lockClientAsk(tx: Tx, id: string): Promise<boolean> {
+  const [locked] = await tx.$queryRaw<{ status: string }[]>`SELECT "status" FROM "cancellation_requests" WHERE "id" = ${id}::uuid FOR UPDATE`;
+  return locked?.status === "exception_open";
+}
+
+/** Closes that request because the cancellation `by.requestId` takes its place. The caller holds it (`lockClientAsk`). */
+async function closeClientAsk(tx: Tx, actor: Actor, id: string, by: { who: keyof typeof CLIENT_ASK_HANDLED_REASON; requestId: string; orderId: string; orderItemId: string }, now: Date): Promise<void> {
+  const reasonCode = CLIENT_ASK_HANDLED_REASON[by.who];
+  await tx.cancellationRequest.update({ where: { id }, data: { status: "exception_closed", reasonCode, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
+  await auditFieldChanges(
+    actor,
+    "order.cancel_exception_handled",
+    { type: "cancellation_request", id },
+    { fields: ["attentionRequiredAt", "closedAt", "reasonCode", "status"], ids: { orderId: by.orderId, orderItemId: by.orderItemId, handledByRequestId: by.requestId }, codes: { reasonCode } },
+    tx,
+  );
+}
 
 const STAFF_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -682,18 +712,27 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * A client asks. `expectedPercent` is the refund the page showed; absent (a
    * page opened before doc 32) it means the full one. When another percent is
    * due by now nothing is created (`step_passed`).
+   *
+   * An open request is the answer, with one exception: a free cancel takes the
+   * place of the client's own question to our team about the same booking. The
+   * question is locked and closed in the transaction that makes the cancel, so
+   * a staff cancel at the same moment ends in one request, and a question is
+   * never left closed with nothing in its place.
    */
   async function request(input: { orderId: string; orderItemId: string; kind: "cancel" | "exception"; via: "customer" | "guest"; expectedPercent?: number }): Promise<CancellationRequestResult> {
     const now = deps.now();
     const item = await prisma.orderItem.findFirst({ where: { id: input.orderItemId, orderId: input.orderId }, select: { id: true } });
     if (!item) return { ok: false, reason: "not_found" };
 
+    const answer = (row: { id: string; status: string }): CancellationRequestResult => ({ ok: true, status: row.status as CancellationRequestStatus, requestId: row.id, created: false });
     const open = await openRequestFor(item.id);
-    if (open) return { ok: true, status: open.status as CancellationRequestStatus, requestId: open.id, created: false };
+    if (open && (input.kind !== "cancel" || open.kind !== "exception")) return answer(open);
 
     const facts = (await loadCancellationFacts(input.orderId)).get(item.id);
     if (!facts) return { ok: false, reason: "not_found" };
     const evaluation = evaluateCancellation(facts, now);
+    const ask = open && evaluation.kind === "eligible" && isOpenClientAsk(open, facts.booking?.id) ? open : null;
+    if (open && !ask) return answer(open);
 
     if (input.kind === "cancel") {
       const percent = offeredPercent(evaluation);
@@ -729,10 +768,15 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
         ],
         skipDuplicates: true,
       });
-    const inserted = isDeskItem(facts) || manual
+    const changed = () => Errors.conflict("This booking just changed. Try again.");
+    const inserted = isDeskItem(facts) || manual || ask
       ? await prisma.$transaction(async (tx) => {
+          if (ask && !(await lockClientAsk(tx, ask.id))) return { count: 0 };
           if (manual && !(await lockConfirmed(tx, facts.booking!.id))) return null;
+          if (ask) await closeClientAsk(tx, customerActor(), ask.id, { who: "client", requestId: id, orderId: input.orderId, orderItemId: item.id }, now);
           const r = await insert(tx);
+          // Thrown, so the question is not left closed with nothing in its place.
+          if (ask && r.count !== 1) throw changed();
           if (r.count === 1 && isDeskItem(facts)) await auditDeskFile(tx, customerActor(), supported ? "desk.cancel_requested" : "desk.cancel_exception_requested", input.orderId, { orderItemId: item.id, requestId: id, via: input.via });
           return r;
         }, TX_OPTIONS)
@@ -741,7 +785,9 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     if (inserted.count !== 1) {
       // The other request won; answer with it.
       const other = await openRequestFor(item.id);
-      if (other) return { ok: true, status: other.status as CancellationRequestStatus, requestId: other.id, created: false };
+      if (other) return answer(other);
+      // Our team closed the question just now, and nothing else is open.
+      if (ask) throw changed();
       throw new Error("cancellation request was neither inserted nor found");
     }
     emitEvent("cancellation.requested", { requestId: id, kind: supported ? "supported" : "exception", via: input.via });
@@ -799,7 +845,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       return refuse(row.kind === "exception" && row.requestedVia !== "staff" ? "client_request_open" : "request_open");
     };
     /** The client's own request about this booking, which a staff cancel handles. */
-    const isClientAsk = (row: OpenRequest) => supported && row.kind === "exception" && row.requestedVia !== "staff" && row.supplierBookingId !== null && row.supplierBookingId === facts.booking?.id;
+    const isClientAsk = (row: OpenRequest) => supported && isOpenClientAsk(row, facts.booking?.id);
     const clientAsk = open && isClientAsk(open) ? open : null;
     if (open && !clientAsk) return answerOpen(open);
 
@@ -816,22 +862,10 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const inTime = askedInTime(eligibility);
     const id = uuidv7();
     const inserted = await prisma.$transaction(async (tx) => {
-      if (clientAsk) {
-        // The request before the booking, the order every other writer takes them in.
-        const [locked] = await tx.$queryRaw<{ status: string }[]>`SELECT "status" FROM "cancellation_requests" WHERE "id" = ${clientAsk.id}::uuid FOR UPDATE`;
-        if (locked?.status !== "exception_open") return false;
-      }
+      // The request before the booking, the order every other writer takes them in.
+      if (clientAsk && !(await lockClientAsk(tx, clientAsk.id))) return false;
       if (manual && !(await lockConfirmed(tx, facts.booking!.id))) return null;
-      if (clientAsk) {
-        await tx.cancellationRequest.update({ where: { id: clientAsk.id }, data: { status: "exception_closed", reasonCode: CLIENT_ASK_HANDLED_REASON, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
-        await auditFieldChanges(
-          actor,
-          "order.cancel_exception_handled",
-          { type: "cancellation_request", id: clientAsk.id },
-          { fields: ["attentionRequiredAt", "closedAt", "reasonCode", "status"], ids: { orderId: input.orderId, orderItemId: input.orderItemId, handledByRequestId: id }, codes: { reasonCode: CLIENT_ASK_HANDLED_REASON } },
-          tx,
-        );
-      }
+      if (clientAsk) await closeClientAsk(tx, actor, clientAsk.id, { who: "staff", requestId: id, orderId: input.orderId, orderItemId: input.orderItemId }, now);
       const r = await tx.cancellationRequest.createMany({
         data: [
           {
@@ -1737,11 +1771,11 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
   }
 
   /**
-   * A Desk client cannot cancel online, so while their request waits, only our
-   * team can cancel in the free time. Acting later costs the client money:
-   * they then get only what TravelDesk returns, which may be nothing. Staff are told `CANCEL_DEADLINE_MARGIN_MS` before that
-   * time ends, and once more when it has ended, also when the first flag was
-   * never cleared. Each is raised once: a staff clear keeps the reason code
+   * A Desk client who asked our team waits for us, although they can cancel
+   * online while it is free. Acting after that time costs the client money:
+   * they then get only what TravelDesk returns, which may be nothing. Staff
+   * are told `CANCEL_DEADLINE_MARGIN_MS` before the free time ends, and once
+   * more when it has ended, also when the first flag was never cleared. Each is raised once: a staff clear keeps the reason code
    * (R-B5-17). Also raised when the system itself can no longer cancel
    * (`tickets_issued`, `payment_not_refundable`): then a manager must act by
    * hand, and time matters more. It cancels nothing and tells the client

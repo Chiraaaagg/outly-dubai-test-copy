@@ -356,14 +356,15 @@ const RETRY_REFUSALS: ReadonlySet<DeskRefusalCode> = new Set(["read_budget", "su
 const say = (text: string, tone: DeskTone, next: string, rank: number): DeskLabel => ({ text, tone, next, rank });
 
 /**
- * Only operations can cancel for the client. Past the free time the client gets only what
- * TravelDesk returns (doc 32, rule 4), so the Desk names that time, and says when it is over. It promises no refund.
+ * Operations cancel for the client, who can also do it online while it is free. Past the free time the client gets
+ * only what TravelDesk returns (doc 32, rule 4), so the Desk names that time, and says when it is over. It promises
+ * no refund.
  */
 function clientAsked(s: DeskStage, c: DeskLabelContext): DeskLabel {
   const next = !s.freeUntil
     ? "Operations answers the client. The booking stands until then"
     : c.now < ms(s.freeUntil)
-      ? `Free cancellation ends ${dubaiDayTime(s.freeUntil)}. Ask operations to cancel it before then. The booking stands until they do`
+      ? `Free cancellation ends ${dubaiDayTime(s.freeUntil)}. Ask operations to cancel it before then. The booking stands until it is cancelled`
       : "Free cancellation has ended, but the client asked in time. Call operations now. The booking stands until they cancel it";
   return say(CLIENT_ASKED_TEXT, "warning", next, 1);
 }
@@ -583,6 +584,8 @@ const WITH_TOTAL: ReadonlySet<string> = new Set(["desk.price_checked", "desk.pay
 export function historyText(action: string, after: unknown): string {
   const spelled = action.replace(/^[a-z]+\./, "").replace(/_/g, " ");
   const text = HISTORY[action] ?? spelled.charAt(0).toUpperCase() + spelled.slice(1);
+  // The client pressed it on the booking page themselves.
+  if (action === "desk.cancel_requested" && ["customer", "guest"].includes((after as { via?: string } | null)?.via ?? "")) return "Client cancelled online";
   if (action === "desk.sale_approved" && (after as { selfApproved?: unknown } | null)?.selfApproved === true) return withTotal(HISTORY["desk.sale_self_approved"] ?? text, after);
   return WITH_TOTAL.has(action) ? withTotal(text, after) : text;
 }

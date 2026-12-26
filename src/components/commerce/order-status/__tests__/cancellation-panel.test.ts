@@ -251,6 +251,38 @@ describe("CancellationPanel: between the press and the refreshed status", () => 
   });
 });
 
+describe("CancellationPanel: a client who asked our team and can still cancel for free", () => {
+  const ASKED: CancellationView = { ...FULL, askedAt: "2030-01-11T05:00:00.000Z" };
+
+  it("says that our team has the request, and still offers the cancel", async () => {
+    const html = plain(htmlOf(ASKED));
+    expect(html).toContain("Our team has your request and is looking at it.");
+    expect(html).toContain("Request sent on Fri 11 Jan 2030, 09:00 Dubai time (05:00 UTC).");
+    expect(html).toContain("You can cancel this booking for a refund of AED 229.00 until");
+    expect(plain(htmlOf(FULL))).not.toContain("Our team has your request");
+    api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "cancelling" });
+    await press(ASKED, "Cancel this booking");
+    await press(ASKED, "Yes, cancel this booking");
+    expect(api.requestCancellation).toHaveBeenLastCalledWith("OUT-123455", "item-1", "cancel", 100);
+    expect(plain(htmlOf(ASKED))).toContain("We have your request. This page is updating.");
+    expect(plain(htmlOf(requested({ status: "cancelling" })))).not.toContain("This page is updating");
+  });
+
+  it("a question just sent, or a cancel answered with the open question, does not leave the panel waiting", async () => {
+    api.requestCancellation.mockResolvedValue({ kind: "accepted", status: "exception_open" });
+    await press({ kind: "not_eligible", reason: "payment_not_refundable", exceptionAllowed: true }, "Ask our team");
+    expect(plain(htmlOf(ASKED))).toContain("Our team has your request");
+    expect(buttons(draw(ASKED))).toHaveLength(1);
+
+    hooks.cells = [];
+    await press(ASKED, "Cancel this booking");
+    await press(ASKED, "Yes, cancel this booking");
+    const late = plain(htmlOf(requested({ status: "exception_open", requestKind: "exception", requestedAt: "2030-01-11T05:00:00.000Z" })));
+    expect(late).toContain("Our team has your request and is looking at it.");
+    expect(late).not.toContain("This page is updating");
+  });
+});
+
 describe("CancellationPanel: the other states", () => {
   it("a full refund reads as before", async () => {
     expect(plain(htmlOf(FULL))).toContain(

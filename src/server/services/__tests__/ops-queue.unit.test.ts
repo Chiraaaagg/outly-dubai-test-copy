@@ -62,6 +62,7 @@ describe("ops queue helpers", () => {
     expect(cancellationReason({ status: "exception_closed", reasonCode: "replaced_by_full_cancel" }, "confirmed")).toMatch(/^Replaced: TravelDesk cancelled it after the first request/);
     // Why a request ended still shows, and so does a code without a label.
     expect(cancellationReason({ status: "refused", reasonCode: "supplier_refused_manual" }, "confirmed")).toBe("TravelDesk refused to cancel");
+    expect(cancellationReason({ status: "exception_closed", reasonCode: "handled_by_client_cancel" }, "cancelled")).toBe("The client cancelled it online");
     expect(cancellationReason({ status: "refunded", reasonCode: "some_code" }, "cancelled")).toBe("some_code");
     expect(cancellationReason({ status: "requested", reasonCode: null }, undefined)).toBeNull();
     expect(cancellationReason({ status: "exception_open", reasonCode: "client_ask_near_deadline" }, "confirmed")).toMatch(/^The client asked to cancel\. Cancel it before free cancellation ends/);

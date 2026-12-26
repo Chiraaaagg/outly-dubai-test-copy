@@ -1244,8 +1244,8 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
     const LATER = (s: number) => () => new Date(Date.now() + s * 1_000);
     const jobs = (o: InstantOrder) => prisma.supplierJob.findMany({ where: { supplierBookingId: o.bookingId!, kind: "cancel" }, select: { status: true } });
     /** Asked in the free window, sent once, failed, and read back as still booked: what `doCancel` and `doRecover` leave behind. */
-    async function failedCancel(label: string) {
-      const o = await stepped(label, { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z" });
+    async function failedCancel(label: string, make = stepped) {
+      const o = await make(label, { freeCancellationUntilUtc: "2030-01-11T06:00:00.000Z" });
       const r = await cancel(o, 100);
       expect(r).toMatchObject({ ok: true, status: "cancelling" });
       const id = (r as { requestId: string }).requestId;
@@ -1256,8 +1256,8 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       await prisma.supplierBooking.update({ where: { id: o.bookingId! }, data: { state: "confirmed", errorCode: "cancel_unknown_not_cancelled" } });
       return { o, id };
     }
-    async function handedOver(label: string) {
-      const { o, id } = await failedCancel(label);
+    async function handedOver(label: string, make = stepped) {
+      const { o, id } = await failedCancel(label, make);
       expect(await service({ now: LATER(60) }).advance((await row(id)) as never)).toBe("requested");
       return { o, id };
     }
@@ -1295,6 +1295,19 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       await service().advanceOpen(EVERY);
       expect((await row(id)).status).toBe("refund_pending");
       expect(await refunds(o)).toMatchObject([{ amountMinor: PAYABLE, currency: "AED", reason: "customer_cancellation" }]);
+    });
+
+    it("a Desk client's own cancel that failed ends the same way: no refund before the share is recorded, then that share, in nobody's name", async () => {
+      const { o, id } = await handedOver("handed-desk-client", desk);
+      expect(await row(id)).toMatchObject({ requestedVia: "customer", status: "requested", reasonCode: "manual_supplier_cancel" });
+      expect(await check(o, id, travelDesk({ kind: "found", snapshot: await snapshot(o) }).overrides)).toEqual(cancelledThere(100));
+      await service().advanceOpen(EVERY);
+      expect(await refunds(o)).toEqual([]);
+      expect(await record(o, id, 40)).toEqual(RECORDED(40));
+      await service().advanceOpen(EVERY);
+      await service().advanceOpen(EVERY);
+      expect((await row(id)).status).toBe("refund_pending");
+      expect(await refunds(o)).toMatchObject([{ amountMinor: 18_000n, currency: "AED", requestedBy: null }]);
     });
 
     it("refused by TravelDesk: it ends refused and no money moves", async () => {

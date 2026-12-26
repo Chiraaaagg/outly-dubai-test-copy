@@ -48,9 +48,31 @@ describe("evaluateCancellation: a Desk booking", () => {
     expect(evaluateCancellation(facts(), NOW, "staff")).toEqual({ kind: "eligible", refundMinor: "45000", currency: "AED", untilUtc: "2030-01-14T06:00:00.000Z" });
   });
 
-  it("the client cannot cancel it online and is offered our team; that is also the default", () => {
-    expect(evaluateCancellation(facts(), NOW)).toEqual({ kind: "not_eligible", reason: "not_supported", exceptionAllowed: true });
-    expect(evaluateCancellation(facts(), NOW, "customer")).toEqual({ kind: "not_eligible", reason: "not_supported", exceptionAllowed: true });
+  it("the client may cancel it online while it is free, on the same terms; that is also the default", () => {
+    expect(evaluateCancellation(facts(), NOW, "customer")).toEqual(evaluateCancellation(facts(), NOW, "staff"));
+    expect(evaluateCancellation(facts(), NOW)).toEqual(evaluateCancellation(facts(), NOW, "customer"));
+    // The deadline itself is too late. In a refund step the client asks our team, and staff get that step.
+    const until = new Date("2030-01-14T06:00:00.000Z");
+    expect(evaluateCancellation(facts(), until)).toEqual({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true });
+    const refundSteps = { v: 1 as const, basis: "slot_start" as const, startUtc: "2030-01-15T06:00:00.000Z", steps: [{ percent: 75, moreThanHours: 12, untilUtc: "2030-01-14T18:00:00.000Z" }] };
+    const stepped = facts({ policy: { freeCancellationUntilUtc: until.toISOString(), nonRefundableAfterConfirm: false, refundSteps } });
+    expect(evaluateCancellation(stepped, NOW)).toMatchObject({ kind: "eligible" });
+    expect(evaluateCancellation(stepped, until)).toEqual({ kind: "not_eligible", reason: "not_supported", exceptionAllowed: true });
+    expect(evaluateCancellation(stepped, until, "staff")).toMatchObject({ kind: "partial", percent: 75 });
+  });
+
+  it("every other guard holds for the client: tickets, and a payment that cannot be refunded", () => {
+    const payment = facts().payment!;
+    const cases: Array<[Partial<CancellationFacts>, string]> = [
+      [{ booking: { id: "b", state: "confirmed", bookingKind: "ticket_only" } }, "tickets_issued"],
+      [{ issuesTicketsAtConfirm: "yes" }, "tickets_issued"],
+      [{ ticketsStored: true }, "tickets_issued"],
+      [{ payment: { ...payment, captured: false } }, "payment_not_refundable"],
+      [{ payment: { ...payment, verified: false } }, "payment_not_refundable"],
+      [{ payment: { ...payment, frozen: true } }, "payment_not_refundable"],
+      [{ payment: { ...payment, refundableMinor: 44_999n } }, "payment_not_refundable"],
+    ];
+    for (const [over, reason] of cases) expect(evaluateCancellation(facts(over), NOW, "customer"), JSON.stringify(Object.keys(over))).toMatchObject({ kind: "not_eligible", reason });
   });
 
   it("refuses staff outside the policy and for any ticket, with the Desk's own words", () => {
@@ -142,6 +164,30 @@ describe("projectCustomerStatus: a Desk order", () => {
       state: "confirmed",
       steps: { payment: { label: "Payment received" }, booking: { label: "Booked with the operator" }, tickets: { status: "done", label: "Tickets ready" } },
     });
+  });
+
+  it("a client who asked our team keeps the free cancel, and reads that we have the question; every other open request shows as before", () => {
+    const ask = { kind: "exception" as const, status: "exception_open" as const, createdAt: T0, updatedAt: T0, clientAsk: true };
+    const page = (item: Partial<Item>, now = NOW) => projectCustomerStatus(snap("fulfilled", { captured: 45_000n, order: { status: "confirmed" }, item: { status: "confirmed", booking: confirmedBooking, cancellation: facts(), ...item } }), now);
+    const offer = { kind: "eligible", refundMinor: "45000", currency: "AED", untilUtc: "2030-01-14T06:00:00.000Z" };
+    expect(page({}).items[0].cancellation).toEqual(offer);
+    const asked = page({ request: ask });
+    expect(asked.items[0].cancellation).toEqual({ ...offer, askedAt: T0.toISOString() });
+    expect(asked).toMatchObject({ state: "confirmed", headline: page({}).headline, pollAfterMs: page({}).pollAfterMs });
+
+    const waiting = { kind: "requested", requestKind: "exception", status: "exception_open" };
+    // Asked by staff or about another booking, or a cancel that is no longer free or possible.
+    expect(page({ request: { ...ask, clientAsk: false } }).items[0].cancellation).toMatchObject(waiting);
+    expect(page({ request: ask }, new Date("2030-01-14T06:00:00.000Z")).items[0].cancellation).toMatchObject(waiting);
+    expect(page({ request: ask, cancellation: facts({ ticketsStored: true }) }).items[0].cancellation).toMatchObject(waiting);
+    expect(page({ request: { ...ask, kind: "supported", status: "cancelling", clientAsk: false } }).items[0].cancellation).toMatchObject({ kind: "requested", requestKind: "supported" });
+  });
+
+  it("several items: each has its own deadline and its own offer", () => {
+    const s = snap("fulfilled", { captured: 45_000n, order: { status: "confirmed" }, item: { status: "confirmed", booking: confirmedBooking, cancellation: facts() } });
+    const over = facts({ policy: { freeCancellationUntilUtc: "2030-01-10T07:59:59.000Z", nonRefundableAfterConfirm: false } });
+    s.items.push({ ...s.items[0]!, id: "01890000-0000-7000-8000-0000000000a2", cancellation: over });
+    expect(projectCustomerStatus(s, NOW).items.map((i) => i.cancellation)).toMatchObject([{ kind: "eligible" }, { kind: "not_eligible", reason: "past_deadline", exceptionAllowed: true }]);
   });
 
   it("an order closed by an administrator reads as cancelled, and never says the card is held or all is settled when it is not", () => {

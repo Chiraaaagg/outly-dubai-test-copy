@@ -109,7 +109,8 @@ export type CancellationView =
   /** Nothing to offer yet (not confirmed, or already refunded). */
   | { kind: "none" }
   /** A supported self-serve cancellation: an engine cancel (status-4 verified) and then a refund through the payment saga. */
-  | { kind: "eligible"; refundMinor: string; currency: "INR" | "AED"; untilUtc: string }
+  /** `askedAt`: the client asked our team before, and that question is still open. */
+  | { kind: "eligible"; refundMinor: string; currency: "INR" | "AED"; untilUtc: string; askedAt?: string }
   /**
    * Doc 32: the free window is over and a partial refund step is open. Our team has the operator cancel the booking by
    * hand (TravelDesk's API cancels at 100% only). `percent` and `refundMinor` are the most that can come back: the client

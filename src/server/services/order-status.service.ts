@@ -6,7 +6,7 @@ import type { DocumentSummary, TicketFulfilment } from "../documents/contracts";
 import { chargedTotal } from "./order.service";
 import { documentService } from "./document.service";
 import { orderAccessService, type OrderAccess } from "./order-access.service";
-import { evaluateCancellation, loadCancellationFacts, serviceStartUtc, type CancellationFacts } from "./cancellation.service";
+import { evaluateCancellation, isOpenClientAsk, loadCancellationFacts, serviceStartUtc, type CancellationEvaluation, type CancellationFacts } from "./cancellation.service";
 import { bookingStands, WAS_CONFIRMED } from "./booking-stands";
 import { CANCELLED_NO_REFUND_REASON, maxRefundMinor, readManualLock, readReturned, requestRefundMinor } from "./manual-cancellation";
 import { ticketFactsForOrder } from "./ticket-facts.service";
@@ -129,6 +129,8 @@ export interface StatusItemSnapshot {
     partial?: PartialRefund | null;
     /** Ended `refused` with the booking cancelled: the operator returned nothing. */
     noRefund?: boolean;
+    /** The client's own question to our team about this booking, still open: a free cancellation goes before it. */
+    clientAsk?: boolean;
   } | null;
   /** Stored policy and payment facts for the cancellation offer; null when there are none. */
   cancellation: CancellationFacts | null;
@@ -585,7 +587,14 @@ function remedyFor(s: StatusSnapshot): { at: string | null; kind: "release" | "r
 
 function cancellationView(item: StatusItemSnapshot, state: CustomerOrderState, now: Date): CancellationView {
   const r = item.request;
+  const offer = cancellationOffer(item, state, now);
+  // A client who asked our team can still cancel by themselves while that is free. They also read that we have their question.
+  if (r?.clientAsk && offer.kind === "eligible") return { ...offer, askedAt: r.createdAt.toISOString() };
   if (r) return { kind: "requested", status: r.status, requestKind: r.kind, requestedAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString(), ...(r.partial ? { partial: r.partial } : {}), ...(r.noRefund ? { noRefund: true as const } : {}), ...(cancelledByHand(item) ? { cancelled: true as const } : {}) };
+  return offer;
+}
+
+function cancellationOffer(item: StatusItemSnapshot, state: CustomerOrderState, now: Date): CancellationEvaluation {
   if (!item.cancellation) return { kind: "none" };
   if (["refunded", "payment_released", "payment_failed", "refund_processing", "cancelled", "awaiting_payment", "completed"].includes(state)) return { kind: "none" };
   return evaluateCancellation(item.cancellation, now);
@@ -1013,6 +1022,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
       },
       supplierBookings: {
         select: {
+          id: true,
           orderItemId: true,
           state: true,
           startMinutes: true,
@@ -1031,7 +1041,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
       paymentSaga: { select: { orderItemId: true, state: true, deadlineAt: true, attentionRequiredAt: true, updatedAt: true, paymentId: true } },
       payments: { select: { id: true, status: true, capturedMinor: true, refundedMinor: true, authorizedAt: true, capturedAt: true, createdAt: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
       remedies: { select: { orderItemId: true, kind: true, status: true, refundId: true, updatedAt: true } },
-      cancellationRequests: { select: { orderItemId: true, kind: true, status: true, reasonCode: true, createdAt: true, updatedAt: true, eligibility: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
+      cancellationRequests: { select: { orderItemId: true, supplierBookingId: true, requestedVia: true, kind: true, status: true, reasonCode: true, createdAt: true, updatedAt: true, eligibility: true }, orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
     },
   });
   if (!order) return null;
@@ -1118,7 +1128,7 @@ export async function loadStatusSnapshot(access: Pick<OrderAccess, "orderId" | "
         tickets: { fulfilment: t?.fulfilment ?? "not_applicable", documents: t?.documents ?? [] },
         refunds: refunds.filter((r) => r.orderItemId === item.id).map((r) => ({ status: r.status, createdAt: r.createdAt, updatedAt: r.updatedAt })),
         remedies: order.remedies.filter((r) => r.orderItemId === item.id).map((r) => ({ kind: r.kind, status: r.status, refunded: Boolean(r.refundId), updatedAt: r.updatedAt })),
-        request: request ? { kind: request.kind as "supported" | "exception", status: request.status as CancellationRequestStatus, createdAt: request.createdAt, updatedAt: request.updatedAt, byHand: readManualLock(request.eligibility) !== null, partial: partialRefundOf(request.eligibility, facts.get(item.id)), noRefund: request.status === "refused" && request.reasonCode === CANCELLED_NO_REFUND_REASON } : null,
+        request: request ? { kind: request.kind as "supported" | "exception", status: request.status as CancellationRequestStatus, createdAt: request.createdAt, updatedAt: request.updatedAt, byHand: readManualLock(request.eligibility) !== null, partial: partialRefundOf(request.eligibility, facts.get(item.id)), noRefund: request.status === "refused" && request.reasonCode === CANCELLED_NO_REFUND_REASON, clientAsk: isOpenClientAsk(request, booking?.id) } : null,
         cancellation: facts.get(item.id) ?? null,
         ticketsEmailed: emailedItems.has(item.id),
         instant: item.fulfilmentOrigin === "instant_checkout",

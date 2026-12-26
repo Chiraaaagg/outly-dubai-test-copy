@@ -303,17 +303,28 @@ describe.skipIf(!dbEnabled)("customer cancellation (F15, F51)", () => {
       if (!e.ok) throw new Error("exchange refused");
       return `outlyy_ticket_access=${addAccessEntry(undefined, e.cookieValue)!.value}`;
     };
-    const viewOnly = await confirmed("grant-view");
-    const viewCookie = await cookieFor(viewOnly.id, "view_status");
-    const refused = await request(viewOnly.reference, { orderItemId: viewOnly.itemId, kind: "cancel" }, viewCookie);
-    expect(refused.status).toBe(404);
-    expect(await refused.text()).toBe(await (await request("OUT-10000017", { orderItemId: viewOnly.itemId, kind: "cancel" }, viewCookie)).text());
-    expect(await prisma.cancellationRequest.count({ where: { orderItemId: viewOnly.itemId } })).toBe(0);
+    // A booking sold on the staff Desk asks for the same proof.
+    const sold = async (label: string, onDesk: boolean) => {
+      const o = await confirmed(label);
+      if (onDesk) {
+        await prisma.order.update({ where: { id: o.id }, data: { rail: "assisted", customerId: null } });
+        await prisma.orderItem.update({ where: { id: o.itemId }, data: { fulfilmentOrigin: "staff_desk" } });
+      }
+      return o;
+    };
+    for (const onDesk of [false, true]) {
+      const viewOnly = await sold(`grant-view-${onDesk}`, onDesk);
+      const viewCookie = await cookieFor(viewOnly.id, "view_status");
+      const refused = await request(viewOnly.reference, { orderItemId: viewOnly.itemId, kind: "cancel" }, viewCookie);
+      expect(refused.status).toBe(404);
+      expect(await refused.text()).toBe(await (await request("OUT-10000017", { orderItemId: viewOnly.itemId, kind: "cancel" }, viewCookie)).text());
+      expect(await prisma.cancellationRequest.count({ where: { orderItemId: viewOnly.itemId } })).toBe(0);
 
-    const dl = await confirmed("grant-download");
-    const ok = await request(dl.reference, { orderItemId: dl.itemId, kind: "cancel" }, await cookieFor(dl.id, "download_tickets"));
-    expect(ok.status).toBe(202);
-    expect(await prisma.cancellationRequest.findFirstOrThrow({ where: { orderItemId: dl.itemId } })).toMatchObject({ requestedVia: "guest" });
+      const dl = await sold(`grant-download-${onDesk}`, onDesk);
+      const ok = await request(dl.reference, { orderItemId: dl.itemId, kind: "cancel" }, await cookieFor(dl.id, "download_tickets"));
+      expect(ok.status).toBe(202);
+      expect(await prisma.cancellationRequest.findFirstOrThrow({ where: { orderItemId: dl.itemId } })).toMatchObject({ requestedVia: "guest" });
+    }
 
     const g = await guestSession(prisma, fx);
     const guestOrder = await confirmed("guest-session", { owner: { kind: "guest", guestSessionId: g.id } });

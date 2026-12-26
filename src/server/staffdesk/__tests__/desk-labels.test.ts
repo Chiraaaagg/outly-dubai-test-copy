@@ -379,7 +379,7 @@ describe("an open cancellation (doc 32)", () => {
         return label.next;
       });
     const both = (text: string) => [text, text];
-    const open = both("Free cancellation ends Thu 24 Dec, 14:01. Ask operations to cancel it before then. The booking stands until they do");
+    const open = both("Free cancellation ends Thu 24 Dec, 14:01. Ask operations to cancel it before then. The booking stands until it is cancelled");
     const ended = both("Free cancellation has ended, but the client asked in time. Call operations now. The booking stands until they cancel it");
     const plain = both("Operations answers the client. The booking stands until then");
     expect(next({ until: at(1), start: at(600) })).toEqual(open);
@@ -426,6 +426,9 @@ describe("words and pace", () => {
     expect(historyText("desk.payment_cancel_requested", { orderId: "o1" })).toBe("Asked to cancel the payment");
     expect(historyText("desk.payment_cancelled", { orderId: "o1" })).toBe("Payment cancelled");
     expect(historyText("desk.cancel_requested", { orderId: "o1" })).toBe("Cancellation requested");
+    expect(historyText("desk.cancel_requested", null)).toBe("Cancellation requested");
+    expect(historyText("desk.cancel_requested", { orderId: "o1", via: "staff" })).toBe("Cancellation requested");
+    for (const via of ["customer", "guest"]) expect(historyText("desk.cancel_requested", { orderId: "o1", via })).toBe("Client cancelled online");
     expect(historyText("desk.cancel_exception_requested", { orderId: "o1" })).toBe("Asked our team to cancel");
     expect(historyText("desk.refund_opened", { orderId: "o1" })).toBe("Refund started");
     expect(historyText("desk.cancel_handed_to_staff", { orderId: "o1" })).toBe("TravelDesk did not cancel it online. Our team asks them to cancel it by hand");

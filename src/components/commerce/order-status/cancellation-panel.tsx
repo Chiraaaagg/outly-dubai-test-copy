@@ -19,7 +19,8 @@ const SENT_LATE_TEXT = "We have your request, but this page hasn't updated yet. 
  * exactly the server's `CancellationView`; it never computes eligibility.
  *
  *   eligible      the refund amount and deadline, then an explicit confirm
- *                 step before `POST …/cancellation { kind: "cancel" }`;
+ *                 step before `POST …/cancellation { kind: "cancel" }`. A
+ *                 client who asked our team before also reads that we have it;
  *   partial       the same for a partial refund step (doc 32): our team has
  *                 the operator cancel by hand, so it is worded as a request;
  *   not_eligible  the honest reason and, only when the server allows it, a
@@ -147,6 +148,14 @@ export function CancellationPanel({
 
       {offer && (
         <>
+          {offer.kind === "eligible" && offer.askedAt && (
+            <div>
+              <p className="text-sm leading-relaxed text-ink-700">{cancellationProgressText("exception_open", "exception")}</p>
+              <p className="mt-1 text-xs text-ink-500">
+                Request sent on <DubaiTime iso={offer.askedAt} />.
+              </p>
+            </div>
+          )}
           {offer.kind === "partial" ? (
             <p className="text-sm leading-relaxed text-ink-700">
               You can ask to cancel this booking. The operator&apos;s terms give{" "}
@@ -287,6 +296,7 @@ export function CancellationPanel({
 
 /** Which request the status shows. A request that reached the page always changes this. */
 function requestOf(view: CancellationView): string | null {
+  if (view.kind === "eligible" && view.askedAt) return `asked:${view.askedAt}`;
   return view.kind === "requested" ? `${view.requestKind}:${view.requestedAt}` : null;
 }
 

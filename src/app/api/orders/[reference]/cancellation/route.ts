@@ -33,7 +33,9 @@ function notFound() {
  * `view_status` grant only views, R-B5-7); anyone else, an unknown
  * reference and an item of another order get the same 404. Rate-limited per
  * IP and per order in Postgres, failing closed. Idempotent per order item:
- * a repeat returns the open request. Eligibility comes from the stored
+ * a repeat returns the open request; only a free cancel takes the place of the
+ * client's own question to our team. A booking sold on the staff Desk is
+ * cancelled here like any other while it is free (doc 31 §2.7). Eligibility comes from the stored
  * verified policy only; a supported cancel is an engine cancel (status-4
  * verified) followed by a refund, and an exception request only asks our
  * team.
