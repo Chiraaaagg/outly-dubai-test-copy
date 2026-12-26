@@ -55,8 +55,8 @@ export function CancellationPanel({
   // An accepted request, by what the panel showed when it was sent. Until the page brings the new status the old offer stays hidden.
   const [sent, setSent] = useState<{ from: string | null; kind: "cancel" | "exception" } | null>(null);
   const [late, setLate] = useState(false);
-  // A refused request, and what the panel offered when it was pressed.
-  const [refused, setRefused] = useState<{ reason: CancellationIneligibleReason; pressed: string } | null>(null);
+  // A refused request, and what the panel showed when it was pressed (null once the page has shown another status).
+  const [refused, setRefused] = useState<{ reason: CancellationIneligibleReason; pressed: string | null } | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const confirmRef = useRef<HTMLParagraphElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -98,9 +98,16 @@ export function CancellationPanel({
     }
   }, [step]);
 
+  const shown = JSON.stringify(view);
+  const offered = view.kind === "eligible" || view.kind === "partial" ? view : null;
+  // An offer in a newer status is news, even the same offer again: the old refusal is forgotten.
+  if (refused && refused.reason !== "step_passed" && refused.pressed !== shown) {
+    if (offered) setRefused(null);
+    else if (refused.pressed !== null) setRefused({ ...refused, pressed: null });
+  }
   // The server refused this very offer for good: it stays away until the page brings the new status. `step_passed` asks to try again.
-  const gone = refused !== null && refused.reason !== "step_passed" && refused.pressed === JSON.stringify(view);
-  const offer = !sending && !waiting && !gone && (view.kind === "eligible" || view.kind === "partial") ? view : null;
+  const gone = refused !== null && refused.reason !== "step_passed" && refused.pressed === shown;
+  const offer = !sending && !waiting && !gone ? offered : null;
   const percent = view.kind === "partial" ? view.percent : 100;
   // The percent on screen when the question opened. If a refresh lowers it before the press, the server answers `step_passed`.
   const askedPercent = useRef(percent);
@@ -112,7 +119,7 @@ export function CancellationPanel({
     try {
       const reply = await requestCancellation(reference, orderItemId, kind, kind === "cancel" ? askedPercent.current : undefined);
       if (reply.kind === "not_eligible") {
-        setRefused(reply.reason && { reason: reply.reason, pressed: JSON.stringify(view) });
+        setRefused(reply.reason && { reason: reply.reason, pressed: shown });
         setStep("idle");
         panelRef.current?.focus();
         onChanged();

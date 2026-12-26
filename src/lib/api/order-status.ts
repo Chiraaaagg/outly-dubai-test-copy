@@ -51,6 +51,7 @@ async function send(method: "GET" | "POST", path: string, body?: unknown): Promi
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   let res: Response;
+  let payload: unknown = null;
   try {
     res = await fetch(path, {
       method,
@@ -61,16 +62,15 @@ async function send(method: "GET" | "POST", path: string, body?: unknown): Promi
       referrerPolicy: "no-referrer",
       signal: controller.signal,
     });
+    // The time limit covers the body too: a connection can die after the headers. A body that is no JSON reads as null.
+    payload = await res.json().catch((e: unknown) => {
+      if (controller.signal.aborted) throw e;
+      return null;
+    });
   } catch (e) {
-    clearTimeout(timer);
     throw new OrderRequestError(e instanceof DOMException && e.name === "AbortError" ? "timeout" : "offline");
-  }
-  clearTimeout(timer);
-  let payload: unknown = null;
-  try {
-    payload = await res.json();
-  } catch {
-    payload = null;
+  } finally {
+    clearTimeout(timer);
   }
   if (res.status === 429) throw new OrderRequestError("rate_limited", 429, retryAfterMs(res.headers.get("retry-after")));
   return { status: res.status, body: payload };

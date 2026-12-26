@@ -346,6 +346,42 @@ describe("CancellationPanel: a refused late press", () => {
     expect(plain(htmlOf({ kind: "not_eligible", reason: "past_deadline", exceptionAllowed: false }))).toBe(TEXT);
   });
 
+  it("an offer that comes back after another status is a new one: its button is there and the old reason is gone", async () => {
+    const asked = requested({ status: "exception_open", requestKind: "exception" });
+    const closed: CancellationView = { kind: "not_eligible", reason: "payment_not_refundable", exceptionAllowed: true };
+    for (const between of [asked, closed]) {
+      for (const back of [FULL, { ...FULL, askedAt: "2030-01-11T05:00:00.000Z" }]) {
+        hooks.cells = [];
+        await late();
+        expect(htmlOf(between)).toContain('role="alert"');
+        // React draws again at once when a state changes while drawing.
+        draw(back);
+        const html = htmlOf(back);
+        expect(html).not.toContain('role="alert"');
+        expect(buttons(draw(back)).map((b) => textOf(b.props.children))).toEqual(["Cancel this booking"]);
+        // For good: the same status as before brings nothing back.
+        expect(htmlOf(between)).not.toContain('role="alert"');
+      }
+    }
+  });
+
+  it("another offer right after the refusal stands without the old reason", async () => {
+    await late();
+    draw(PARTIAL);
+    expect(htmlOf(PARTIAL)).not.toContain('role="alert"');
+    expect(buttons(draw(PARTIAL))).toHaveLength(1);
+  });
+
+  it("a refused question to our team is forgotten when a cancel is offered", async () => {
+    const closed: CancellationView = { kind: "not_eligible", reason: "payment_not_refundable", exceptionAllowed: true };
+    api.requestCancellation.mockResolvedValueOnce({ kind: "not_eligible", reason: "payment_not_refundable" });
+    await press(closed, "Ask our team");
+    expect(htmlOf(closed)).toContain('role="alert"');
+    draw(FULL);
+    expect(htmlOf(FULL)).not.toContain('role="alert"');
+    expect(buttons(draw(FULL))).toHaveLength(1);
+  });
+
   it("an amount that changed keeps its offer: the client is asked to try again", async () => {
     api.requestCancellation.mockResolvedValueOnce({ kind: "not_eligible", reason: "step_passed" });
     await press(FULL, "Cancel this booking");

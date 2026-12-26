@@ -93,6 +93,50 @@ describe("fetchOrderStatus", () => {
   });
 });
 
+describe("an answer whose body never ends", () => {
+  /** Headers at once, then nothing. As in a browser, an abort breaks the read of the body. */
+  const stalled = (status: number) =>
+    vi.fn(async (_url: string, init: RequestInit) => {
+      const body = new ReadableStream({
+        start: (stream) => init.signal!.addEventListener("abort", () => stream.error(new DOMException("Aborted", "AbortError"))),
+      });
+      return new Response(body, { status, headers: { "content-type": "application/json" } });
+    });
+
+  it("ends as a timeout after 20 seconds, for the status and for a cancellation", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const [status, call] of [
+        [200, () => fetchOrderStatus("OUT-123455")],
+        [202, () => requestCancellation("OUT-123455", "item-1", "cancel", 100)],
+      ] as const) {
+        vi.stubGlobal("fetch", stalled(status));
+        const ended = vi.fn();
+        const failed = call().then(ended, (e: unknown) => (ended(), e));
+        await vi.advanceTimersByTimeAsync(19_999);
+        expect(ended).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await failed).toMatchObject({ name: "OrderRequestError", kind: "timeout" });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a body that is no JSON is still a server fault, and no answer leaves its timer behind", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>", { status: 200 })));
+      await expect(fetchOrderStatus("OUT-123455")).rejects.toMatchObject({ kind: "server", status: 200 });
+      vi.stubGlobal("fetch", reply(200, STATUS));
+      await fetchOrderStatus("OUT-123455");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("requestCancellation", () => {
   it("posts the item and kind and returns the request status", async () => {
     vi.stubGlobal("fetch", reply(202, { status: "requested" }));
