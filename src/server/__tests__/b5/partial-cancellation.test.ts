@@ -1046,7 +1046,7 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
       // What staff and the client read.
       const detail = (await queue.orderDetail(as("ops"), o.reference))!;
       expect(detail.items[0].manualCancellation).toBeNull();
-      expect(detail.cancellations[0].reason).toBe("Cancelled. TravelDesk returned nothing, so nothing was refunded");
+      expect(detail.cancellations[0].reason).toBe("Cancelled. TravelDesk returned nothing, so no refund is due");
       const body = await (await GET(apiRequest(`/api/orders/${o.reference}/status`, { cookie: A.cookie, headers: { "x-real-ip": nextIp() } }), params({ reference: o.reference }))).json();
       expect(body.state).toBe("cancelled");
       expect(body.items[0].cancellation).toMatchObject({ kind: "requested", status: "refused", noRefund: true });
@@ -2181,6 +2181,27 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         await prisma.cancellationRequest.update({ where: { id: made.id }, data: { status: "refund_failed", reasonCode, attentionRequiredAt: new Date() } });
         return made;
       };
+      /** A 0 that was saved while the request stays open, and why. */
+      const HELD = (heldBy: string) => ({ ...RECORDED(0), heldBy });
+      const OPEN_ZERO = { status: "refund_failed", refundId: null, closedAt: null, attentionRequiredAt: expect.any(Date), eligibility: { returnedPercent: 0 } };
+      /** Another item on the same order. Items are fixed once an order has its payment saga, so triggers are off for this one insert. */
+      const secondItem = async (o: InstantOrder) => {
+        const { uuidv7 } = await import("@/server/lib/ids");
+        const base = await prisma.orderItem.findUniqueOrThrow({ where: { id: o.itemId } });
+        const id = uuidv7();
+        await prisma.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe("SET LOCAL session_replication_role = replica");
+          await tx.orderItem.create({ data: { ...base, id, quoteId: null, quoteLineIndex: null, pax: base.pax as object, marginSnapshot: base.marginSnapshot as object, cancellationPolicySnapshot: base.cancellationPolicySnapshot as object, addons: base.addons as object } as never });
+        });
+        return id;
+      };
+      /** A refund of ours for an item that no cancellation request names. */
+      const refundOf = async (o: InstantOrder, orderItemId: string, amountMinor: bigint, status: string) => {
+        const { uuidv7 } = await import("@/server/lib/ids");
+        const id = uuidv7();
+        await prisma.refund.create({ data: { id, paymentId: o.paymentId, orderItemId, provider: "fake_aed_card", idempotencyKey: `zz-b5p-${run}-${id}`, amountMinor, currency: "AED", status, reason: "zz_other" } });
+        return id;
+      };
 
       it("no refund was opened: the share can be corrected, nothing is sent, and the close asks for the new share", async () => {
         const { o, id } = await cancelledAt50("fix-share");
@@ -2204,15 +2225,27 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         expect(await svc.refundSettledElsewhere(prisma, id)).toBe(true);
       });
 
-      it("corrected to 0: only when the provider shows that no money went back, and then it ends as cancelled with no refund", async () => {
+      it("corrected to 0: always saved, and it ends as cancelled with no refund only when the provider shows that no money went back", async () => {
         const { o, id } = await refusedRefund("fix-zero");
         const before = await row(id);
-        for (const overrides of [NOTHING, DOWN]) expect(await record(o, id, 0, { overrides })).toEqual({ ok: false, reason: "provider_unread" });
-        expect(await row(id)).toEqual(before);
+        expect(await record(o, id, 0, { overrides: NOTHING })).toEqual(HELD("provider_mismatch"));
+        const held = await row(id);
+        expect(held).toMatchObject({ ...OPEN_ZERO, reasonCode: before.reasonCode, attentionRequiredAt: before.attentionRequiredAt });
+        // The page asks for no refund any more, and the 0 can be recorded again.
+        const open = await detail(o);
+        expect(open.cancellations[0]).toMatchObject({ share: { percent: 0, minor: "0", recorded: true } });
+        expect(open.items[0].manualCancellation).toMatchObject({ requestId: id, returnedPercent: 0, refundRefused: true });
+        // The same 0 again, still not proven: only the reason is new, and nothing is written.
+        expect(await record(o, id, 0, { overrides: DOWN })).toEqual(HELD("provider_unread"));
+        expect(await row(id)).toEqual(held);
+        expect(await audits(id, "order.cancel_supplier_return_recorded")).toBe(2);
+        expect(await audits(id, "order.cancel_closed_no_refund")).toBe(0);
+        for (let n = 0; n < 2; n++) await service().advanceOpen(EVERY);
+        expect(await row(id)).toEqual(held);
         expect(await record(o, id, 0)).toEqual(RECORDED(0));
         expect(await row(id)).toMatchObject({ status: "refused", reasonCode: "cancelled_no_refund", closedAt: expect.any(Date), attentionRequiredAt: null, refundId: null, eligibility: { returnedPercent: 0 } });
         expect(await audits(id, "order.cancel_closed_no_refund")).toBe(1);
-        expect(await audits(id, "order.cancel_supplier_return_recorded")).toBe(2);
+        expect(await audits(id, "order.cancel_supplier_return_recorded")).toBe(3);
         expect(await refunds(o)).toEqual([]);
         const shown = await detail(o);
         expect(shown.items[0].manualCancellation).toBeNull();
@@ -2220,17 +2253,76 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         expect(await record(o, id, 40)).toEqual({ ok: false, reason: "ended" });
       });
 
-      it("corrected to 0 after money went back: refused, whether Outly knew of it or the provider says so now", async () => {
+      it("corrected to 0 after money went back: saved but not ended, whether Outly knew of it or the provider says so now", async () => {
         const known = await refusedRefund("fix-zero-known");
         await prisma.payment.update({ where: { id: known.o.paymentId }, data: { refundedMinor: 1n } });
         const told = await refusedRefund("fix-zero-told");
         for (const [{ o, id }, overrides] of [[known, {}], [told, provider({ over: { refundedMinor: HALF } }).overrides]] as const) {
           const before = await row(id);
-          expect(await record(o, id, 0, { overrides })).toEqual({ ok: false, reason: "money_back" });
-          expect(await row(id)).toEqual(before);
+          expect(await record(o, id, 0, { overrides })).toEqual(HELD("money_back"));
+          expect(await row(id)).toMatchObject({ ...OPEN_ZERO, reasonCode: before.reasonCode });
+          expect(await audits(id, "order.cancel_supplier_return_recorded")).toBe(2);
           expect(await audits(id, "order.cancel_closed_no_refund")).toBe(0);
+          // A person may end it with the evidence; it never counts as refunded.
+          expect(await service(overrides).refundCloseProof(id)).toBe("evidence");
+          expect(await svc.refundSettledElsewhere(prisma, id)).toBe(false);
         }
         expect(await payment(told.o)).toMatchObject({ refundedMinor: HALF });
+      });
+
+      it("corrected to 0 while another refund of the payment is open: saved, not ended, and no evidence ends it either", async () => {
+        const { o, id } = await refusedRefund("zero-open-before");
+        const other = await refundOf(o, await secondItem(o), 10_000n, "accepted");
+        const p = provider();
+        expect(await record(o, id, 0, { overrides: p.overrides })).toEqual(HELD("refund_open"));
+        expect(p.getPayment).not.toHaveBeenCalled();
+        expect(await row(id)).toMatchObject(OPEN_ZERO);
+        for (const overrides of [{}, NOTHING]) expect(await service(overrides).refundCloseProof(id)).toBeNull();
+        // It settles as our own refund of the other item: nothing went back for this one.
+        await prisma.refund.update({ where: { id: other }, data: { status: "succeeded" } });
+        await prisma.payment.update({ where: { id: o.paymentId }, data: { refundedMinor: 10_000n } });
+        expect(await service().refundCloseProof(id)).toBeNull();
+        expect(await record(o, id, 0)).toEqual(RECORDED(0));
+        expect(await row(id)).toMatchObject({ status: "refused", reasonCode: "cancelled_no_refund" });
+
+        // Opened while the provider was read: seen with the payment locked.
+        const during = await refusedRefund("zero-open-during");
+        const itemB = await secondItem(during.o);
+        const opens = provider({ after: () => refundOf(during.o, itemB, 10_000n, "requested") });
+        expect(await record(during.o, during.id, 0, { overrides: opens.overrides })).toEqual(HELD("refund_open"));
+        expect(opens.getPayment).toHaveBeenCalledTimes(1);
+        expect(await row(during.id)).toMatchObject(OPEN_ZERO);
+        const proof = await refusedRefund("zero-open-proof");
+        const itemC = await secondItem(proof.o);
+        expect(await record(proof.o, proof.id, 0, { overrides: provider({ over: { refundedMinor: 10_000n } }).overrides })).toEqual(HELD("money_back"));
+        expect(await service(provider({ after: () => refundOf(proof.o, itemC, 1_000n, "requested") }).overrides).refundCloseProof(proof.id)).toBeNull();
+      });
+
+      it("corrected to 0 after a refund of ours for the same item that no request names: money went back", async () => {
+        const { o, id } = await refusedRefund("zero-own");
+        await refundOf(o, o.itemId, 5_000n, "succeeded");
+        await prisma.payment.update({ where: { id: o.paymentId }, data: { refundedMinor: 5_000n } });
+        expect(await (await import("@/server/payments/refunds")).refundedOutsideOutlyMinor(prisma, o.paymentId)).toBe(0n);
+        expect(await record(o, id, 0)).toEqual(HELD("money_back"));
+        expect(await row(id)).toMatchObject(OPEN_ZERO);
+        expect(await service().refundCloseProof(id)).toBe("evidence");
+      });
+
+      it("two items: the other one refunded by us does not hold a 0, refunded outside it does", async () => {
+        const ours = await refusedRefund("zero-two-ours");
+        await refundOf(ours.o, await secondItem(ours.o), 10_000n, "succeeded");
+        await prisma.payment.update({ where: { id: ours.o.paymentId }, data: { refundedMinor: 10_000n } });
+        expect(await record(ours.o, ours.id, 0)).toEqual(RECORDED(0));
+        expect(await row(ours.id)).toMatchObject({ status: "refused", reasonCode: "cancelled_no_refund" });
+
+        const outside = await cancelledAt50("zero-two-outside");
+        await secondItem(outside.o);
+        await prisma.payment.update({ where: { id: outside.o.paymentId }, data: { refundedMinor: 10_000n } });
+        expect(await service().advance((await row(outside.id)) as never)).toBe("refund_failed");
+        expect(await row(outside.id)).toMatchObject(STOPPED);
+        expect(await record(outside.o, outside.id, 0)).toEqual(HELD("money_back"));
+        expect(await row(outside.id)).toMatchObject({ ...OPEN_ZERO, reasonCode: "refund_made_outside_outly" });
+        expect(await service().refundCloseProof(outside.id)).toBe("evidence");
       });
 
       it("a refund was opened and failed: the share is final, and says why", async () => {
@@ -2267,12 +2359,16 @@ describe.skipIf(!dbEnabled)("partial refund steps: cancelled by hand (doc 32)", 
         const { o, id } = await refusedRefund("zero-close", "refund_provider_mismatch");
         expect(await service(NOTHING).refundCloseProof(id)).toBe("evidence");
         await prisma.cancellationRequest.update({ where: { id }, data: { eligibility: { ...manualLockSnapshot(50, UNTIL_50), returnedPercent: 0 } } });
-        expect(await service(NOTHING).refundCloseProof(id)).toBeNull();
+        // Still no match: a person may end it. A provider that is only down proves nothing.
+        expect(await service(NOTHING).refundCloseProof(id)).toBe("evidence");
+        expect(await service(DOWN).refundCloseProof(id)).toBeNull();
+        // All of the money is back: still the evidence, never the provider's total, which would mean refunded.
         await prisma.payment.update({ where: { id: o.paymentId }, data: { refundedMinor: PAYABLE } });
-        expect(await service().refundCloseProof(id)).toBeNull();
+        expect(await service().refundCloseProof(id)).toBe("evidence");
         expect(await svc.refundSettledElsewhere(prisma, id)).toBe(false);
-        // Nothing went back after all: recording 0 once more ends it.
+        // Nothing went back after all: no person has to decide, and recording 0 once more ends it.
         await prisma.payment.update({ where: { id: o.paymentId }, data: { refundedMinor: 0n } });
+        expect(await service().refundCloseProof(id)).toBeNull();
         expect(await record(o, id, 0)).toEqual(RECORDED(0));
         expect(await row(id)).toMatchObject({ status: "refused", reasonCode: "cancelled_no_refund" });
       });

@@ -267,7 +267,7 @@ describe("projectCustomerStatus: one honest state per saga state", () => {
     const out = projectCustomerStatus(snap("fulfilled", { captured: true, item: { booking: cancelled, tickets: { fulfilment: "not_applicable", documents: [] }, cancellation: null, request } }), NOW);
     expect(out.state).toBe("cancelled");
     expect(out.headline).toBe("Your booking is cancelled.");
-    expect(out.nextStep).toBe("The operator returned nothing to us, so there is no refund. Message us on WhatsApp if you have a question.");
+    expect(out.nextStep).toBe("The operator returned nothing to us, so no refund is due for this booking. Message us on WhatsApp if you have a question.");
     expect(out.steps.refund ?? null).toBeNull();
     expect(out.items[0].cancellation).toMatchObject({ kind: "requested", status: "refused", noRefund: true });
     // The same status without the mark is a refusal: the booking stands.

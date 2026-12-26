@@ -25,7 +25,8 @@ import { cleanupCustomerRows, instantOrder, setupCustomerFixtures, type Customer
  *    cancellation TravelDesk never answers clearly. Same evidence, code and
  *    second person; it refunds nothing. TravelDesk is read when it is
  *    applied, and only an unclear answer lets it go on. A manual refund whose
- *    payment cannot be matched at the provider closes on the evidence.
+ *    payment cannot be matched at the provider closes on the evidence. One
+ *    recorded as 0 ends as cancelled with no refund, never as refunded.
  *  - R-B5-18: the `refund_failed` recheck reads only rows whose refund changed
  *    since the request was last written.
  *
@@ -134,7 +135,7 @@ describe.skipIf(!dbEnabled)("B5 review fixes: refund_failed close, staff clears,
     A = await createCustomer(run, syntheticPhone(run, 71));
     const { encryptSecret, generateTotpSecret } = await import("@/server/lib/crypto");
     // One admin per concern: a step-up is limited to 8 per user per 10 minutes (approval.service.ts), shared with login.
-    for (const label of ["a", "b", "c", "d", "e", "f", "g", "h", "i"]) {
+    for (const label of ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"]) {
       staff[label] = await createStaff(run, `rc-${label}`, ["admin"]);
       const secret = generateTotpSecret();
       secrets.set(label, secret);
@@ -476,6 +477,127 @@ describe.skipIf(!dbEnabled)("B5 review fixes: refund_failed close, staff clears,
       expect(asked.status).toBe("pending");
       await expect(approve("i", asked, reads({ proof: [null] }))).rejects.toMatchObject({ code: "CONFLICT" });
       expect(await request(late)).toMatchObject({ status: "refund_failed", closedAt: null });
+    });
+
+    describe("close_refund_failed on a request recorded as 0: cancelled with no refund", () => {
+      const CLOSED = { status: "refused", reasonCode: "cancelled_no_refund", refundId: null, closedAt: expect.any(Date), attentionRequiredAt: null };
+      /** The real reads, on a payment provider that cannot be matched, or that shows the total Outly has recorded. */
+      const real = (matched: boolean) => {
+        const getPayment = async (gatewayPaymentId: string) => {
+          const p = await prisma.payment.findFirstOrThrow({ where: { gatewayPaymentId } });
+          return { kind: "ok", payment: { providerPaymentId: gatewayPaymentId, providerOrderId: p.providerOrderId, accountId: "zz-acct", status: "captured", currency: "AED", amountMinor: p.amountMinor, capturedMinor: p.capturedMinor, refundedMinor: p.refundedMinor, method: "card", threeDs: "passed", risk: "normal", authorizedAt: null, authorizationExpiresAt: null } };
+        };
+        const gateway = { account: () => ({ provider: "fake_aed_card", environment: "test", accountId: "zz-acct", rail: "aed_card" }), getPayment };
+        return svc.createCancellationService({ gateways: { forProvider: () => (matched ? gateway : null) } as never });
+      };
+      /** Cancelled at TravelDesk with 50% recorded, and its refund refused before one was opened. */
+      async function refusedRefund(label: string, reasonCode: string) {
+        const id = await manual(label, { status: "refund_failed", reasonCode, eligibility: { mode: "manual", lockedPercent: 50, lockedStepUntilUtc: "2030-01-14T06:00:00.000Z", returnedPercent: 50 } });
+        const r = await request(id);
+        await prisma.supplierBooking.update({ where: { id: r.supplierBookingId! }, data: { state: "cancelled", cancelledAt: new Date() } });
+        const payment = await prisma.payment.findFirstOrThrow({ where: { orderId: r.orderId! } });
+        await prisma.payment.update({ where: { id: payment.id }, data: { providerOrderId: `zz-po-${payment.id}` } });
+        return { id, orderId: r.orderId!, itemId: r.orderItemId!, paymentId: payment.id };
+      }
+      const record = (s: ReturnType<typeof real>, x: { id: string; orderId: string }, percent: number) => s.recordReturned(admin("j"), { orderId: x.orderId, requestId: x.id, percent, evidence: EVIDENCE });
+      const askAs = (label: string, id: string, outcome: "no_refund_due" | "refunded_at_provider", r: ResolutionReads, environment: "test" | "production" = "test") => {
+        const at = tick();
+        return ops.requestResolution(admin(label), closeInput(id, { outcome }), { environment, totpCode: code(label, at), now: at, reads: r });
+      };
+      const clientReads = async (orderId: string) => {
+        const { loadStatusSnapshot, projectCustomerStatus } = await import("@/server/services/order-status.service");
+        return projectCustomerStatus((await loadStatusSnapshot({ orderId, canDownload: true }))!, new Date());
+      };
+      const FALSE_WORDS = /nothing was refunded|there is no refund|refunded in full|did not go through|refund is on its way/i;
+
+      it("a payment that never matches: 0 is saved, and the evidence ends it with no refund", async () => {
+        const { capabilityService } = await import("@/server/services/capability.service");
+        const revoke = vi.spyOn(capabilityService, "revokeAllForOrders");
+        const x = await refusedRefund("rz-mismatch", "refund_provider_mismatch");
+        const s = real(false);
+        expect(await record(s, x, 0)).toMatchObject({ ok: true, returnedPercent: 0, heldBy: "provider_mismatch" });
+        expect(await request(x.id)).toMatchObject({ status: "refund_failed", closedAt: null, eligibility: { returnedPercent: 0 } });
+
+        // Asked from a page that still showed 50%: never closed as refunded.
+        expect(await askAs("j", x.id, "refunded_at_provider", s)).toEqual({ status: "refused", reason: "record_changed" });
+        expect(revoke).not.toHaveBeenCalled();
+        expect((await askAs("j", x.id, "no_refund_due", s)).status).toBe("applied");
+        expect(await request(x.id)).toMatchObject(CLOSED);
+        // The ending's own audit and checkout access, and the resolution says what it did.
+        expect(await audits("order.cancel_closed_no_refund", x.id)).toHaveLength(1);
+        const [applied] = await audits("booking.privileged_resolution.applied", x.id);
+        expect((applied.after as { codes: unknown }).codes).toEqual({ action: "close_refund_failed", outcome: "no_refund_due", proof: "evidence" });
+        expect(revoke).toHaveBeenCalledTimes(1);
+        expect(revoke.mock.calls[0]![1]).toEqual([x.orderId]);
+        revoke.mockRestore();
+        expect(await prisma.refund.count({ where: { orderItemId: x.itemId } })).toBe(0);
+
+        const view = await clientReads(x.orderId);
+        expect(view).toMatchObject({ state: "cancelled", nextStep: "The operator returned nothing to us, so no refund is due for this booking. Message us on WhatsApp if you have a question." });
+        expect(view.items[0]!.cancellation).toMatchObject({ kind: "requested", status: "refused", noRefund: true });
+        expect(JSON.stringify(view)).not.toMatch(FALSE_WORDS);
+      });
+
+      it("two items, the other one refunded in the provider's dashboard: a second person ends this one with no refund", async () => {
+        const x = await refusedRefund("rz-two", "refund_made_outside_outly");
+        const base = await prisma.orderItem.findUniqueOrThrow({ where: { id: x.itemId } });
+        const itemB = uuidv7();
+        // Items are fixed once an order has its payment saga, so triggers are off for this one insert.
+        await prisma.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe("SET LOCAL session_replication_role = replica");
+          await tx.orderItem.create({ data: { ...base, id: itemB, quoteId: null, quoteLineIndex: null, pax: base.pax as object, marginSnapshot: base.marginSnapshot as object, cancellationPolicySnapshot: base.cancellationPolicySnapshot as object, addons: base.addons as object } as never });
+        });
+        extraItems.push(itemB);
+        await prisma.payment.update({ where: { id: x.paymentId }, data: { refundedMinor: 10_000n, status: "partially_refunded" } });
+        const s = real(true);
+        expect(await record(s, x, 0)).toMatchObject({ ok: true, returnedPercent: 0, heldBy: "money_back" });
+        const asked = await askAs("k", x.id, "no_refund_due", s, "production");
+        expect(asked.status).toBe("pending");
+        expect(await request(x.id)).toMatchObject({ status: "refund_failed", closedAt: null });
+        expect((await approve("l", asked, s)).status).toBe("applied");
+        expect(await request(x.id)).toMatchObject(CLOSED);
+        expect(await audits("order.cancel_closed_no_refund", x.id)).toHaveLength(1);
+        expect((await prisma.payment.findUniqueOrThrow({ where: { id: x.paymentId } })).refundedMinor).toBe(10_000n);
+        const view = await clientReads(x.orderId);
+        expect(view.items.filter((i) => i.cancellation.kind === "requested" && i.cancellation.noRefund)).toHaveLength(1);
+        expect(JSON.stringify(view)).not.toMatch(FALSE_WORDS);
+      });
+
+      it("a new record voids an approval already asked for, to 0 and away from it", async () => {
+        const s = real(false);
+        const down = await refusedRefund("rz-void-to", "refund_provider_mismatch");
+        const asRefunded = await askAs("k", down.id, "refunded_at_provider", s, "production");
+        expect(asRefunded.status).toBe("pending");
+        await record(s, down, 0);
+        await expect(approve("l", asRefunded, s)).rejects.toMatchObject({ code: "CONFLICT" });
+        expect(await request(down.id)).toMatchObject({ status: "refund_failed", closedAt: null, eligibility: { returnedPercent: 0 } });
+
+        const up = await refusedRefund("rz-void-from", "refund_provider_mismatch");
+        await record(s, up, 0);
+        const asNothing = await askAs("k", up.id, "no_refund_due", s, "production");
+        expect(asNothing.status).toBe("pending");
+        await record(s, up, 20);
+        await expect(approve("l", asNothing, s)).rejects.toMatchObject({ code: "CONFLICT" });
+        expect(await request(up.id)).toMatchObject({ status: "refund_failed", closedAt: null, eligibility: { returnedPercent: 20 } });
+        // And a share that is due never ends with no refund.
+        expect(await askAs("k", up.id, "no_refund_due", s)).toEqual({ status: "refused", reason: "record_changed" });
+      });
+
+      it("not without the proof, nor while another refund of the payment is open under the lock", async () => {
+        const x = await refusedRefund("rz-held", "refund_provider_mismatch");
+        await record(real(false), x, 0);
+        const before = await request(x.id);
+        expect(await askAs("m", x.id, "no_refund_due", reads({ proof: [null] }))).toEqual({ status: "refused", reason: "no_refund_not_settled" });
+        await expect(askAs("m", x.id, "no_refund_due", reads({ proof: ["evidence", null] }))).rejects.toMatchObject({ code: "CONFLICT" });
+        // Opened after the provider was read.
+        const open = await refund({ paymentId: x.paymentId, itemId: x.itemId }, "requested", { amountMinor: 1_000n });
+        await expect(askAs("m", x.id, "no_refund_due", reads({ proof: ["evidence", "evidence"] }))).rejects.toMatchObject({ code: "CONFLICT" });
+        expect(await request(x.id)).toEqual(before);
+        expect(await audits("order.cancel_closed_no_refund", x.id)).toEqual([]);
+        await prisma.refund.update({ where: { id: open }, data: { status: "failed" } });
+        expect((await askAs("m", x.id, "no_refund_due", reads({ proof: ["evidence", "evidence"] }))).status).toBe("applied");
+        expect(await request(x.id)).toMatchObject(CLOSED);
+      });
     });
   });
 

@@ -755,7 +755,7 @@ function words(
       if (closedDeskOrder(s) && s.payment && s.payment.capturedMinor > s.payment.refundedMinor) {
         return { headline: "Your booking is cancelled.", nextStep: "If you have a question about your payment, message us on WhatsApp with your reference." };
       }
-      if (unrefunded === s.items.length) return { headline: "Your booking is cancelled.", nextStep: "The operator returned nothing to us, so there is no refund. Message us on WhatsApp if you have a question." };
+      if (unrefunded === s.items.length) return { headline: "Your booking is cancelled.", nextStep: "The operator returned nothing to us, so no refund is due for this booking. Message us on WhatsApp if you have a question." };
       if (unrefunded) return { headline: "Your order is cancelled.", nextStep: "Each activity below shows whether there was a refund." };
       return { headline: "Your booking is cancelled.", nextStep: "Nothing more is owed. Any refund shown below has been completed." };
     case "needs_attention":

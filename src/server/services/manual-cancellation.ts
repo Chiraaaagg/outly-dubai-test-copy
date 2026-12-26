@@ -50,7 +50,7 @@ export const REFUND_REFERENCE_REASON = "refund_reference_mismatch";
 
 /** The booking is cancelled, but nobody has recorded what TravelDesk returns, so the refund waits. */
 export const RETURN_NOT_RECORDED_REASON = "supplier_return_not_recorded";
-/** Ended `refused` although the booking is cancelled: TravelDesk returned nothing, so nothing was refunded. */
+/** Ended `refused` although the booking is cancelled: TravelDesk returned nothing, so no refund is due. */
 export const CANCELLED_NO_REFUND_REASON = "cancelled_no_refund";
 
 /** A Desk client's own request to cancel waits for our team, and free cancellation ends soon, or has ended meanwhile (`warnClientAsks`). */

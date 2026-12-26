@@ -310,12 +310,15 @@ function partialProgressText(status: CancellationRequestStatus, partial: Partial
       return partial.upTo ? null : `The operator has cancelled this booking and your refund has been started: ${partialShare(partial)}.`;
     case "refunded":
       return partial.upTo ? null : `The operator has cancelled this booking and your refund has been sent: ${partialShare(partial)}.`;
+    // Nothing is due, so nothing failed for the client. Our team still has to close it.
+    case "refund_failed":
+      return partial.percent === 0 && !partial.upTo ? NO_REFUND_TEXT : null;
     default:
       return null;
   }
 }
 
-const NO_REFUND_TEXT = "The operator has cancelled this booking and returned nothing to us, so there is no refund.";
+const NO_REFUND_TEXT = "The operator has cancelled this booking and returned nothing to us, so no refund is due for it.";
 
 /** Plain progress sentence for an existing request. Promises nothing beyond what the status says. */
 export function cancellationProgressText(status: CancellationRequestStatus, requestKind: "supported" | "exception", partial: PartialRefund | null = null, noRefund = false): string {

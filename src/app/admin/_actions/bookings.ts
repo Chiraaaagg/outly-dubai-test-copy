@@ -7,7 +7,7 @@ import { Errors } from "@/server/lib/errors";
 import { parseWith } from "@/server/lib/http";
 import { authService } from "@/server/services/auth.service";
 import { fmtMinor } from "@/app/admin/_components/desk/format";
-import { cancellationService, type ManualCheckOutcome, type ManualRefusalResult, type ManualReturn, type RecordReturnedResult } from "@/server/services/cancellation.service";
+import { cancellationService, type ManualCheckOutcome, type ManualRefusalResult, type ManualReturn, type RecordReturnedResult, type ZeroHeldBy } from "@/server/services/cancellation.service";
 import { approvalEnvironment, evidenceField, OPS_QUEUE_PERMISSION, opsQueueService, REFETCH_REASONS, type ResolutionResult } from "@/server/services/ops-queue.service";
 import { form, runAction, type ActionResult } from "./result";
 
@@ -226,8 +226,14 @@ const RETURN_REFUSED_TEXT: Record<Exclude<Extract<RecordReturnedResult, { ok: fa
   failed_refund: "The refund was started and failed, so the recorded share is final. Nothing changed. Check the payment provider.",
   ended: "This request is not open any more. Nothing changed.",
   lock_unreadable: "The most this client can get cannot be read. Nothing was recorded. Send this to a manager.",
-  money_back: "Money already went back to the client, so this cannot end with no refund. Nothing changed. Check the payment provider.",
-  provider_unread: "0 can be recorded now only when the payment provider shows that no money went back. That could not be read. Nothing changed. Try again later.",
+};
+
+/** Why a recorded 0 did not close the request, and what to do. The money is named for the payment: it may be for another booking of the order. */
+const ZERO_HELD_TEXT: Record<ZeroHeldBy, string> = {
+  provider_unread: "Not closed yet: the payment provider cannot be read just now. Record 0 again later to close it.",
+  provider_mismatch: "Not closed yet: this payment does not match our payment account. Check the provider's dashboard, then have this request closed with no refund.",
+  refund_open: "Not closed yet: another refund on this payment is still open. Record 0 again once it is done.",
+  money_back: "Not closed yet: money already went back on this payment. Check what it was for, then have this request closed with no refund.",
 };
 
 /** "TravelDesk returns N%": what the client gets back. The refund itself waits until TravelDesk shows the booking cancelled. */
@@ -247,6 +253,6 @@ export async function recordReturnedAction(_prev: ManualCancelResult | null, fd:
       throw r.reason === "too_high" ? Errors.validation({ percent: `The client can get at most ${r.max}%` }) : Errors.conflict(RETURN_REFUSED_TEXT[r.reason]);
     }
     const gets = r.refundMinor === null ? "" : ` The client gets ${fmtMinor(Number(r.refundMinor), r.currency)}.`;
-    return { message: r.returnedPercent === 0 ? "Recorded: TravelDesk returns nothing. No refund." : `Recorded: TravelDesk returns ${r.returnedPercent}%.${gets}`, ended: false, requestId: input.requestId };
+    return { message: r.returnedPercent === 0 ? `Recorded: TravelDesk returns nothing. ${r.heldBy ? ZERO_HELD_TEXT[r.heldBy] : "No refund."}` : `Recorded: TravelDesk returns ${r.returnedPercent}%.${gets}`, ended: false, requestId: input.requestId };
   });
 }

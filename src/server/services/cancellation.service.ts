@@ -398,7 +398,7 @@ async function sagaPaymentForItem(db: Db, orderItemId: string): Promise<{ paymen
  * for it, not the whole allocation; one from before that record was kept, its
  * locked percent. One whose lock cannot be read is owed the whole allocation:
  * nobody can tell the percent, and more than that is never due. One recorded as
- * 0 is never settled as refunded: it ends with nothing refunded (`recordReturned`).
+ * 0 is never settled as refunded: it ends as `cancelled_no_refund` (`recordReturned`, `closeWithNothing`).
  * Used by the privileged `close_refund_failed` resolution, which moves no
  * money. Pure read; pass the caller's transaction.
  */
@@ -527,14 +527,21 @@ export type ManualRefusalResult =
   | { ok: false; reason: "unclear"; check: Exclude<ManualCheckOutcome, "cancelled" | "still_booked" | "not_open"> };
 
 /**
- * What `recordReturned` did. `started`: the refund is open or made, so the percent is final. `failed_refund`: it was opened and
- * failed, so the percent is final too. `ended`: the request is closed. `too_high`: more than `max`. The last two are about a 0
- * after a refused refund: `money_back`: money already went back, so "nothing refunded" is not true. `provider_unread`: nobody
- * can tell now whether some did.
+ * Why a record of 0 did not end its `refund_failed` request by itself. `provider_unread`: the payment provider cannot be read
+ * now. `provider_mismatch`: it cannot be matched to this payment, so waiting does not help. `refund_open`: another refund of the
+ * payment is under way. `money_back`: money went back on the payment, for this item or another one. With the second and the
+ * last a person may end it (`refundCloseProof`).
+ */
+export type ZeroHeldBy = "provider_unread" | "provider_mismatch" | "refund_open" | "money_back";
+
+/**
+ * What `recordReturned` did. `heldBy`: a 0 was recorded, and the request is still open. `started`: the refund is open or made, so
+ * the percent is final. `failed_refund`: it was opened and failed, so the percent is final too. `ended`: the request is closed.
+ * `too_high`: more than `max`.
  */
 export type RecordReturnedResult =
-  | { ok: true; returnedPercent: number; refundMinor: string | null; currency: Currency }
-  | { ok: false; reason: "not_found" | "started" | "failed_refund" | "ended" | "lock_unreadable" | "money_back" | "provider_unread" }
+  | { ok: true; returnedPercent: number; refundMinor: string | null; currency: Currency; heldBy?: ZeroHeldBy }
+  | { ok: false; reason: "not_found" | "started" | "failed_refund" | "ended" | "lock_unreadable" }
   | { ok: false; reason: "too_high"; max: number };
 
 /** Staff evidence is kept only as this keyed hash, never as text. */
@@ -918,9 +925,10 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    *
    * Also when the refund was refused before one was opened (`refund_failed` with
    * no refund): staff then refund at the payment provider, and the record says how
-   * much. The status stays and nothing is sent. A 0 there ends the request as
-   * `openItemRefund` does. That says nothing was refunded, so it is taken only
-   * when the provider, read just now, shows that no money went back.
+   * much. The status stays and nothing is sent. A 0 there also ends the request
+   * as `openItemRefund` does, when the provider, read just now, shows that no
+   * money went back on the payment. Otherwise it is recorded all the same, so
+   * nobody refunds the earlier share, and `heldBy` says why it is still open.
    */
   async function recordReturned(actor: Actor, input: { orderId: string; requestId: string; percent: number; evidence: string }): Promise<RecordReturnedResult> {
     const staffId = namedStaff(actor, true);
@@ -930,8 +938,8 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     const facts = row ? (await loadCancellationFacts(row.orderId)).get(row.orderItemId) : undefined;
     if (!row || !facts) return { ok: false, reason: "not_found" };
     const now = deps.now();
-    // Over the network, so before the transaction.
-    const providerRead = percent === 0 && row.status === "refund_failed" && (await manualRefundWait(row.orderItemId)) === null;
+    // Over the network, so before the transaction. A request that fails only after this read was not read for.
+    const wait = percent === 0 && row.status === "refund_failed" ? await manualRefundWait(row.orderItemId) : "refund_provider_unreadable";
     let ended = false;
     const result = await prisma.$transaction(async (tx): Promise<RecordReturnedResult> => {
       const [locked] = await tx.$queryRaw<{ status: string; reason_code: string | null; refund_id: string | null; eligibility: Prisma.JsonObject }[]>`SELECT "status", "reason_code", "refund_id", "eligibility" FROM "cancellation_requests" WHERE "id" = ${row.id}::uuid FOR UPDATE`;
@@ -941,18 +949,11 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
       const max = readManualLock(locked.eligibility)?.percent;
       if (!max) return { ok: false, reason: "lock_unreadable" };
       if (percent > max) return { ok: false, reason: "too_high", max };
-      const ends = failed && percent === 0;
-      if (ends) {
-        const saga = await sagaPaymentForItem(tx, row.orderItemId);
-        if (!providerRead || !saga?.paymentId) return { ok: false, reason: "provider_unread" };
-        await lockPayment(tx, saga.paymentId);
-        if (await otherRefundOpen(tx, saga.paymentId)) return { ok: false, reason: "provider_unread" };
-        // Also a refund Outly made for this item that no other request names.
-        const own = await tx.refund.count({ where: { orderItemId: row.orderItemId, status: "succeeded", cancellationRequest: null } });
-        if (own > 0 || (await refundedOutsideOutlyMinor(tx, saga.paymentId)) > 0n) return { ok: false, reason: "money_back" };
-      }
+      const zero = failed && percent === 0;
+      const heldBy = zero ? await zeroHeldBy(tx, row.orderItemId, wait) : null;
+      const ends = zero && !heldBy;
       const eligibility = { ...locked.eligibility, ...returnedSnapshot(percent, staffId, now) };
-      const recorded: RecordReturnedResult = { ok: true, returnedPercent: percent, refundMinor: requestRefundMinor(eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency };
+      const recorded: RecordReturnedResult = { ok: true, returnedPercent: percent, refundMinor: requestRefundMinor(eligibility, facts.payableMinor)?.toString() ?? null, currency: facts.currency, ...(heldBy ? { heldBy } : {}) };
       const previous = readReturned(locked.eligibility);
       if (previous === percent && !ends) return recorded;
       // A flag that only asked for this record is over.
@@ -981,7 +982,36 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     return result;
   }
 
-  /** Ends a manual request whose record is 0: the booking is cancelled and nothing is refunded. Call with its row locked. `sentInFull`: `sentInFullBefore`. */
+  /** What keeps a record of 0 from ending its failed request by itself; null: nothing. `wait`: what `manualRefundWait` just said. Locks the payment. */
+  async function zeroHeldBy(tx: Tx, orderItemId: string, wait: RefundWaitReason | null): Promise<ZeroHeldBy | null> {
+    const saga = await sagaPaymentForItem(tx, orderItemId);
+    // No payment to read: trying again does not help either.
+    if (!saga?.paymentId) return "provider_mismatch";
+    await lockPayment(tx, saga.paymentId);
+    if (wait === "refund_waits_for_other" || (await otherRefundOpen(tx, saga.paymentId))) return "refund_open";
+    if (wait) return wait === REFUND_MISMATCH_REASON ? "provider_mismatch" : "provider_unread";
+    // Also a refund Outly made for this item that no other request names.
+    const own = await tx.refund.count({ where: { orderItemId, status: "succeeded", cancellationRequest: null } });
+    return own > 0 || (await refundedOutsideOutlyMinor(tx, saga.paymentId)) > 0n ? "money_back" : null;
+  }
+
+  /**
+   * `close_refund_failed` on a record of 0: the same ending as `recordReturned`, after the privileged approval and
+   * `refundCloseProof`. False, and nothing is written, while another refund of the payment is open. Call it with the
+   * request locked, in the caller's transaction.
+   */
+  async function closeWithNothing(tx: Tx, requestId: string, now: Date): Promise<boolean> {
+    const row = await tx.cancellationRequest.findUniqueOrThrow({ where: { id: requestId }, select: { id: true, orderId: true, orderItemId: true, supplierBookingId: true, eligibility: true } });
+    const saga = await sagaPaymentForItem(tx, row.orderItemId);
+    if (saga?.paymentId) {
+      await lockPayment(tx, saga.paymentId);
+      if (await otherRefundOpen(tx, saga.paymentId)) return false;
+    }
+    await endWithNothing(tx, row, await sentInFullBefore(tx, row, row.eligibility), now);
+    return true;
+  }
+
+  /** Ends a manual request whose record is 0: the booking is cancelled and no refund is due. Call with its row locked. `sentInFull`: `sentInFullBefore`. */
   async function endWithNothing(tx: Tx, row: { id: string; orderId: string; orderItemId: string; supplierBookingId: string | null }, sentInFull: ShortRefundRow | null, now: Date): Promise<void> {
     await tx.cancellationRequest.update({ where: { id: row.id }, data: { status: "refused", reasonCode: CANCELLED_NO_REFUND_REASON, closedAt: now, attentionRequiredAt: null, updatedAt: now } });
     await auditFieldChanges(SYSTEM_ACTOR, "order.cancel_closed_no_refund", { type: "cancellation_request", id: row.id }, { fields: ["attentionRequiredAt", "closedAt", "reasonCode", "status"], ids: { orderId: row.orderId, orderItemId: row.orderItemId, supplierBookingId: row.supplierBookingId }, codes: { reasonCode: CANCELLED_NO_REFUND_REASON } }, tx);
@@ -1002,17 +1032,26 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
    * What lets `close_refund_failed` close this request now, or null. `provider`: the provider's total covers it
    * (`refundSettledElsewhere`). `evidence`: it ended because its payment cannot be matched here
    * (`REFUND_MISMATCH_REASON`) and a read just now says the same, so no total will ever show; the staff evidence and
-   * the approval stand in for it. Once the payment can be read again, only the total counts. Reads the provider: call it
-   * outside a transaction.
+   * the approval stand in for it. Once the payment can be read again, only the total counts.
+   *
+   * A record of 0 is never `provider`: no refund is due, so no total covers it. It is `evidence` when the read just now
+   * does not match, or shows money that went back on the payment: only a person can say what that money was for. With
+   * nothing back, recording the 0 again ends it (`recordReturned`).
+   *
+   * Reads the provider: call it outside a transaction.
    */
   async function refundCloseProof(requestId: string): Promise<"provider" | "evidence" | null> {
     const row = await prisma.cancellationRequest.findUnique({ where: { id: requestId }, select: { orderItemId: true, reasonCode: true, eligibility: true } });
-    // Nothing is due, so nothing can close it as refunded, whatever the evidence.
-    if (row && readReturned(row.eligibility) === 0) return null;
+    // A process that never set its gateways up has none for any payment; that says nothing about this one.
+    const setUp = deps.gateways !== paymentGateways || paymentGatewaysWired();
+    if (row && readReturned(row.eligibility) === 0) {
+      if (!setUp) return null;
+      const wait = await manualRefundWait(row.orderItemId);
+      const heldBy = await prisma.$transaction((tx) => zeroHeldBy(tx, row.orderItemId, wait), TX_OPTIONS);
+      return heldBy === "provider_mismatch" || heldBy === "money_back" ? "evidence" : null;
+    }
     if (row?.reasonCode === REFUND_MISMATCH_REASON && readManualLock(row.eligibility)) {
       const saga = await sagaPaymentForItem(prisma, row.orderItemId);
-      // A process that never set its gateways up has none for any payment; that says nothing about this one.
-      const setUp = deps.gateways !== paymentGateways || paymentGatewaysWired();
       if (saga?.paymentId && setUp && (await syncRefundedAtProvider(deps.gateways, saga.paymentId)).state === "mismatch") return "evidence";
     }
     return (await refundSettledElsewhere(prisma, requestId)) ? "provider" : null;
@@ -1750,7 +1789,7 @@ export function createCancellationService(overrides: Partial<CancellationDeps> =
     return rows.map((r) => r.id);
   }
 
-  return { request, staffRequest, checkManual, recordReturned, refuseManual, readForClose, refundCloseProof, advance, advanceOpen };
+  return { request, staffRequest, checkManual, recordReturned, refuseManual, readForClose, refundCloseProof, closeWithNothing, advance, advanceOpen };
 }
 
 export type CancellationService = ReturnType<typeof createCancellationService>;

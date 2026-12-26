@@ -3,6 +3,7 @@ import type { NotificationStatus, Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma, TX_OPTIONS, type Tx } from "../lib/db";
 import { Errors } from "../lib/errors";
+import { emitEvent } from "../lib/structured-events";
 import { env } from "../lib/env";
 import { sha256Hex } from "../lib/crypto";
 import { auditFieldChanges } from "../lib/audit";
@@ -48,7 +49,9 @@ import { ATTENTION_HOLDS_STATES, supplierBookingService } from "./supplier-booki
  *    whose money the provider shows refunded another way (R-B5-2; it moves
  *    no money and is refused unless `refundSettledElsewhere` holds, checked
  *    again when applied; for a manual request whose payment cannot be matched
- *    at the provider at all, the evidence stands in, `refundCloseProof`). The evidence reference is kept only as
+ *    at the provider at all, the evidence stands in, `refundCloseProof`). A
+ *    manual request recorded as 0 ends there as cancelled with no refund
+ *    (`no_refund_due`), never as refunded. The evidence reference is kept only as
  *    a keyed hash: `privileged_approvals.payload` stores the payload as
  *    given, so the text itself never goes into it.
  *
@@ -282,7 +285,7 @@ export type ExceptionOutcome = (typeof EXCEPTION_OUTCOMES)[number];
  * refund the provider cannot show (bank transfer, credit) has no close path
  * yet; that needs an owner decision.
  */
-export const REFUND_FAILED_OUTCOMES = ["refunded_at_provider"] as const;
+export const REFUND_FAILED_OUTCOMES = ["refunded_at_provider", "no_refund_due"] as const;
 export type RefundFailedOutcome = (typeof REFUND_FAILED_OUTCOMES)[number];
 
 /**
@@ -616,7 +619,7 @@ const CANCELLATION_REASON_LABEL: Record<string, string> = {
   [MANUAL_REFUSED_REASON]: "TravelDesk refused to cancel",
   [CANCELLED_AFTER_END_REASON]: "TravelDesk shows it cancelled now. Record what TravelDesk returns, then check with TravelDesk. No refund starts before both",
   [RETURN_NOT_RECORDED_REASON]: "TravelDesk shows it cancelled. Record what TravelDesk returns. No refund starts before that",
-  [CANCELLED_NO_REFUND_REASON]: "Cancelled. TravelDesk returned nothing, so nothing was refunded",
+  [CANCELLED_NO_REFUND_REASON]: "Cancelled. TravelDesk returned nothing, so no refund is due",
   [CLIENT_ASK_NEAR_DEADLINE_REASON]: "The client asked to cancel. Cancel it before free cancellation ends. After that the client gets only what TravelDesk returns, which may be nothing",
   [CLIENT_ASK_DEADLINE_PASSED_REASON]: "The client asked in time, and free cancellation is over now. Have it cancelled by hand now. The client gets only what TravelDesk returns",
   [REPLACED_REASON]: "Replaced: TravelDesk cancelled it after the first request, so that request goes on instead",
@@ -1086,7 +1089,7 @@ const RESOLUTION_PERMISSION = OPERATION_PERMISSION[RESOLUTION];
 async function loadTarget(
   target: AttentionTarget,
   id: string,
-): Promise<{ state: string; attentionAt: Date | null; orderId: string | null; closed?: boolean; kind?: string; manualWaiting?: boolean; lateAccepted?: boolean; lateSettled?: boolean; updatedAt?: Date } | null> {
+): Promise<{ state: string; attentionAt: Date | null; orderId: string | null; closed?: boolean; kind?: string; manualWaiting?: boolean; nothingReturned?: boolean; lateAccepted?: boolean; lateSettled?: boolean; updatedAt?: Date } | null> {
   switch (target) {
     case "supplier_booking": {
       const r = await prisma.supplierBooking.findUnique({ where: { id }, select: { state: true, attentionRequiredAt: true, orderId: true } });
@@ -1117,6 +1120,7 @@ async function loadTarget(
           kind: r.kind,
           // Doc 32: waiting on TravelDesk operations. Once the booking is cancelled its refund is due, so it is not.
           manualWaiting: r.status === "requested" && readManualLock(r.eligibility) !== null && r.supplierBooking?.state !== "cancelled",
+          nothingReturned: readReturned(r.eligibility) === 0,
           updatedAt: r.updatedAt,
         }
       );
@@ -1192,7 +1196,8 @@ async function applyResolution(actor: Actor, approvalId: string, payload: Resolu
     return { status: "refused", reason: stop };
   }
   const proof = payload.action === "close_refund_failed" ? await reads.refundCloseProof(payload.targetId) : null;
-  return prisma.$transaction(async (tx) => {
+  let nothing = false;
+  const result = await prisma.$transaction(async (tx) => {
     const payloadHash = await useResolutionApproval(tx, actor, approvalId, payload, now);
     const changed = () => Errors.conflict("This row changed since the request; look again and ask again", { approvalId });
     let fields: string[];
@@ -1205,17 +1210,25 @@ async function applyResolution(actor: Actor, approvalId: string, payload: Resolu
       fields = ["attentionRequiredAt", "closedAt", "reasonCode", "status"];
     } else if (payload.action === "close_refund_failed") {
       // R-B5-2. Locked, still the row the approval was asked against, and the money still verifiably back.
-      const [locked] = await tx.$queryRaw<{ status: string; updated_at: Date; closed_at: Date | null }[]>`
-        SELECT "status", "updated_at", "closed_at" FROM "cancellation_requests" WHERE "id" = ${payload.targetId}::uuid AND "order_id" = ${payload.orderId}::uuid FOR UPDATE`;
+      const [locked] = await tx.$queryRaw<{ status: string; updated_at: Date; closed_at: Date | null; eligibility: unknown }[]>`
+        SELECT "status", "updated_at", "closed_at", "eligibility" FROM "cancellation_requests" WHERE "id" = ${payload.targetId}::uuid AND "order_id" = ${payload.orderId}::uuid FOR UPDATE`;
       if (!locked || locked.status !== "refund_failed" || locked.closed_at !== null || locked.updated_at.toISOString() !== payload.updatedAt) throw changed();
-      if (proof !== "evidence" && !(await refundSettledElsewhere(tx, payload.targetId))) throw Errors.conflict("The provider does not show this item refunded; nothing was closed", { approvalId });
-      const r = await tx.cancellationRequest.updateMany({
-        where: { id: payload.targetId, orderId: payload.orderId, kind: "supported", status: "refund_failed", closedAt: null },
-        data: { status: "refunded", closedAt: now, reasonCode: "resolved_refunded_at_provider", attentionRequiredAt: null },
-      });
-      if (r.count !== 1) throw changed();
-      // Batch 3 review: a fully refunded order ends its checkout download grant, in this transaction.
-      await revokeCheckoutAccessIfOrderEnded(tx, payload.orderId, now);
+      // Asked for as what it ends as: a record of 0 never closes as refunded, and no other one closes with no refund.
+      nothing = readReturned(locked.eligibility) === 0;
+      if (nothing !== (payload.outcome === "no_refund_due")) throw changed();
+      if (nothing) {
+        if (proof !== "evidence") throw Errors.conflict("The payment provider cannot be read now, or shows nothing that a person must decide; nothing was closed", { approvalId });
+        if (!(await cancellationService.closeWithNothing(tx, payload.targetId, now))) throw Errors.conflict("Another refund is open on this payment; nothing was closed", { approvalId });
+      } else {
+        if (proof !== "evidence" && !(await refundSettledElsewhere(tx, payload.targetId))) throw Errors.conflict("The provider does not show this item refunded; nothing was closed", { approvalId });
+        const r = await tx.cancellationRequest.updateMany({
+          where: { id: payload.targetId, orderId: payload.orderId, kind: "supported", status: "refund_failed", closedAt: null },
+          data: { status: "refunded", closedAt: now, reasonCode: "resolved_refunded_at_provider", attentionRequiredAt: null },
+        });
+        if (r.count !== 1) throw changed();
+        // Batch 3 review: a fully refunded order ends its checkout download grant, in this transaction.
+        await revokeCheckoutAccessIfOrderEnded(tx, payload.orderId, now);
+      }
       fields = ["attentionRequiredAt", "closedAt", "reasonCode", "status"];
     } else if (payload.action === "close_manual_request") {
       // Doc 32. The request, then its booking, as "Check with TravelDesk" locks them: a cancellation it finds first keeps its refund.
@@ -1264,6 +1277,8 @@ async function applyResolution(actor: Actor, approvalId: string, payload: Resolu
     await auditResolution(actor, "booking.privileged_resolution.applied", payload, { approvalId, fields, codes: { ...codesOf(payload), ...(proof === "evidence" ? { proof } : {}) }, hashes: { evidenceHash: payload.evidenceHash, payloadHash } }, tx);
     return { status: "applied" as const, approvalId };
   }, TX_OPTIONS);
+  if (nothing) emitEvent("cancellation.closed_no_refund", { requestId: payload.targetId });
+  return result;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1360,9 +1375,14 @@ export const opsQueueService = {
           ? "not_refund_failed"
           : !current.orderId
             ? "no_order"
-            : !(await reads.refundCloseProof(input.targetId))
-              ? "refund_not_shown_at_provider"
-              : null;
+            : // The page showed another record than the one that counts now.
+              (input.outcome === "no_refund_due") !== current.nothingReturned
+              ? "record_changed"
+              : !(await reads.refundCloseProof(input.targetId))
+                ? current.nothingReturned
+                  ? "no_refund_not_settled"
+                  : "refund_not_shown_at_provider"
+                : null;
       if (!refusal) {
         payload = {
           action: "close_refund_failed",

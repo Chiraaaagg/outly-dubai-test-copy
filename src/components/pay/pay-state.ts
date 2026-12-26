@@ -40,7 +40,7 @@ export const PAY_STATE_TEXT: Record<Exclude<PayLinkState, "open">, { title: stri
   },
   cancelled_no_refund: {
     title: "Your booking is cancelled",
-    body: "The operator returned nothing to us, so there is no refund. If you have a ticket, please don't use it. Message us if you have a question.",
+    body: "The operator returned nothing to us, so no refund is due for this booking. If you have a ticket, please don't use it. Message us if you have a question.",
   },
   ended: { title: "This link has ended", body: "Message us for a new one." },
   replaced: { title: "This link was replaced", body: "Use the latest one in our chat." },

@@ -75,7 +75,7 @@ describe("a cancelled booking on the payment page (doc 32)", () => {
     expect(paidStateOf(o, true)).toBe("cancelled_refunding");
     o.paymentSaga!.payment!.refunds = [];
     expect(paidStateOf(o, true)).toBe("cancelled_no_refund");
-    expect(PAY_STATE_TEXT.cancelled_no_refund.body).toMatch(/there is no refund/);
+    expect(PAY_STATE_TEXT.cancelled_no_refund.body).toMatch(/no refund is due for this booking/);
     // Not while another activity of the order stands.
     const two = order("fulfilled", [{ state: "confirmed", confirmed: true }, { state: "cancelled", confirmed: true }]);
     two.items[1].cancellationRequests = o.items[0].cancellationRequests;

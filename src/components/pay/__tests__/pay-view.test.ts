@@ -162,7 +162,7 @@ it("cancelled with nothing returned: says there is no refund, and not to use the
   const html = render(view("cancelled_no_refund", { summary: SUMMARY }));
   const t = text(html);
   expect(t).toContain("Your booking is cancelled");
-  expect(t).toContain("The operator returned nothing to us, so there is no refund. If you have a ticket, please don't use it.");
+  expect(t).toContain("The operator returned nothing to us, so no refund is due for this booking. If you have a ticket, please don't use it.");
   expect(t).not.toMatch(/You're booked|started your|your refund|TravelDesk|[\u2013\u2014]/i);
   expect(html).not.toContain("<button");
   expect(isPayLinkView(view("cancelled_no_refund", { summary: SUMMARY }))).toBe(true);

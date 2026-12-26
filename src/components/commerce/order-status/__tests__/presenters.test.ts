@@ -262,7 +262,10 @@ describe("cancellation text", () => {
     expect(cancellationProgressText("requested", "supported", nothing)).toBe(
       "We have your request. Our team is handling the cancellation with the operator. The operator returns nothing to us, so there is no refund.",
     );
-    expect(cancellationProgressText("refused", "supported", nothing, true)).toBe("The operator has cancelled this booking and returned nothing to us, so there is no refund.");
+    expect(cancellationProgressText("refused", "supported", nothing, true)).toBe("The operator has cancelled this booking and returned nothing to us, so no refund is due for it.");
+    // Recorded as nothing while our team still has to close it: no refund that failed, and none to wait for.
+    expect(cancellationProgressText("refund_failed", "supported", nothing)).toBe("The operator has cancelled this booking and returned nothing to us, so no refund is due for it.");
+    expect(cancellationProgressText("refund_failed", "supported", partial)).toContain("the refund did not go through");
   });
 
   it("without a partial refund, and for a request to our team, every sentence stays as it was", () => {

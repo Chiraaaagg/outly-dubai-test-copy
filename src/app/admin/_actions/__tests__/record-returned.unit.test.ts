@@ -45,11 +45,25 @@ describe("recordReturnedAction", () => {
     expect(h.recordReturned.mock.calls.map(([, input]) => input.percent)).toEqual([40, 0]);
   });
 
+  it("a 0 that did not close the request says so and why, about the payment and not as money for this item", async () => {
+    const said: string[] = [];
+    for (const heldBy of ["provider_unread", "provider_mismatch", "refund_open", "money_back"]) {
+      h.recordReturned.mockResolvedValue({ ok: true, returnedPercent: 0, refundMinor: "0", currency: "AED", heldBy });
+      const r = await send("0");
+      if (!r.ok) throw new Error(heldBy);
+      expect(r.data.message, heldBy).toMatch(/^Recorded: TravelDesk returns nothing\. Not closed yet: /);
+      said.push(r.data.message);
+    }
+    expect(new Set(said).size).toBe(said.length);
+    expect(said[3]).toContain("money already went back on this payment");
+    expect(said.join(" ")).not.toMatch(/to the client|[\u2013\u2014]/);
+  });
+
   it("each refusal has its own words", async () => {
     h.recordReturned.mockResolvedValue({ ok: false, reason: "too_high", max: 75 });
     expect(await send("76")).toMatchObject({ ok: false, fields: { percent: "The client can get at most 75%" } });
     const said: string[] = [];
-    for (const reason of ["started", "failed_refund", "ended", "lock_unreadable", "money_back", "provider_unread"]) {
+    for (const reason of ["started", "failed_refund", "ended", "lock_unreadable"]) {
       h.recordReturned.mockResolvedValue({ ok: false, reason });
       const r = await send("0");
       if (r.ok) throw new Error(reason);

@@ -54,7 +54,7 @@ describe("ops queue helpers", () => {
     }
     // It waits on staff exactly while the booking is cancelled.
     expect(cancellationReason({ status: "requested", reasonCode: "supplier_return_not_recorded" }, "cancelled")).toBe("TravelDesk shows it cancelled. Record what TravelDesk returns. No refund starts before that");
-    expect(cancellationReason({ status: "refused", reasonCode: "cancelled_no_refund" }, "cancelled")).toBe("Cancelled. TravelDesk returned nothing, so nothing was refunded");
+    expect(cancellationReason({ status: "refused", reasonCode: "cancelled_no_refund" }, "cancelled")).toBe("Cancelled. TravelDesk returned nothing, so no refund is due");
     // A full cancel was sent before this one: staff ask what came back in all, also once it is paid.
     const short = { reasonCode: "refund_short_of_full_cancel" };
     for (const status of ["refund_pending", "refunded"]) expect(cancellationReason({ ...short, status }, "cancelled")).toMatch(/^A cancellation with a full refund was sent before this one\. Ask TravelDesk what it returned in all\./);
@@ -160,6 +160,7 @@ describe("ops queue helpers", () => {
     expect(resolutionInputSchema.safeParse({ action: "close_exception", targetId: id, outcome: "declined", evidence: "CALL-42", amount: 1 }).success).toBe(false);
     expect(resolutionInputSchema.safeParse({ action: "close_manual_request", targetId: id, outcome: "no_clear_answer", evidence: "CALL-42" }).success).toBe(true);
     expect(resolutionInputSchema.safeParse({ action: "close_manual_request", targetId: id, outcome: "refunded_at_provider", evidence: "CALL-42" }).success).toBe(false);
+    for (const outcome of ["refunded_at_provider", "no_refund_due"]) expect(resolutionInputSchema.safeParse({ action: "close_refund_failed", targetId: id, outcome, evidence: "CALL-42" }).success).toBe(true);
     expect(resolutionInputSchema.safeParse({ action: "close_manual_request", targetId: id, outcome: "no_clear_answer", evidence: "" }).success).toBe(false);
   });
 });

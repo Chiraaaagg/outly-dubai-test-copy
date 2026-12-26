@@ -64,6 +64,8 @@ const REFUSED_TEXT: Record<string, string> = {
   not_open_manual_request: "This request is not waiting for TravelDesk any more.",
   not_refund_failed: "This request has no failed refund to close any more.",
   refund_not_shown_at_provider: "The payment provider does not show this item refunded.",
+  no_refund_not_settled: "This is only for a payment that does not match our payment account, or one with money already back. Record 0 again: that closes it, or says what it waits for.",
+  record_changed: "What TravelDesk returns was changed since this page was loaded. Reload the page and look again.",
   supplier_shows_booked: "TravelDesk still shows it booked. Use TravelDesk refused instead.",
   supplier_shows_cancelled: "TravelDesk shows it cancelled. The booking is marked cancelled and the request stays open. No refund starts until someone records what TravelDesk returns.",
   supplier_read_failed: "TravelDesk could not be read just now. Try again in a few minutes.",
@@ -288,28 +290,44 @@ export function CloseExceptionForm({ targetId, reference, evidenceMax }: { targe
   );
 }
 
-/** R-B5-2: close a failed refund once the provider shows the item refunded another way. Moves no money. `share`: what is due for one made by hand. */
+/**
+ * R-B5-2: close a failed refund once the provider shows the item refunded another way. Moves no money. `share`: what is due for
+ * one made by hand. When that is recorded as nothing, the same step ends the request as cancelled with no refund.
+ */
 export function CloseRefundFailedForm({ targetId, reference, evidenceMax, share }: { targetId: string; reference: string; evidenceMax: number; share: RefundShare | null }) {
   const [result, action, pending] = useActionState<ResolutionActionResult | null, FormData>(requestResolutionAction, null);
   const id = `close-refund-${targetId}`;
   const due = refundNowText(share);
+  const nothing = share?.recorded === true && share.percent === 0;
   return (
     <form action={action} onSubmit={keepTyped(action)} className="space-y-2 rounded-[var(--radius-control)] border border-ink-200 p-3">
-      <p className="text-xs font-semibold text-ink-800">Close this failed refund</p>
-      {due && <p className="text-sm font-semibold text-ink-900">{due} Money that already went back counts too.</p>}
-      <p className="text-2xs text-ink-500">
-        Only when the payment provider already shows this item refunded (for example from its dashboard). No refund is made from here; the request is refused if
-        the provider&apos;s refunded total does not cover what this client is owed. When this payment does not match our payment account, that total cannot be read: check the
-        provider&apos;s dashboard first, refund it there if it is not refunded, and give its reference.
-      </p>
+      <p className="text-xs font-semibold text-ink-800">{nothing ? "Close this request with no refund" : "Close this failed refund"}</p>
+      {due && (
+        <p className="text-sm font-semibold text-ink-900">
+          {due}
+          {!nothing && " Money that already went back counts too."}
+        </p>
+      )}
+      {nothing ? (
+        <p className="text-2xs text-ink-500">
+          This ends the request as cancelled with no refund. No money moves. Use it when recording 0 did not close the request, because this payment does not match our
+          payment account or money already went back on it. Check the provider&apos;s dashboard first, and give its reference.
+        </p>
+      ) : (
+        <p className="text-2xs text-ink-500">
+          Only when the payment provider already shows this item refunded (for example from its dashboard). No refund is made from here; the request is refused if
+          the provider&apos;s refunded total does not cover what this client is owed. When this payment does not match our payment account, that total cannot be read: check the
+          provider&apos;s dashboard first, refund it there if it is not refunded, and give its reference.
+        </p>
+      )}
       <input type="hidden" name="action" value="close_refund_failed" />
       <input type="hidden" name="targetId" value={targetId} />
       <input type="hidden" name="reference" value={reference} />
-      <input type="hidden" name="outcome" value="refunded_at_provider" />
+      <input type="hidden" name="outcome" value={nothing ? "no_refund_due" : "refunded_at_provider"} />
       <EvidenceField id={`${id}-evidence`} max={evidenceMax} />
       <CodeField id={`${id}-code`} />
       <SubmitButton size="sm" variant="secondary" pending={pending} pendingLabel="Sending…">
-        Close as refunded at the provider
+        {nothing ? "Close with no refund" : "Close as refunded at the provider"}
       </SubmitButton>
       <ResolutionFeedback result={result} />
     </form>
@@ -583,7 +601,7 @@ function RecordReturnForm({ request, max, record, recording, result, busy, evide
             <AlertDialogTitle>Record what TravelDesk returns?</AlertDialogTitle>
             <AlertDialogDescription>
               {percent === 0
-                ? `TravelDesk returns nothing. The client gets no refund, and ${request.supplierCancelled ? "this request closes" : "the booking is cancelled once TravelDesk shows it so"}.`
+                ? `TravelDesk returns nothing. The client gets no refund, and ${request.refundRefused ? "this request closes if the payment provider shows that no money went back" : request.supplierCancelled ? "this request closes" : "the booking is cancelled once TravelDesk shows it so"}.`
                 : `TravelDesk returns ${draft?.percent ?? ""}%. ${amount ? `The client gets ${amount} back. ` : ""}${request.refundRefused ? "No refund starts by itself: it is made at the payment provider." : "You can change this until the refund starts."}`}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -712,6 +730,8 @@ export function ManualCancelPanel({ orderId, reference, booking, request, latest
               TravelDesk shows it cancelled.{" "}
               {!max
                 ? "No refund is made until a manager handles it."
+                : request.refundRefused && returned === 0
+                  ? `${recordText} This request is still open. ${mayAct ? "Record 0 again to close it. If it stays open, have it closed with no refund under Cancellation and refunds. If the share is wrong, record the right one." : "Tell a manager or our operations team."}`
                 : request.refundRefused
                   ? `${recordText ?? "Nobody recorded what TravelDesk returns."} The refund was not made here and does not start by itself. ${mayAct ? "Is the recorded share wrong or missing? Record the right one before anybody refunds at the payment provider." : "Tell a manager or our operations team if that share is wrong or missing."}`
                 : recordText

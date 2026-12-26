@@ -217,6 +217,11 @@ describe("ManualCancelPanel", () => {
     expect(html).not.toMatch(/The refund starts by itself|Check with TravelDesk|TravelDesk refused/);
     expect(panel({ ...failed, returnedPercent: null, returnedMinor: null })).toContain("Nobody recorded what TravelDesk returns.");
     expect(panel(failed, false)).not.toMatch(/<form|<button|<input/);
+    // A 0 that did not close it: nobody is sent to refund anything.
+    const nothing = panel({ ...failed, returnedPercent: 0, returnedMinor: "0" });
+    expect(nothing).toContain("Recorded: TravelDesk returns nothing, so the client gets no refund. This request is still open. Record 0 again to close it.");
+    expect(nothing).not.toContain("refunds at the payment provider");
+    expect(nothing).toMatch(/<input[^>]*name="percent"[^>]*value="0"/);
   });
 
   it("a lock that cannot be read shows no amount, and nothing can be recorded against it", () => {
@@ -237,6 +242,17 @@ describe("CloseRefundFailedForm", () => {
     expect(whole).not.toMatch(/Refund (exactly|at most)/);
     expect(whole).toContain("does not cover what this client is owed");
     expect(whole).not.toContain("cover the item");
+    expect(whole).toMatch(/name="outcome" value="refunded_at_provider"/);
+  });
+
+  it("recorded as nothing: the button, its text and what it sends all say that it closes with no refund", () => {
+    const html = close({ percent: 0, minor: "0", currency: "AED", recorded: true });
+    expect(html).toContain("Close this request with no refund");
+    expect(html).toContain("TravelDesk returns nothing. Refund nothing.");
+    expect(html).toContain("This ends the request as cancelled with no refund. No money moves.");
+    expect(html).toContain(">Close with no refund</span></button>");
+    expect(html).toMatch(/name="outcome" value="no_refund_due"/);
+    expect(html).not.toMatch(/as refunded|refund it there|already went back counts/);
   });
 });
 

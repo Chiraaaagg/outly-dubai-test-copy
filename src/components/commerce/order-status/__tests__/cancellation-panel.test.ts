@@ -276,7 +276,7 @@ describe("CancellationPanel: the other states", () => {
 
   it("cancelled with nothing returned: says there is no refund, and never that the booking stands", () => {
     const html = plain(htmlOf(requested({ status: "refused", noRefund: true, partial: { percent: 0, refundMinor: "0", currency: "AED", upTo: false } })));
-    expect(html).toContain("The operator has cancelled this booking and returned nothing to us, so there is no refund.");
+    expect(html).toContain("The operator has cancelled this booking and returned nothing to us, so no refund is due for it.");
     expect(html).not.toMatch(/Ask our team|stands/);
   });
 });

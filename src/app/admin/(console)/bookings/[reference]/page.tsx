@@ -216,7 +216,7 @@ export default async function BookingDetailPage({ params }: { params: Promise<{ 
             {detail.pendingResolutions.map((p) => (
               <li key={p.id} className="space-y-1 border-t border-ink-200 pt-3 first:border-t-0 first:pt-0">
                 <p className="text-sm text-ink-800">
-                  <strong>{(p.action && RESOLUTION_LABELS[p.action]) ?? "Unknown request"}</strong> on {p.target?.replace(/_/g, " ")} ·{" "}
+                  <strong>{p.code === "no_refund_due" ? "Close with no refund" : ((p.action && RESOLUTION_LABELS[p.action]) ?? "Unknown request")}</strong> on {p.target?.replace(/_/g, " ")} ·{" "}
                   <span className="font-mono text-2xs">{p.code}</span> · asked by {p.requesterName} at {fmtDateTime(p.requestedAt)}, expires {fmtDateTime(p.expiresAt)}
                 </p>
                 {canResolve && p.requestedBy !== actor.id ? <ApproveResolutionForm approvalId={p.id} reference={order.reference} /> : <p className="text-2xs text-ink-500">Another administrator must approve this.</p>}
